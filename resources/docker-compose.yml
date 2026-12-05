@@ -1,7 +1,7 @@
 version: '2'
 services:
   redis:
-    image: redis@sha256:97ec88159e6d7cfb5ddef9015386087d58a912de80112f06ebdfa78fa5989901
+    image: redis@sha256:0bcd6f821eb9c2f05eb90b2442f3dde12785a76d006f57b1c524a2ced486ff96
     ports:
       - '${REDIS_PORT}:6379'
     volumes:
