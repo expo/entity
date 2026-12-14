@@ -3047,10 +3047,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@tsconfig/bases@npm:1.0.28":
-  version: 1.0.28
-  resolution: "@tsconfig/bases@npm:1.0.28"
-  checksum: 10c0/0f50b3f18dcc93f9f9e22fb39c8261ade004291a0f0ead9d2f82fae7a652a30ed678c5455213b5d91e68d9c4418e26acfdb1a56b5e7901c53f062cfb3282d830
+"@tsconfig/bases@npm:1.0.31":
+  version: 1.0.31
+  resolution: "@tsconfig/bases@npm:1.0.31"
+  checksum: 10c0/c2dc7b8dd0de9cf4c463c41d0ba32e6a35a0affeac5551fa1f089779252e2b8e1276ef6b4ce5544c430f5af939e9f8c18f1a1d1614fd51a8bcf473ab1f5c5781
   languageName: node
   linkType: hard
 
@@ -9797,7 +9797,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "root@workspace:."
   dependencies:
-    "@tsconfig/bases": "npm:1.0.28"
+    "@tsconfig/bases": "npm:1.0.31"
     "@types/node": "npm:24.19.2"
     ctix: "npm:2.8.2"
     jest: "npm:30.5.2"
