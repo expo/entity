@@ -7,7 +7,7 @@ services:
     volumes:
       - redis_data:/data
   postgres:
-    image: postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+    image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     ports:
       - '${PGPORT}:5432'
     volumes:
