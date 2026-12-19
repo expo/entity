@@ -5,6 +5,18 @@ import { getDatabaseFieldForEntityField } from './EntityFieldTransformationUtils
 import type { IEntityLoadKey, IEntityLoadValue } from './EntityLoadInterfaces.ts';
 import { EntityLoadMethodType, LoadValueMap } from './EntityLoadInterfaces.ts';
 
+declare const SingleFieldValueHolderSerializedBrand: unique symbol;
+
+/**
+ * Serialized key type for SingleFieldValueHolder, using value-based primitive encoding so
+ * Date and Buffer values compare by value rather than object reference identity.
+ *
+ * @internal
+ */
+export type SerializedSingleFieldValueHolder = (string | number | boolean | bigint | object) & {
+  readonly [SingleFieldValueHolderSerializedBrand]: true;
+};
+
 /**
  * A load key that represents a single field (fieldName) on an entity.
  *
@@ -17,7 +29,7 @@ export class SingleFieldHolder<
 > implements IEntityLoadKey<
   TFields,
   TIDField,
-  NonNullable<TFields[N]>,
+  SerializedSingleFieldValueHolder,
   SingleFieldValueHolder<TFields, N>
 > {
   constructor(public readonly fieldName: N) {}
@@ -63,11 +75,13 @@ export class SingleFieldHolder<
     return this.fieldName as string;
   }
 
-  serializeLoadValue(value: SingleFieldValueHolder<TFields, N>): NonNullable<TFields[N]> {
+  serializeLoadValue(value: SingleFieldValueHolder<TFields, N>): SerializedSingleFieldValueHolder {
     return value.serialize();
   }
 
-  deserializeLoadValue(value: NonNullable<TFields[N]>): SingleFieldValueHolder<TFields, N> {
+  deserializeLoadValue(
+    value: SerializedSingleFieldValueHolder,
+  ): SingleFieldValueHolder<TFields, N> {
     return SingleFieldValueHolder.deserialize(value);
   }
 
@@ -88,7 +102,7 @@ export class SingleFieldHolder<
   }
 
   vendNewLoadValueMap<V>(): LoadValueMap<
-    NonNullable<TFields[N]>,
+    SerializedSingleFieldValueHolder,
     SingleFieldValueHolder<TFields, N>,
     V
   > {
@@ -104,21 +118,51 @@ export class SingleFieldHolder<
 export class SingleFieldValueHolder<
   TFields extends Record<string, any>,
   N extends keyof TFields,
-> implements IEntityLoadValue<NonNullable<TFields[N]>> {
+> implements IEntityLoadValue<SerializedSingleFieldValueHolder> {
   constructor(public readonly fieldValue: NonNullable<TFields[N]>) {}
 
   toString(): string {
     return `SingleFieldValue(${String(this.fieldValue)})`;
   }
 
-  serialize(): NonNullable<TFields[N]> {
-    return this.fieldValue;
+  serialize(): SerializedSingleFieldValueHolder {
+    const value: unknown = this.fieldValue;
+    if (typeof value === 'string') {
+      // Return ordinary strings untouched to avoid per-lookup allocations; escape leading NUL
+      // so strings stay disjoint from Date and Buffer sentinel keys.
+      return (
+        value.charCodeAt(0) === 0 ? `\0s:${value}` : value
+      ) as SerializedSingleFieldValueHolder;
+    }
+    if (value instanceof Date) {
+      return `\0d:${value.getTime()}` as SerializedSingleFieldValueHolder;
+    }
+    if (Buffer.isBuffer(value)) {
+      return `\0b:${value.toString('base64')}` as SerializedSingleFieldValueHolder;
+    }
+    return value as SerializedSingleFieldValueHolder;
   }
 
   static deserialize<TFields extends Record<string, any>, N extends keyof TFields>(
-    fieldValue: NonNullable<TFields[N]>,
+    serializedValue: SerializedSingleFieldValueHolder,
   ): SingleFieldValueHolder<TFields, N> {
-    return new SingleFieldValueHolder(fieldValue);
+    if (typeof serializedValue === 'string' && serializedValue.charCodeAt(0) === 0) {
+      const tag = serializedValue.charCodeAt(1);
+      if (tag === 115 /* 's' */) {
+        return new SingleFieldValueHolder(serializedValue.slice(3) as NonNullable<TFields[N]>);
+      }
+      if (tag === 100 /* 'd' */) {
+        return new SingleFieldValueHolder(
+          new Date(Number(serializedValue.slice(3))) as NonNullable<TFields[N]>,
+        );
+      }
+      if (tag === 98 /* 'b' */) {
+        return new SingleFieldValueHolder(
+          Buffer.from(serializedValue.slice(3), 'base64') as NonNullable<TFields[N]>,
+        );
+      }
+    }
+    return new SingleFieldValueHolder(serializedValue as NonNullable<TFields[N]>);
   }
 }
 
@@ -129,9 +173,9 @@ export class SingleFieldValueHolderMap<
   TFields extends Record<string, any>,
   N extends keyof TFields,
   V,
-> extends LoadValueMap<NonNullable<TFields[N]>, SingleFieldValueHolder<TFields, N>, V> {
+> extends LoadValueMap<SerializedSingleFieldValueHolder, SingleFieldValueHolder<TFields, N>, V> {
   protected override deserializeKey(
-    serializedKey: NonNullable<TFields[N]>,
+    serializedKey: SerializedSingleFieldValueHolder,
   ): SingleFieldValueHolder<TFields, N> {
     return SingleFieldValueHolder.deserialize(serializedKey);
   }

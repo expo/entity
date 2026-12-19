@@ -20,7 +20,7 @@ import { CompositeFieldValueHolder } from './internal/CompositeFieldHolder.ts';
 import { CompositeFieldValueMap } from './internal/CompositeFieldValueMap.ts';
 import type { EntityDataManager } from './internal/EntityDataManager.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
-import { mapKeys, mapMap } from './utils/collections/maps.ts';
+import { mapMap } from './utils/collections/maps.ts';
 import { areSetsEqual } from './utils/collections/sets.ts';
 
 /**
@@ -85,10 +85,16 @@ export class AuthorizationResultBasedEntityLoader<
       loadValues,
     );
 
-    const fieldValuesToFieldObjects = mapKeys(
-      loadValuesToFieldObjects,
-      (loadValue) => loadValue.fieldValue,
-    );
+    const fieldValuesToFieldObjects = new Map<
+      NonNullable<TFields[N]>,
+      readonly Readonly<TFields>[]
+    >();
+    for (let i = 0; i < fieldValues.length; i++) {
+      fieldValuesToFieldObjects.set(
+        fieldValues[i]!,
+        loadValuesToFieldObjects.get(loadValues[i]!) ?? [],
+      );
+    }
     return await this.constructionUtils.constructAndAuthorizeEntitiesAsync(
       fieldValuesToFieldObjects,
     );

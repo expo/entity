@@ -4,9 +4,14 @@ import type {
   IEntityMetricsAdapter,
 } from '@expo/entity';
 import {
+  DateField,
   enforceResultsAsync,
+  EntityConfiguration,
   EntityConstructionUtils,
   EntityNotFoundError,
+  IntField,
+  StringField,
+  UUIDField,
   ViewerContext,
 } from '@expo/entity';
 import { describe, expect, it } from '@jest/globals';
@@ -1436,6 +1441,58 @@ describe(AuthorizationResultBasedKnexEntityLoader, () => {
       ).rejects.toThrow(
         'loadByFieldEqualingFromDatabase: Multiple entities of type TestEntity found for testIndexedField=many',
       );
+    });
+
+    it('matches distinct equal Date instances when loading by Date ID from database', async () => {
+      const { knexEntityLoader, knexDataManagerMock, queryContext } = setup();
+      const id1 = uuidv4();
+      const ts = new Date('2025-01-01T00:00:00.000Z');
+
+      const dateIdConfig = new EntityConfiguration<TestFields, 'dateField'>({
+        idField: 'dateField',
+        tableName: testEntityConfiguration.tableName,
+        schema: {
+          customIdField: new UUIDField({ columnName: 'custom_id', cache: true }),
+          stringField: new StringField({ columnName: 'string_field' }),
+          intField: new IntField({ columnName: 'int_field' }),
+          testIndexedField: new StringField({ columnName: 'test_indexed_field', cache: true }),
+          dateField: new DateField({ columnName: 'date_field', cache: false }),
+          nullableField: new StringField({ columnName: 'nullable_field' }),
+        },
+        databaseAdapterFlavor: testEntityConfiguration.databaseAdapterFlavor,
+        cacheAdapterFlavor: testEntityConfiguration.cacheAdapterFlavor,
+      });
+      const dateIdLoader = new AuthorizationResultBasedKnexEntityLoader(
+        queryContext,
+        dateIdConfig as any,
+        TestEntity as any,
+        instance(knexDataManagerMock) as any,
+        knexEntityLoader['metricsAdapter'],
+        knexEntityLoader['constructionUtils'] as any,
+      );
+
+      when(
+        knexDataManagerMock.loadManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          anything(),
+          anything(),
+        ),
+      ).thenResolve([
+        {
+          customIdField: id1,
+          stringField: 'huh',
+          intField: 4,
+          testIndexedField: 'one',
+          dateField: new Date(ts.getTime()),
+          nullableField: null,
+        },
+      ]);
+
+      const queryDate = new Date(ts.getTime());
+      const found = await dateIdLoader.loadByIDNullableFromDatabaseAsync(queryDate as any, {
+        forUpdate: true,
+      });
+      expect(found?.enforceValue().getField('customIdField')).toBe(id1);
     });
   });
 });

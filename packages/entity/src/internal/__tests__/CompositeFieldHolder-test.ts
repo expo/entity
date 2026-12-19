@@ -30,4 +30,29 @@ describe(CompositeFieldValueHolder, () => {
 
     expect(compositeFieldValueHolder.serialize()).toEqual(compositeFieldValueHolder2.serialize());
   });
+
+  it('preserves Date and Buffer types across serialize/deserialize', () => {
+    type RichFields = {
+      id: string;
+      at: Date;
+      token: Buffer;
+    };
+
+    const ts = new Date('2025-01-01T00:00:00.000Z');
+    const buf = Buffer.from([1, 2, 3]);
+    const original = new CompositeFieldValueHolder<RichFields, readonly ['at', 'token']>({
+      at: ts,
+      token: buf,
+    });
+    const roundTripped = CompositeFieldValueHolder.deserialize<
+      RichFields,
+      readonly ['at', 'token']
+    >(original.serialize());
+
+    expect(roundTripped.compositeFieldValue.at).toBeInstanceOf(Date);
+    expect((roundTripped.compositeFieldValue.at as Date).getTime()).toBe(ts.getTime());
+    expect(Buffer.isBuffer(roundTripped.compositeFieldValue.token)).toBe(true);
+    expect((roundTripped.compositeFieldValue.token as Buffer).equals(buf)).toBe(true);
+    expect(roundTripped.serialize()).toBe(original.serialize());
+  });
 });

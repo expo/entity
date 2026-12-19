@@ -189,21 +189,38 @@ export class CompositeFieldValueHolder<
   >(
     serialized: SerializedCompositeFieldValueHolder,
   ): CompositeFieldValueHolder<TFields, TCompositeField> {
+    const entries = JSON.parse(serialized) as readonly (readonly [string, string, unknown])[];
+    const reconstructed: Record<string, unknown> = {};
+    for (const [key, tag, rawValue] of entries) {
+      if (tag === 'd') {
+        reconstructed[key] = new Date(rawValue as number);
+      } else if (tag === 'b') {
+        reconstructed[key] = Buffer.from(rawValue as string, 'base64');
+      } else {
+        reconstructed[key] = rawValue;
+      }
+    }
     return new CompositeFieldValueHolder(
-      JSON.parse(serialized) as EntityCompositeFieldValue<TFields, TCompositeField>,
+      reconstructed as EntityCompositeFieldValue<TFields, TCompositeField>,
     );
   }
 
   public serialize(): SerializedCompositeFieldValueHolder {
-    // Specify the ordered keys to serialize in a sorted manner to ensure consistent serialization
-    // between two objects of the same keys/values but different order.
-    // The replacer argument is "An array of strings and numbers that acts as an approved list
-    // for selecting the object properties that will be stringified."
-    // but it is a secondary effect of specifying the order of keys in the stringified object.
-    return JSON.stringify(
-      this.compositeFieldValue,
-      Object.keys(this.compositeFieldValue).sort(),
-    ) as SerializedCompositeFieldValueHolder;
+    // Serialize fields in sorted key order with type tags so key order does not affect
+    // equality and Date / Buffer values keep their types across round-trips.
+    const entries = Object.keys(this.compositeFieldValue)
+      .sort()
+      .map((key) => {
+        const value: unknown = (this.compositeFieldValue as Record<string, unknown>)[key];
+        if (value instanceof Date) {
+          return [key, 'd', value.getTime()] as const;
+        }
+        if (Buffer.isBuffer(value)) {
+          return [key, 'b', value.toString('base64')] as const;
+        }
+        return [key, 'v', value] as const;
+      });
+    return JSON.stringify(entries) as SerializedCompositeFieldValueHolder;
   }
 }
 
