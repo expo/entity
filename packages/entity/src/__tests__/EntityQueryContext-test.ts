@@ -11,6 +11,7 @@ import {
 } from '../EntityQueryContext.ts';
 import { EntityQueryContextProvider } from '../EntityQueryContextProvider.ts';
 import { ViewerContext } from '../ViewerContext.ts';
+import { EntityCacheAdapterTransientError } from '../errors/EntityCacheAdapterError.ts';
 import { NoOpEntityMetricsAdapter } from '../metrics/NoOpEntityMetricsAdapter.ts';
 import { InMemoryFullCacheStubCacheAdapterProvider } from '../utils/__testfixtures__/StubCacheAdapter.ts';
 import { StubDatabaseAdapterProvider } from '../utils/__testfixtures__/StubDatabaseAdapterProvider.ts';
@@ -143,6 +144,126 @@ describe(EntityQueryContext, () => {
       expect(postCommitInvalidationCallback).toHaveBeenCalledTimes(1);
       expect(postCommitNestedInvalidationCallback).toHaveBeenCalledTimes(2);
       expect(postCommitNestedCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('unregisters nested child query contexts when the nested transaction ends', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          await queryContext.runInNestedTransactionAsync(async () => {
+            expect(queryContext.childQueryContexts).toHaveLength(1);
+          });
+          expect(queryContext.childQueryContexts).toHaveLength(0);
+        },
+      );
+    });
+
+    it('executes pre-commit callbacks appended dynamically during pre-commit in order', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+      const executionOrder: string[] = [];
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          queryContext.appendPreCommitCallback(async (qc) => {
+            executionOrder.push('first(order=1)');
+            qc.appendPreCommitCallback(async () => {
+              executionOrder.push('dynamic(order=5)');
+            }, 5);
+          }, 1);
+          queryContext.appendPreCommitCallback(async () => {
+            executionOrder.push('last(order=10)');
+          }, 10);
+        },
+      );
+
+      expect(executionOrder).toEqual(['first(order=1)', 'dynamic(order=5)', 'last(order=10)']);
+    });
+
+    it('transfers nested callbacks to outer transaction even if nested invalidation throws', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      let invalidationAttempts = 0;
+      const postCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          try {
+            await queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+              innerQueryContext.appendPostCommitInvalidationCallback(async () => {
+                invalidationAttempts++;
+                if (invalidationAttempts === 1) {
+                  throw new Error('transient redis error');
+                }
+              });
+              innerQueryContext.appendPostCommitCallback(postCommitCallback);
+            });
+          } catch {
+            // outer catches transient nested invalidation error and commits
+          }
+        },
+      );
+
+      expect(invalidationAttempts).toBe(2);
+      expect(postCommitCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('still runs all invalidations and post-commit callbacks when invalidations throw, preserving first error type', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const secondInvalidation = jest.fn(async (): Promise<void> => {
+        throw new EntityCacheAdapterTransientError('redis down 2');
+      });
+      const postCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      let caught: unknown;
+      try {
+        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            queryContext.appendPostCommitInvalidationCallback(async () => {
+              throw new EntityCacheAdapterTransientError('redis down 1');
+            });
+            queryContext.appendPostCommitInvalidationCallback(secondInvalidation);
+            queryContext.appendPostCommitCallback(postCommitCallback);
+          },
+        );
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(EntityCacheAdapterTransientError);
+      expect((caught as Error).message).toContain('redis down 1');
+      expect(secondInvalidation).toHaveBeenCalledTimes(1);
+      expect(postCommitCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs all transaction end callbacks even when an earlier callback throws', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const secondCleanup = jest.fn();
+
+      await expect(
+        viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            queryContext.appendTransactionEndCallback(() => {
+              throw new Error('cleanup failure');
+            });
+            queryContext.appendTransactionEndCallback(secondCleanup);
+          },
+        ),
+      ).rejects.toThrow('cleanup failure');
+
+      expect(secondCleanup).toHaveBeenCalledTimes(1);
     });
   });
 

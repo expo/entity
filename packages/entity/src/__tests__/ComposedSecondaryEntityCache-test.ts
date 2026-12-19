@@ -99,4 +99,20 @@ describe(ComposedSecondaryEntityCache, () => {
 
     expect(results.get(lp1)).toEqual({ id: 'db-fetched-1' });
   });
+
+  it('still invalidates higher layers when a lower layer throws', async () => {
+    const lp1 = { lp: '1' };
+    const primaryMap = new Map([[lp1, { id: 'primary-1' }]]);
+    const primaryCache = new TestEntitySecondaryCache(primaryMap);
+    const failingFallback: ISecondaryEntityCache<TestFields, TestLoadParams> = {
+      loadManyThroughAsync: async (_params, fetcher) => await fetcher(_params),
+      invalidateManyAsync: async () => {
+        throw new Error('redis down');
+      },
+    };
+
+    const composed = new ComposedSecondaryEntityCache([primaryCache, failingFallback]);
+    await expect(composed.invalidateManyAsync([lp1])).rejects.toThrow('redis down');
+    expect(primaryMap.has(lp1)).toBe(false);
+  });
 });

@@ -1265,4 +1265,93 @@ describe(EntityDataManager, () => {
       'Invalid load: TestEntity (nullableField,testIndexedField = CompositeFieldValue(nullableField=undefined,testIndexedField=unique1))',
     );
   });
+
+  it('does not leak transactional DataLoaders when invalidating after nested transaction ends', async () => {
+    const objects = getObjects();
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      objects,
+    );
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+    const cacheAdapter = new NoCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+
+    await queryContextProvider.runInTransactionAsync(async (outerQueryContext) => {
+      await outerQueryContext.runInNestedTransactionAsync(async () => {});
+      entityDataManager.invalidateKeyValuePairsForTransaction(outerQueryContext, [
+        [
+          new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>('customIdField'),
+          new SingleFieldValueHolder('1'),
+        ],
+      ]);
+      expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
+    });
+    expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
+  });
+
+  it('clears local DataLoader even when external cache invalidation throws', async () => {
+    const objects = getObjects();
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      objects,
+    );
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+    const cacheAdapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const entityCache = new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter);
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      entityCache,
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const queryContext = queryContextProvider.getQueryContext();
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+
+    // Populate DataLoader and cache
+    const initial = await entityDataManager.loadManyEqualingAsync(queryContext, key, [
+      new SingleFieldValueHolder('1'),
+    ]);
+    expect(initial.get(new SingleFieldValueHolder('1'))?.[0]?.stringField).toBe('hello');
+
+    // Update backing DB directly and simulate Redis failure during invalidation
+    await databaseAdapter.updateAsync(queryContext, 'customIdField', '1', {
+      stringField: 'updated',
+    });
+    const invalidateSpy = jest
+      .spyOn(entityCache, 'invalidateManyAsync')
+      .mockRejectedValueOnce(new Error('redis down'));
+
+    await expect(
+      entityDataManager.invalidateKeyValuePairsAsync([[key, new SingleFieldValueHolder('1')]]),
+    ).rejects.toThrow('redis down');
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+    // Clear the external stub cache so re-reading proves local DataLoader was cleared
+    await cacheAdapter.invalidateManyAsync(key, [new SingleFieldValueHolder('1')]);
+    const reloaded = await entityDataManager.loadManyEqualingAsync(queryContext, key, [
+      new SingleFieldValueHolder('1'),
+    ]);
+    expect(reloaded.get(new SingleFieldValueHolder('1'))?.[0]?.stringField).toBe('updated');
+  });
 });

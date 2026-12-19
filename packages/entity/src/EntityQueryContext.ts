@@ -185,7 +185,10 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
 
   /**
    * Schedule a post-commit cache invalidation callback. These are run before normal
-   * post-commit callbacks in order to have cache consistency in normal post-commit callbacks.
+   * post-commit callbacks so normal post-commit callbacks observe consistent caches
+   * on the happy path. If an invalidation fails, all remaining invalidations and
+   * post-commit callbacks still run (with best-effort cache consistency), and the
+   * first error is rethrown after all callbacks settle.
    * @param callback - callback to schedule
    */
   public appendPostCommitInvalidationCallback(callback: PostCommitCallback): void {
@@ -220,8 +223,21 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   public runTransactionEndCallbacks(): void {
     const callbacks = [...this.transactionEndCallbacks];
     this.transactionEndCallbacks.length = 0;
+    let firstError: unknown;
+    let hasError = false;
     for (const callback of callbacks) {
-      callback();
+      try {
+        callback();
+      } catch (e) {
+        if (!hasError) {
+          firstError = e;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) {
+      // Rethrow the first error rather than AggregateError to preserve instanceof checks; using AggregateError is deferred.
+      throw firstError;
     }
   }
 
@@ -229,13 +245,19 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @internal
    */
   public async runPreCommitCallbacksAsync(): Promise<void> {
-    const callbacks = [...this.preCommitCallbacks]
-      .sort((a, b) => a.order - b.order)
-      .map((c) => c.callback);
-    this.preCommitCallbacks.length = 0;
-
-    for (const callback of callbacks) {
-      await callback(this);
+    try {
+      while (this.preCommitCallbacks.length > 0) {
+        let minIndex = 0;
+        for (let i = 1; i < this.preCommitCallbacks.length; i++) {
+          if (this.preCommitCallbacks[i]!.order < this.preCommitCallbacks[minIndex]!.order) {
+            minIndex = i;
+          }
+        }
+        const next = this.preCommitCallbacks.splice(minIndex, 1)[0]!;
+        await next.callback(this);
+      }
+    } finally {
+      this.preCommitCallbacks.length = 0;
     }
   }
 
@@ -245,11 +267,21 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   public async runPostCommitCallbacksAsync(): Promise<void> {
     const invalidationCallbacks = [...this.postCommitInvalidationCallbacks];
     this.postCommitInvalidationCallbacks.length = 0;
-    await Promise.all(invalidationCallbacks.map((callback) => callback()));
+    const invalidationResults = await Promise.allSettled(
+      invalidationCallbacks.map((callback) => callback()),
+    );
 
     const callbacks = [...this.postCommitCallbacks];
     this.postCommitCallbacks.length = 0;
-    await Promise.all(callbacks.map((callback) => callback()));
+    const callbackResults = await Promise.allSettled(callbacks.map((callback) => callback()));
+
+    const firstRejection = [...invalidationResults, ...callbackResults].find(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    if (firstRejection) {
+      // Rethrow the first error rather than AggregateError to preserve instanceof checks (e.g., EntityCacheAdapterTransientError); using AggregateError is deferred.
+      throw firstRejection.reason;
+    }
   }
 
   override isInTransaction(): this is EntityTransactionalQueryContext {
@@ -324,32 +356,50 @@ export class EntityNestedTransactionalQueryContext extends EntityTransactionalQu
   }
 
   /**
+   * Unregister this ended savepoint from its parent so ancestor invalidations stop walking it.
+   *
+   * @internal
+   */
+  public override runTransactionEndCallbacks(): void {
+    const index = this.parentQueryContext.childQueryContexts.indexOf(this);
+    if (index !== -1) {
+      this.parentQueryContext.childQueryContexts.splice(index, 1);
+    }
+    super.runTransactionEndCallbacks();
+  }
+
+  /**
    * The behavior of callbacks for nested transactions are a bit different than for normal
    * transactions.
    * - Post-commit (non-invalidation) callbacks are run at the end of the outermost transaction
    *   since they often contain side-effects that only should run if the transaction doesn't roll back.
    *   The outermost transaction has the final say on the commit state of itself and all sub-transactions.
-   * - Invalidation callbacks are run at the end of both the nested transaction iteself but also transferred
-   *   to the parent transaction to be run at the end of it (and recurse upwards, accumulating invalations).
+   * - Invalidation callbacks are run at the end of both the nested transaction itself and transferred
+   *   to the parent transaction to be run at the end of it (and recurse upwards, accumulating invalidations).
    *   This is to ensure the dataloader cache is never stale no matter the DBMS transaction isolation
    *   semantics. See the note in `AuthorizationResultBasedBaseMutator` for more details.
    *
    * @internal
    */
   public override async runPostCommitCallbacksAsync(): Promise<void> {
-    // run the post-commit callbacks for the nested transaction now
-    // (this technically also would run regular post-commit callbacks, but they are empty)
-    await super.runPostCommitCallbacksAsync();
-
-    // transfer a copy of the post-commit invalidation callbacks to the parent transaction
-    // to also be run at the end of it (or recurse in the case of the parent transaction being nested as well)
-    for (const callback of this.postCommitInvalidationCallbacksToTransfer) {
+    // Transfer callbacks to parent before awaiting nested invalidations because the
+    // savepoint has already committed into the parent transaction. If nested cache
+    // invalidation throws a transient error that the parent catches, the parent still
+    // needs these invalidations and post-commit callbacks on outer commit.
+    const invalidationCallbacksToTransfer = [...this.postCommitInvalidationCallbacksToTransfer];
+    this.postCommitInvalidationCallbacksToTransfer.length = 0;
+    for (const callback of invalidationCallbacksToTransfer) {
       this.parentQueryContext.appendPostCommitInvalidationCallback(callback);
     }
 
-    // transfer post-commit callbacks to patent
-    for (const callback of this.postCommitCallbacksToTransfer) {
+    const postCommitCallbacksToTransfer = [...this.postCommitCallbacksToTransfer];
+    this.postCommitCallbacksToTransfer.length = 0;
+    for (const callback of postCommitCallbacksToTransfer) {
       this.parentQueryContext.appendPostCommitCallback(callback);
     }
+
+    // run the post-commit callbacks for the nested transaction now
+    // (this technically also would run regular post-commit callbacks, but they are empty)
+    await super.runPostCommitCallbacksAsync();
   }
 }
