@@ -15,6 +15,7 @@ import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
 import { failedResults, partitionArray } from '../entityUtils.ts';
 import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts';
+import { getInboundEdges } from '../internal/EntityEdgeUtils.ts';
 
 export type EntityPrivacyEvaluationResultSuccess = {
   allowed: true;
@@ -224,13 +225,7 @@ export async function canViewerDeleteAsync<
     .getQueryContextProvider()
     .getQueryContext(),
 ): Promise<boolean> {
-  const result = await canViewerDeleteInternalAsync(
-    entityClass,
-    sourceEntity,
-    { previousValue: null, cascadingDeleteCause: null },
-    queryContext,
-    new Set(),
-  );
+  const result = await getCanViewerDeleteResultAsync(entityClass, sourceEntity, queryContext);
   return result.allowed;
 }
 
@@ -272,15 +267,49 @@ export async function getCanViewerDeleteResultAsync<
     .getQueryContextProvider()
     .getQueryContext(),
 ): Promise<EntityPrivacyEvaluationResult> {
-  return await canViewerDeleteInternalAsync(
+  const processedEntityIdentifiers = new Set<string>();
+  const nullificationChecks: NullificationCheck[] = [];
+  const deleteEvaluationResult = await canViewerDeleteInternalAsync(
     entityClass,
     sourceEntity,
     { previousValue: null, cascadingDeleteCause: null },
     queryContext,
-    new Set(),
+    processedEntityIdentifiers,
+    nullificationChecks,
+  );
+  if (!deleteEvaluationResult.allowed) {
+    return deleteEvaluationResult;
+  }
+
+  // Skip entities that the cascade deletes since it doesn't update them, except for ONE_IMPLIES_ALL
+  // samples since the entities they stand in for may be updated
+  const applicableChecks = nullificationChecks.filter(
+    ({ entityIdentifier, isSample }) =>
+      isSample || !processedEntityIdentifiers.has(entityIdentifier),
+  );
+  return reduceEvaluationResults(
+    await Promise.all(applicableChecks.map((check) => check.evaluateAsync())),
   );
 }
 
+/**
+ * Check of whether the viewer can nullify an entity's reference to an entity that a cascade deletes.
+ */
+interface NullificationCheck {
+  readonly entityIdentifier: string;
+
+  /**
+   * Whether the entity stands in for every entity at the end of a ONE_IMPLIES_ALL edge.
+   */
+  readonly isSample: boolean;
+
+  readonly evaluateAsync: () => Promise<EntityPrivacyEvaluationResult>;
+}
+
+/**
+ * Evaluate the deletions in a cascade. Nullification checks are collected instead of evaluated since
+ * they apply only to entities that the cascade doesn't delete, which are known once it is traversed.
+ */
 async function canViewerDeleteInternalAsync<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
@@ -313,6 +342,7 @@ async function canViewerDeleteInternalAsync<
   >,
   queryContext: EntityQueryContext,
   processedEntityIdentifiers: Set<string>,
+  nullificationChecks: NullificationCheck[],
 ): Promise<EntityPrivacyEvaluationResult> {
   // prevent infinite reference cycles by short-circuiting on entities already being checked
   // higher up in the recursion; their authorization is determined by the in-progress check
@@ -322,7 +352,6 @@ async function canViewerDeleteInternalAsync<
   processedEntityIdentifiers.add(sourceEntity.getUniqueIdentifier());
 
   const viewerContext = sourceEntity.getViewerContext();
-  const entityCompanionProvider = viewerContext.entityCompanionProvider;
   const viewerScopedCompanion = sourceEntity
     .getViewerContext()
     .getViewerScopedEntityCompanionForClass(entityClass);
@@ -355,149 +384,105 @@ async function canViewerDeleteInternalAsync<
   // to X nullified based on the EntityEdgeDeletionBehavior when entity X is deleted.
   // For each of these inboundEdge entities Y, look at the field(s) on Y that reference X.
   // For each of the field(s) on Y that reference X,
-  // - if EntityEdgeDeletionBehavior is cascade set null, check if user can update Y
+  // - if EntityEdgeDeletionBehavior is cascade set null, collect a check of whether user can update Y
   // - if EntityEdgeDeletionBehavior is cascade delete, recursively run canViewerDeleteAsync on Y
-  // Return the conjunction (returning eagerly when false) of all checks recursively.
+  // Return the conjunction (returning eagerly when false) of all delete checks recursively.
 
-  const entityConfiguration =
-    viewerScopedCompanion.entityCompanion.entityCompanionDefinition.entityConfiguration;
-  const inboundEdges = entityConfiguration.inboundEdges;
-
-  for (const inboundEdge of inboundEdges) {
-    const configurationForInboundEdge =
-      entityCompanionProvider.getCompanionForEntity(inboundEdge).entityCompanionDefinition
-        .entityConfiguration;
-
-    const entityCompanion = viewerContext.getViewerScopedEntityCompanionForClass(inboundEdge);
-    const loaderFactory = entityCompanion.getLoaderFactory();
+  for (const edge of getInboundEdges(
+    viewerContext.entityCompanionProvider,
+    entityClass,
+    sourceEntity,
+  )) {
+    const loaderFactory = viewerContext
+      .getViewerScopedEntityCompanionForClass(edge.entityClass)
+      .getLoaderFactory();
     const loader = loaderFactory.forLoad(queryContext, {
       previousValue: null,
       cascadingDeleteCause: newCascadingDeleteCause,
     });
-    const constructionUtils = loaderFactory.constructionUtils(queryContext, {
-      previousValue: null,
-      cascadingDeleteCause: newCascadingDeleteCause,
-    });
 
-    for (const [fieldName, fieldDefinition] of configurationForInboundEdge.schema) {
-      const association = fieldDefinition.association;
-      if (!association) {
-        continue;
-      }
+    const isSample =
+      edge.association.edgeDeletionAuthorizationInferenceBehavior ===
+      EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL;
 
-      const associatedConfiguration = entityCompanionProvider.getCompanionForEntity(
-        association.associatedEntityClass,
-      ).entityCompanionDefinition.entityConfiguration;
-      if (associatedConfiguration !== entityConfiguration) {
-        continue;
-      }
-
-      const edgeDeletionPermissionInferenceBehavior =
-        association.edgeDeletionAuthorizationInferenceBehavior;
-
-      let entityResultsToCheckForInboundEdge: readonly Result<ReadonlyEntity<any, any, any, any>>[];
-
-      if (
-        edgeDeletionPermissionInferenceBehavior ===
-        EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL
-      ) {
-        const singleEntityResultToTestForInboundEdge = await loader['loadOneByFieldEqualingAsync'](
-          fieldName,
-          association.associatedEntityLookupByField
-            ? sourceEntity.getField(association.associatedEntityLookupByField)
-            : sourceEntity.getID(),
-        );
-        entityResultsToCheckForInboundEdge = singleEntityResultToTestForInboundEdge
-          ? [singleEntityResultToTestForInboundEdge]
-          : [];
-      } else {
-        const entityResultsForInboundEdge = await loader.loadManyByFieldEqualingAsync(
-          fieldName,
-          association.associatedEntityLookupByField
-            ? sourceEntity.getField(association.associatedEntityLookupByField)
-            : sourceEntity.getID(),
-        );
-        entityResultsToCheckForInboundEdge = entityResultsForInboundEdge;
-      }
-
-      const failedEntityLoadResults = failedResults(entityResultsToCheckForInboundEdge);
-      for (const failedResult of failedEntityLoadResults) {
-        if (failedResult.reason instanceof EntityNotAuthorizedError) {
-          return { allowed: false, authorizationErrors: [failedResult.reason] };
-        } else {
-          throw failedResult.reason;
-        }
-      }
-
-      // all results should be success at this point due to check above
-      const entitiesForInboundEdge = entityResultsToCheckForInboundEdge.map((r) =>
-        r.enforceValue(),
+    let entityResultsToCheckForInboundEdge: readonly Result<ReadonlyEntity<any, any, any, any>>[];
+    if (isSample) {
+      const singleEntityResultToTestForInboundEdge = await loader['loadOneByFieldEqualingAsync'](
+        edge.fieldName,
+        edge.fieldValue,
       );
+      entityResultsToCheckForInboundEdge = singleEntityResultToTestForInboundEdge
+        ? [singleEntityResultToTestForInboundEdge]
+        : [];
+    } else {
+      entityResultsToCheckForInboundEdge = await loader.loadManyByFieldEqualingAsync(
+        edge.fieldName,
+        edge.fieldValue,
+      );
+    }
 
-      switch (association.edgeDeletionBehavior) {
-        case EntityEdgeDeletionBehavior.CASCADE_DELETE:
-        case EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY: {
-          const canDeleteEvaluationResults = await Promise.all(
-            entitiesForInboundEdge.map((entity) =>
-              canViewerDeleteInternalAsync(
-                inboundEdge,
-                entity,
-                { previousValue: null, cascadingDeleteCause: newCascadingDeleteCause },
+    const failedEntityLoadResults = failedResults(entityResultsToCheckForInboundEdge);
+    for (const failedResult of failedEntityLoadResults) {
+      if (failedResult.reason instanceof EntityNotAuthorizedError) {
+        return { allowed: false, authorizationErrors: [failedResult.reason] };
+      } else {
+        throw failedResult.reason;
+      }
+    }
+
+    // all results should be success at this point due to check above
+    const entitiesForInboundEdge = entityResultsToCheckForInboundEdge.map((r) => r.enforceValue());
+
+    switch (edge.association.edgeDeletionBehavior) {
+      case EntityEdgeDeletionBehavior.CASCADE_DELETE:
+      case EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY: {
+        const canDeleteEvaluationResults = await Promise.all(
+          entitiesForInboundEdge.map((entity) =>
+            canViewerDeleteInternalAsync(
+              edge.entityClass,
+              entity,
+              { previousValue: null, cascadingDeleteCause: newCascadingDeleteCause },
+              queryContext,
+              processedEntityIdentifiers,
+              nullificationChecks,
+            ),
+          ),
+        );
+
+        const reducedEvaluationResult = reduceEvaluationResults(canDeleteEvaluationResults);
+        if (!reducedEvaluationResult.allowed) {
+          return reducedEvaluationResult;
+        }
+
+        break;
+      }
+
+      case EntityEdgeDeletionBehavior.SET_NULL:
+      case EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY: {
+        const constructionUtils = loaderFactory.constructionUtils(queryContext, {
+          previousValue: null,
+          cascadingDeleteCause: newCascadingDeleteCause,
+        });
+        for (const entity of entitiesForInboundEdge) {
+          nullificationChecks.push({
+            entityIdentifier: entity.getUniqueIdentifier(),
+            isSample,
+            evaluateAsync: async () =>
+              await canViewerUpdateInternalAsync(
+                edge.entityClass,
+                // create synthetic entity with the reference field set to null to properly evaluate
+                // privacy policy as it would be after the cascading SET NULL operation
+                constructionUtils.constructEntity({
+                  ...entity.getAllDatabaseFields(),
+                  [edge.fieldName]: null,
+                }),
+                { previousValue: entity, cascadingDeleteCause: newCascadingDeleteCause },
                 queryContext,
-                processedEntityIdentifiers,
               ),
-            ),
-          );
-
-          const reducedEvaluationResult = reduceEvaluationResults(canDeleteEvaluationResults);
-          if (!reducedEvaluationResult.allowed) {
-            return reducedEvaluationResult;
-          }
-
-          break;
+          });
         }
 
-        case EntityEdgeDeletionBehavior.SET_NULL:
-        case EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY: {
-          // create synthetic entities with the reference field set to null to properly evaluate
-          // privacy policy as it would be after the cascading SET NULL operation
-          const previousAndSyntheticEntitiesForInboundEdge = entitiesForInboundEdge.map(
-            (entity) => {
-              const allFields = entity.getAllDatabaseFields();
-              const syntheticFields = {
-                ...allFields,
-                [fieldName]: null,
-              };
-
-              return {
-                previousValue: entity,
-                syntheticallyUpdatedValue: constructionUtils.constructEntity(syntheticFields),
-              };
-            },
-          );
-
-          const canUpdateEvaluationResults = await Promise.all(
-            previousAndSyntheticEntitiesForInboundEdge.map(
-              ({ previousValue, syntheticallyUpdatedValue }) =>
-                canViewerUpdateInternalAsync(
-                  inboundEdge,
-                  syntheticallyUpdatedValue,
-                  {
-                    previousValue,
-                    cascadingDeleteCause: newCascadingDeleteCause,
-                  },
-                  queryContext,
-                ),
-            ),
-          );
-
-          const reducedEvaluationResult = reduceEvaluationResults(canUpdateEvaluationResults);
-          if (!reducedEvaluationResult.allowed) {
-            return reducedEvaluationResult;
-          }
-
-          break;
-        }
+        break;
       }
     }
   }

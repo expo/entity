@@ -32,6 +32,9 @@ export enum EntityEdgeDeletionBehavior {
    * Set this field to null when the referenced entity is deleted. This is very similar
    * to SQL `ON DELETE SET NULL` but is done in the Entity framework instead of at the underlying level.
    * This will also invalidate the cached referencing entities.
+   *
+   * A referencing entity that the same cascade deletes is only deleted. Its update privacy rules, validators,
+   * and triggers don't run.
    */
   SET_NULL,
 }
