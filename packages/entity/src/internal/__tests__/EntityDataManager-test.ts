@@ -1207,6 +1207,67 @@ describe(EntityDataManager, () => {
     ).rejects.toThrow('Invalid load: TestEntity (nullableField = undefined)');
   });
 
+  it('matches distinct equal Date instances on SingleFieldHolder loads', async () => {
+    const timestamp = new Date('2025-01-01T00:00:00.000Z');
+    const objects = new Map<string, TestFields[]>([
+      [
+        testEntityConfiguration.tableName,
+        [
+          {
+            customIdField: '1',
+            testIndexedField: 'unique1',
+            stringField: 'hello',
+            intField: 1,
+            dateField: new Date(timestamp.getTime()),
+            nullableField: null,
+          },
+        ],
+      ],
+    ]);
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      objects,
+    );
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+    const cacheAdapter = new NoCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const queryContext = queryContextProvider.getQueryContext();
+
+    // Simulate Postgres returning a fresh Date instance with the same timestamp
+    jest.spyOn(databaseAdapter as any, 'fetchManyWhereInternalAsync').mockResolvedValueOnce([
+      {
+        custom_id: '1',
+        test_indexed_field: 'unique1',
+        string_field: 'hello',
+        int_field: 1,
+        date_field: new Date(timestamp.getTime()),
+        nullable_field: null,
+      },
+    ]);
+
+    const queryDate = new Date(timestamp.getTime());
+    const result = await entityDataManager.loadManyEqualingAsync(
+      queryContext,
+      new SingleFieldHolder<TestFields, 'customIdField', 'dateField'>('dateField'),
+      [new SingleFieldValueHolder(queryDate)],
+    );
+    expect(result.get(new SingleFieldValueHolder(queryDate))).toHaveLength(1);
+    expect(result.get(new SingleFieldValueHolder(queryDate))?.[0]?.customIdField).toBe('1');
+    expect(result.get(new SingleFieldValueHolder(new Date(timestamp.getTime())))).toHaveLength(1);
+  });
+
   it('throws when a composite value load-by value is null or undefined', async () => {
     const objects = getObjects();
     const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(

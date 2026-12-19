@@ -8,7 +8,12 @@ import type {
   ReadonlyEntity,
   ViewerContext,
 } from '@expo/entity';
-import { EntityNotFoundError, mapMap } from '@expo/entity';
+import {
+  EntityNotFoundError,
+  mapMap,
+  SingleFieldValueHolder,
+  SingleFieldValueHolderMap,
+} from '@expo/entity';
 import type { Result } from '@expo/results';
 import { result } from '@expo/results';
 import assert from 'assert';
@@ -512,12 +517,24 @@ export class AuthorizationResultBasedKnexEntityLoader<
           )
         : [];
 
-    const idsToFieldObjects = new Map<TFields[TIDField], readonly Readonly<TFields>[]>(
-      ids.map((id) => [id, []]),
-    );
+    const fieldObjectsByValue = new SingleFieldValueHolderMap<
+      TFields,
+      TIDField,
+      Readonly<TFields>[]
+    >();
     for (const fieldObject of fieldObjects) {
-      const id = fieldObject[idField];
-      idsToFieldObjects.set(id, [...(idsToFieldObjects.get(id) ?? []), fieldObject]);
+      const idHolder = new SingleFieldValueHolder<TFields, TIDField>(fieldObject[idField]);
+      const existing = fieldObjectsByValue.get(idHolder);
+      if (existing) {
+        existing.push(fieldObject);
+      } else {
+        fieldObjectsByValue.set(idHolder, [fieldObject]);
+      }
+    }
+
+    const idsToFieldObjects = new Map<TFields[TIDField], readonly Readonly<TFields>[]>();
+    for (const id of ids) {
+      idsToFieldObjects.set(id, fieldObjectsByValue.get(new SingleFieldValueHolder(id)) ?? []);
     }
 
     const idsToEntityResults =

@@ -740,4 +740,70 @@ describe(AuthorizationResultBasedEntityLoader, () => {
       entityLoader.loadManyByFieldEqualingManyAsync('customIdField', [loadByValue]),
     ).rejects.toEqual(error);
   });
+
+  it('keys loadManyByFieldEqualingManyAsync results by caller Date references even after value-based deserialization', async () => {
+    const viewerContext = instance(mock(ViewerContext));
+    const privacyPolicyEvaluationContext =
+      instance(
+        mock<
+          EntityPrivacyPolicyEvaluationContext<
+            TestFields,
+            'customIdField',
+            ViewerContext,
+            TestEntity
+          >
+        >(),
+      );
+    const metricsAdapter = instance(mock<IEntityMetricsAdapter>());
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const privacyPolicy = new TestEntityPrivacyPolicy();
+    const dataManagerMock = mock<EntityDataManager<TestFields, 'customIdField'>>();
+
+    const ts = new Date('2025-06-01T00:00:00.000Z');
+    const id1 = uuidv4();
+    const row: TestFields = {
+      customIdField: id1,
+      testIndexedField: 'u1',
+      stringField: 'hello',
+      intField: 1,
+      dateField: new Date(ts.getTime()),
+      nullableField: null,
+    };
+
+    const resultMap = new SingleFieldHolder<TestFields, 'customIdField', 'dateField'>(
+      'dateField',
+    ).vendNewLoadValueMap<readonly Readonly<TestFields>[]>();
+    resultMap.set(new SingleFieldValueHolder(new Date(ts.getTime())), [row]);
+
+    when(dataManagerMock.loadManyEqualingAsync(queryContext, anything(), anything())).thenResolve(
+      resultMap,
+    );
+
+    const constructionUtils = new EntityConstructionUtils(
+      viewerContext,
+      queryContext,
+      privacyPolicyEvaluationContext,
+      testEntityConfiguration,
+      TestEntity,
+      undefined,
+      privacyPolicy,
+      metricsAdapter,
+    );
+    const entityLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(dataManagerMock),
+      constructionUtils,
+    );
+
+    const callerDate1 = new Date(ts.getTime());
+    const callerDate2 = new Date(ts.getTime());
+    const [r1, r2] = await Promise.all([
+      entityLoader.loadByFieldEqualingAsync('dateField', callerDate1),
+      entityLoader.loadByFieldEqualingAsync('dateField', callerDate2),
+    ]);
+    expect(r1?.enforceValue().getID()).toBe(id1);
+    expect(r2?.enforceValue().getID()).toBe(id1);
+  });
 });
