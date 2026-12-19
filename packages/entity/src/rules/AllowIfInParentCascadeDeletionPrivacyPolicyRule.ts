@@ -168,7 +168,8 @@ export class AllowIfInParentCascadeDeletionPrivacyPolicyRule<
       : entityBeingDeleted.getID();
 
     if (
-      valueInThisEntityReferencingParent &&
+      valueInThisEntityReferencingParent !== null &&
+      valueInThisEntityReferencingParent !== undefined &&
       valueInThisEntityReferencingParent === valueInParent
     ) {
       return RuleEvaluationResult.ALLOW;
@@ -180,7 +181,8 @@ export class AllowIfInParentCascadeDeletionPrivacyPolicyRule<
       evaluationContext.previousValue?.getField(this.directive.fieldIdentifyingParentEntity);
 
     if (
-      valueInPreviousValueOfThisEntityReferencingParent &&
+      valueInPreviousValueOfThisEntityReferencingParent !== null &&
+      valueInPreviousValueOfThisEntityReferencingParent !== undefined &&
       valueInPreviousValueOfThisEntityReferencingParent === valueInParent &&
       valueInThisEntityReferencingParent === null
     ) {

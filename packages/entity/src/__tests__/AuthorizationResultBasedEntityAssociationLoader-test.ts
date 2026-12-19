@@ -339,4 +339,34 @@ describe(AuthorizationResultBasedEntityAssociationLoader, () => {
       expect(loadedResult).toBeNull();
     });
   });
+
+  describe('falsy non-null foreign keys', () => {
+    it('loads associated entities when foreign key field value is 0 or empty string', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new TestViewerContext(companionProvider);
+
+      const targetByZero = await enforceAsyncResult(
+        TestEntity.creatorWithAuthorizationResults(viewerContext)
+          .setField('intField', 0)
+          .createAsync(),
+      );
+      const targetByEmptyString = await enforceAsyncResult(
+        TestEntity.creatorWithAuthorizationResults(viewerContext)
+          .setField('stringField', '')
+          .createAsync(),
+      );
+
+      const loadedByZero = await targetByZero
+        .associationLoaderWithAuthorizationResults()
+        .loadAssociatedEntityByFieldEqualingAsync('intField', TestEntity, 'intField');
+      expect(loadedByZero?.enforceValue().getID()).toBe(targetByZero.getID());
+
+      const loadedManyByEmpty = await targetByEmptyString
+        .associationLoaderWithAuthorizationResults()
+        .loadManyAssociatedEntitiesByFieldEqualingAsync('stringField', TestEntity, 'stringField');
+      expect(loadedManyByEmpty.map((r) => r.enforceValue().getID())).toContain(
+        targetByEmptyString.getID(),
+      );
+    });
+  });
 });
