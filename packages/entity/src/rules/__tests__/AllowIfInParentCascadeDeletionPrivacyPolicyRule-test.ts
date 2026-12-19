@@ -368,3 +368,59 @@ describePrivacyPolicyRule(
     ],
   },
 );
+
+// Test falsy non-null foreign key (empty string)
+const parentEntityWithEmptyNameMock = mock(TestParentEntity);
+when(parentEntityWithEmptyNameMock.getField('name')).thenReturn('');
+const parentEntityWithEmptyName = instance(parentEntityWithEmptyNameMock);
+Object.setPrototypeOf(parentEntityWithEmptyName, TestParentEntity.prototype);
+
+const childEntityWithEmptyNameRefMock = mock(TestChildEntity);
+when(childEntityWithEmptyNameRefMock.getField('parent_name')).thenReturn('');
+
+describePrivacyPolicyRule(
+  new AllowIfInParentCascadeDeletionPrivacyPolicyRule<
+    ChildFields,
+    'id',
+    ViewerContext,
+    TestChildEntity,
+    ParentFields,
+    'id',
+    TestParentEntity,
+    TestParentPrivacyPolicy
+  >({
+    fieldIdentifyingParentEntity: 'parent_name',
+    parentEntityClass: TestParentEntity,
+    parentEntityLookupByField: 'name',
+  }),
+  {
+    allowCases: [
+      {
+        viewerContext: instance(mock(ViewerContext)),
+        queryContext: instance(mock(EntityQueryContext)),
+        evaluationContext: {
+          action: anything(),
+          previousValue: null,
+          cascadingDeleteCause: {
+            entity: parentEntityWithEmptyName,
+            cascadingDeleteCause: null,
+          },
+        },
+        entity: instance(childEntityWithEmptyNameRefMock),
+      },
+      {
+        viewerContext: instance(mock(ViewerContext)),
+        queryContext: instance(mock(EntityQueryContext)),
+        evaluationContext: {
+          action: anything(),
+          previousValue: instance(childEntityWithEmptyNameRefMock),
+          cascadingDeleteCause: {
+            entity: parentEntityWithEmptyName,
+            cascadingDeleteCause: null,
+          },
+        },
+        entity: instance(childEntityWithNameRefMockWithNullifiedField),
+      },
+    ],
+  },
+);
