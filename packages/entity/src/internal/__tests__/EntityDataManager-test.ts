@@ -593,6 +593,47 @@ describe(EntityDataManager, () => {
     cacheSpy.mockReset();
   });
 
+  it('loads a value that is invalidated between two loads in the same batch', async () => {
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, getObjects()),
+    );
+    const entityCache = new ReadThroughEntityCache(
+      testEntityConfiguration,
+      new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+    );
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      entityCache,
+      new StubQueryContextProvider(),
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const cacheSpy = jest.spyOn(entityCache, 'readManyThroughAsync');
+
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const value = new SingleFieldValueHolder<TestFields, 'customIdField'>('1');
+    const loadAsync = async (): Promise<readonly Readonly<TestFields>[] | undefined> => {
+      const queryContext = new StubQueryContextProvider().getQueryContext();
+      const results = await entityDataManager.loadManyEqualingAsync(queryContext, key, [value]);
+      return results.get(value);
+    };
+
+    const [objectsBefore, objectsAfter] = await Promise.all([
+      loadAsync(),
+      entityDataManager.invalidateKeyValuePairsAsync([[key, value]]).then(loadAsync),
+    ]);
+
+    expect(objectsBefore).toMatchObject([{ customIdField: '1' }]);
+    expect(objectsAfter).toMatchObject([{ customIdField: '1' }]);
+
+    // Check that both loads share a batch, which therefore contains the value twice
+    expect(cacheSpy).toHaveBeenCalledTimes(1);
+    expect(cacheSpy.mock.calls[0]![1]).toEqual([value, value]);
+  });
+
   it('invalidates all fields for an object', async () => {
     const objects = getObjects();
     const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(

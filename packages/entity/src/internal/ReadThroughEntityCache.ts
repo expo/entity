@@ -86,8 +86,11 @@ export class ReadThroughEntityCache<
 
     const cacheLoadResults = await this.entityCacheAdapter.loadManyAsync(key, values);
 
+    // Accept one result per distinct value because a DataLoader batch repeats a value that is
+    // invalidated between two loads
     invariant(
-      cacheLoadResults.size === values.length,
+      cacheLoadResults.size === values.length ||
+        cacheLoadResults.size === new Set(values.map((value) => value.serialize())).size,
       `${this.constructor.name} loadMany should return a result for each value`,
     );
 
