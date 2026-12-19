@@ -3,7 +3,7 @@ import invariant from 'invariant';
 import type { ISecondaryEntityCache } from './EntitySecondaryCacheLoader.ts';
 import type { IEntityGenericCacher } from './IEntityGenericCacher.ts';
 import { CacheStatus } from './internal/ReadThroughEntityCache.ts';
-import { filterMap, zipToMap } from './utils/collections/maps.ts';
+import { filterMap } from './utils/collections/maps.ts';
 
 /**
  * A custom secondary read-through entity cache is a way to add a custom second layer of caching for a particular
@@ -26,13 +26,22 @@ export abstract class GenericSecondaryEntityCache<
       fetcherLoadParamsArray: readonly Readonly<TLoadParams>[],
     ) => Promise<ReadonlyMap<Readonly<TLoadParams>, Readonly<TFields> | null>>,
   ): Promise<ReadonlyMap<Readonly<TLoadParams>, Readonly<TFields> | null>> {
-    const cacheKeys = loadParamsArray.map(this.constructCacheKey);
-    const cacheKeyToLoadParamsMap = zipToMap(cacheKeys, loadParamsArray);
+    const cacheKeyToLoadParamsMap = new Map<string, Readonly<TLoadParams>[]>();
+    for (const loadParams of loadParamsArray) {
+      const cacheKey = this.constructCacheKey(loadParams);
+      const existing = cacheKeyToLoadParamsMap.get(cacheKey);
+      if (existing) {
+        existing.push(loadParams);
+      } else {
+        cacheKeyToLoadParamsMap.set(cacheKey, [loadParams]);
+      }
+    }
+    const uniqueCacheKeys = Array.from(cacheKeyToLoadParamsMap.keys());
 
-    const cacheLoadResults = await this.cacher.loadManyAsync(cacheKeys);
+    const cacheLoadResults = await this.cacher.loadManyAsync(uniqueCacheKeys);
 
     invariant(
-      cacheLoadResults.size === loadParamsArray.length,
+      cacheLoadResults.size === uniqueCacheKeys.length,
       `${this.constructor.name} loadMany should return a result for each key`,
     );
 
@@ -46,46 +55,54 @@ export abstract class GenericSecondaryEntityCache<
     // put cache hits and negative cache hits in result map
     const results: Map<Readonly<TLoadParams>, Readonly<TFields> | null> = new Map();
     cacheLoadResults.forEach((cacheLoadResult, cacheKey) => {
+      const matchingLoadParams = cacheKeyToLoadParamsMap.get(cacheKey);
+      invariant(matchingLoadParams !== undefined, 'load params should be in cache key map');
       if (cacheLoadResult.status === CacheStatus.HIT) {
-        const loadParams = cacheKeyToLoadParamsMap.get(cacheKey);
-        invariant(loadParams !== undefined, 'load params should be in cache key map');
-        results.set(loadParams, cacheLoadResult.item);
+        for (const loadParams of matchingLoadParams) {
+          results.set(loadParams, cacheLoadResult.item);
+        }
       } else if (cacheLoadResult.status === CacheStatus.NEGATIVE) {
-        const loadParams = cacheKeyToLoadParamsMap.get(cacheKey);
-        invariant(loadParams !== undefined, 'load params should be in cache key map');
-        results.set(loadParams, null);
+        for (const loadParams of matchingLoadParams) {
+          results.set(loadParams, null);
+        }
       }
     });
 
     // fetch any misses from DB, add DB objects to results, cache DB results, inform cache of any missing DB results
     if (cacheKeysToFetch.length > 0) {
-      const loadParamsToFetch = cacheKeysToFetch.map((cacheKey) => {
-        const loadParams = cacheKeyToLoadParamsMap.get(cacheKey);
-        invariant(loadParams !== undefined, 'load params should be in cache key map');
-        return loadParams;
+      const representativeLoadParamsToFetch = cacheKeysToFetch.map((cacheKey) => {
+        const matchingLoadParams = cacheKeyToLoadParamsMap.get(cacheKey);
+        invariant(
+          matchingLoadParams !== undefined && matchingLoadParams.length > 0,
+          'load params should be in cache key map',
+        );
+        return matchingLoadParams[0]!;
       });
-      const fetchResults = await fetcher(loadParamsToFetch);
+      const fetchResults = await fetcher(representativeLoadParamsToFetch);
 
-      const fetchMisses = loadParamsToFetch.filter((loadParams) => {
-        // all values of fetchResults should be field objects or undefined
-        return !fetchResults.get(loadParams);
-      });
-
-      for (const fetchMiss of fetchMisses) {
-        results.set(fetchMiss, null);
-      }
-
+      const fetchMissKeys: string[] = [];
       const objectsToCache: Map<string, Readonly<TFields>> = new Map();
-      for (const [loadParams, object] of fetchResults.entries()) {
+      for (let i = 0; i < cacheKeysToFetch.length; i++) {
+        const cacheKey = cacheKeysToFetch[i]!;
+        const representativeLoadParams = representativeLoadParamsToFetch[i]!;
+        const matchingLoadParams = cacheKeyToLoadParamsMap.get(cacheKey)!;
+        const object = fetchResults.get(representativeLoadParams);
         if (object) {
-          objectsToCache.set(this.constructCacheKey(loadParams), object);
-          results.set(loadParams, object);
+          objectsToCache.set(cacheKey, object);
+          for (const loadParams of matchingLoadParams) {
+            results.set(loadParams, object);
+          }
+        } else {
+          fetchMissKeys.push(cacheKey);
+          for (const loadParams of matchingLoadParams) {
+            results.set(loadParams, null);
+          }
         }
       }
 
       await Promise.all([
         this.cacher.cacheManyAsync(objectsToCache),
-        this.cacher.cacheDBMissesAsync(fetchMisses.map(this.constructCacheKey)),
+        this.cacher.cacheDBMissesAsync(fetchMissKeys),
       ]);
     }
 
@@ -98,7 +115,7 @@ export abstract class GenericSecondaryEntityCache<
    * @param loadParamsArray - load params to invalidate
    */
   public invalidateManyAsync(loadParamsArray: readonly Readonly<TLoadParams>[]): Promise<void> {
-    const cacheKeys = loadParamsArray.map(this.constructCacheKey);
-    return this.cacher.invalidateManyAsync(cacheKeys);
+    const uniqueCacheKeys = Array.from(new Set(loadParamsArray.map(this.constructCacheKey)));
+    return this.cacher.invalidateManyAsync(uniqueCacheKeys);
   }
 }

@@ -23,20 +23,33 @@ export class GenericEntityCacheAdapter<
     key: TLoadKey,
     values: readonly TLoadValue[],
   ): Promise<ReadonlyMap<TLoadValue, CacheLoadResult<TFields>>> {
-    const redisCacheKeyToFieldValueMapping = new Map(
-      values.map((value) => [this.genericCacher.makeCacheKeyForStorage(key, value), value]),
-    );
+    const cacheKeyToFieldValueMapping = new Map<string, TLoadValue>();
+    for (const value of values) {
+      const cacheKey = this.genericCacher.makeCacheKeyForStorage(key, value);
+      const existingValue = cacheKeyToFieldValueMapping.get(cacheKey);
+      if (existingValue !== undefined) {
+        invariant(
+          existingValue.serialize() === value.serialize(),
+          'Cache key collision: %s and %s both map to cache key %s',
+          existingValue,
+          value,
+          cacheKey,
+        );
+      } else {
+        cacheKeyToFieldValueMapping.set(cacheKey, value);
+      }
+    }
     const cacheResults = await this.genericCacher.loadManyAsync(
-      Array.from(redisCacheKeyToFieldValueMapping.keys()),
+      Array.from(cacheKeyToFieldValueMapping.keys()),
     );
 
     const result = key.vendNewLoadValueMap<CacheLoadResult<TFields>>();
-    for (const [redisCacheKey, cacheResult] of cacheResults) {
-      const fieldValue = redisCacheKeyToFieldValueMapping.get(redisCacheKey);
+    for (const [cacheKey, cacheResult] of cacheResults) {
+      const fieldValue = cacheKeyToFieldValueMapping.get(cacheKey);
       invariant(
         fieldValue !== undefined,
         'Unspecified cache key %s returned from generic cacher',
-        redisCacheKey,
+        cacheKey,
       );
       result.set(fieldValue, cacheResult);
     }
