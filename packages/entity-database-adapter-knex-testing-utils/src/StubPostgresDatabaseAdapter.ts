@@ -174,7 +174,7 @@ export class StubPostgresDatabaseAdapter<
 
     const orderBy = querySelectionModifiers.orderBy;
     if (orderBy !== undefined) {
-      filteredObjects = filteredObjects.sort((a, b) =>
+      filteredObjects = [...filteredObjects].sort((a, b) =>
         StubPostgresDatabaseAdapter.compareByOrderBys(orderBy, a, b),
       );
     }

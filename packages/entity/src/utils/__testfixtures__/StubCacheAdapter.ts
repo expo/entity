@@ -153,11 +153,14 @@ export class InMemoryFullCacheStubCacheAdapter<
   >(key: TLoadKey, value: TLoadValue): string {
     const cacheKeyType = key.getLoadMethodType();
     const parts = key.createCacheKeyPartsForLoadValue(this.entityConfiguration, value);
+    const delimiter = ':';
     return [
       this.entityConfiguration.tableName,
       cacheKeyType,
       `v${this.entityConfiguration.cacheKeyVersion}`,
       ...parts,
-    ].join(':');
+    ]
+      .map((part) => part.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`))
+      .join(delimiter);
   }
 }

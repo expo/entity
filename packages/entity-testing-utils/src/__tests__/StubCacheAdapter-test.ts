@@ -133,4 +133,42 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
   });
+
+  it('escapes colons in composite cache keys to prevent key collisions', async () => {
+    const adapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const key = new CompositeFieldHolder<TestFields, 'customIdField'>([
+      'stringField',
+      'testIndexedField',
+    ]);
+    const v1 = new CompositeFieldValueHolder<
+      TestFields,
+      readonly ['stringField', 'testIndexedField']
+    >({
+      stringField: 'x:y',
+      testIndexedField: 'z',
+    });
+    const v2 = new CompositeFieldValueHolder<
+      TestFields,
+      readonly ['stringField', 'testIndexedField']
+    >({
+      stringField: 'x',
+      testIndexedField: 'y:z',
+    });
+
+    const fields1: TestFields = {
+      customIdField: 'id1',
+      stringField: 'x:y',
+      testIndexedField: 'z',
+      intField: 1,
+      dateField: new Date(),
+      nullableField: null,
+    };
+
+    await adapter.cacheManyAsync(key, new Map([[v1, fields1]]));
+    const loaded = await adapter.loadManyAsync(key, [v1, v2]);
+    expect(loaded.get(v1)).toEqual({ status: CacheStatus.HIT, item: fields1 });
+    expect(loaded.get(v2)).toEqual({ status: CacheStatus.MISS });
+  });
 });
