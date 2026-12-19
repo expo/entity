@@ -219,5 +219,29 @@ describe(EntityConfiguration, () => {
         `Entity field "count" has disallowed column name "${RESERVED_ENTITY_COUNT_QUERY_ALIAS}" which is reserved for count queries. Choose a different column name.`,
       );
     });
+
+    it('disallows duplicate column names across schema fields', () => {
+      expect(
+        () =>
+          new EntityConfiguration<{ id: string; field1: string; field2: string }, 'id'>({
+            idField: 'id',
+            tableName: 'blah_table',
+            schema: {
+              id: new UUIDField({
+                columnName: 'id',
+                cache: false,
+              }),
+              field1: new StringField({
+                columnName: 'duplicate_col',
+              }),
+              field2: new StringField({
+                columnName: 'duplicate_col',
+              }),
+            },
+            databaseAdapterFlavor: 'postgres',
+            cacheAdapterFlavor: 'redis',
+          }),
+      ).toThrow('Entity fields "field1" and "field2" share duplicate column name "duplicate_col".');
+    });
   });
 });

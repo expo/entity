@@ -205,13 +205,22 @@ export class EntityConfiguration<
       }
     }
 
-    // check for column named RESERVED_ENTITY_COUNT_QUERY_ALIAS which is used for count queries and would cause issues if used as a column name for an entity field
+    // check for column named RESERVED_ENTITY_COUNT_QUERY_ALIAS and duplicate column names
+    const seenColumnNames = new Map<string, keyof TFields>();
     for (const [fieldName, fieldDefinition] of schemaMap) {
       if (fieldDefinition.columnName === RESERVED_ENTITY_COUNT_QUERY_ALIAS) {
         throw new Error(
           `Entity field "${String(fieldName)}" has disallowed column name "${RESERVED_ENTITY_COUNT_QUERY_ALIAS}" which is reserved for count queries. Choose a different column name.`,
         );
       }
+
+      const existingFieldName = seenColumnNames.get(fieldDefinition.columnName);
+      if (existingFieldName !== undefined) {
+        throw new Error(
+          `Entity fields "${String(existingFieldName)}" and "${String(fieldName)}" share duplicate column name "${fieldDefinition.columnName}".`,
+        );
+      }
+      seenColumnNames.set(fieldDefinition.columnName, fieldName);
     }
 
     return schemaMap;

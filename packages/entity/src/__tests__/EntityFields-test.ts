@@ -61,14 +61,24 @@ describeFieldTestCase(
   [uuidv1(), uuidv3('wat', uuidv3.DNS), uuidv4(), uuidv5('wat', uuidv5.DNS), uuidv7()],
   [uuidv4().replace('-', ''), '', 'hello', uuidv4().toUpperCase()],
 );
-describeFieldTestCase(new DateField({ columnName: 'wat' }), [new Date()], [Date.now()]);
+describeFieldTestCase(
+  new DateField({ columnName: 'wat' }),
+  [new Date()],
+  [Date.now(), new Date(NaN)],
+);
 describeFieldTestCase(new BooleanField({ columnName: 'wat' }), [true, false], [0, 1, '']);
 describeFieldTestCase(new IntField({ columnName: 'wat' }), [1], ['1', 0.5, true]);
-describeFieldTestCase(new FloatField({ columnName: 'wat' }), [1, 0.5, -0.5], ['1']);
+describeFieldTestCase(
+  new FloatField({ columnName: 'wat' }),
+  [1, 0.5, -0.5],
+  ['1', NaN, Infinity, -Infinity],
+);
+const sparseStringArray: string[] = [];
+sparseStringArray[1] = 'hello';
 describeFieldTestCase(
   new StringArrayField({ columnName: 'wat' }),
   [[['what']] as any, [[]] as any], // jest test cases need extra wrapping array
-  ['hello'],
+  ['hello', [sparseStringArray] as any],
 );
 describeFieldTestCase(new JSONObjectField({ columnName: 'wat' }), [{}], [true, 'hello']);
 describeFieldTestCase(new EnumField({ columnName: 'wat' }), ['hello', 1], [true]);
@@ -93,6 +103,15 @@ describeFieldTestCase(
   new StrictEnumField({ columnName: 'wat', enum: NumericTestEnum }),
   [NumericTestEnum.ADMIN, NumericTestEnum.USER],
   ['ADMIN', 'USER', 2, true],
+);
+
+describeFieldTestCase(
+  new StrictEnumField({
+    columnName: 'wat',
+    enum: { '200': 'HTTP_OK', ' ': 'SPACE', OK: 'PLAIN' },
+  }),
+  ['HTTP_OK', 'SPACE', 'PLAIN'],
+  ['200', ' ', 'OK', 200],
 );
 
 describeFieldTestCase(
