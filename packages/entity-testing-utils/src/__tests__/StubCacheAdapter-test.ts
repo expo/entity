@@ -133,4 +133,49 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
   });
+
+  it.each([
+    {
+      character: 'colons',
+      cachedFields: { stringField: 'x:y', testIndexedField: 'z' },
+      uncachedFields: { stringField: 'x', testIndexedField: 'y:z' },
+    },
+    {
+      character: 'backslashes',
+      cachedFields: { stringField: 'a\\', testIndexedField: 'b:c' },
+      uncachedFields: { stringField: 'a:b\\', testIndexedField: 'c' },
+    },
+  ])(
+    'distinguishes composite values that contain $character',
+    async ({ cachedFields, uncachedFields }) => {
+      const adapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+        testEntityConfiguration,
+      );
+      const key = new CompositeFieldHolder<TestFields, 'customIdField'>([
+        'stringField',
+        'testIndexedField',
+      ]);
+      const cachedValue = new CompositeFieldValueHolder(cachedFields);
+      const uncachedValue = new CompositeFieldValueHolder(uncachedFields);
+
+      await adapter.cacheDBMissesAsync(key, [cachedValue]);
+
+      const results = await adapter.loadManyAsync(key, [cachedValue, uncachedValue]);
+      expect(results.get(cachedValue)).toEqual({ status: CacheStatus.NEGATIVE });
+      expect(results.get(uncachedValue)).toEqual({ status: CacheStatus.MISS });
+    },
+  );
+
+  it('starts cache keys with the table name and a colon', async () => {
+    const cache = new Map();
+    const adapter = new InMemoryFullCacheStubCacheAdapter(testEntityConfiguration, cache);
+
+    await adapter.cacheDBMissesAsync(new SingleFieldHolder('stringField'), [
+      new SingleFieldValueHolder('huh'),
+    ]);
+
+    expect([...cache.keys()]).toEqual([
+      expect.stringMatching(new RegExp(`^${testEntityConfiguration.tableName}:`)),
+    ]);
+  });
 });
