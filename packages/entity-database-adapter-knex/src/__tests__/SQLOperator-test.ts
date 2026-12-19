@@ -578,6 +578,47 @@ describe('SQLOperator', () => {
       });
     });
 
+    describe('array operator values', () => {
+      it('rejects null at compile time and at runtime', () => {
+        const values: (string | null)[] = ['a', null];
+
+        // @ts-expect-error values must not be null
+        expect(() => SQLExpression.inArray('nullableField', values)).toThrow(
+          'inArray received a null or undefined value, which SQL IN never matches',
+        );
+        // @ts-expect-error values must not be null
+        expect(() => SQLExpression.anyArray('nullableField', values)).toThrow(
+          'anyArray received a null or undefined value, which SQL = ANY never matches',
+        );
+        // @ts-expect-error values must not be null
+        expect(() => SQLExpression.notInArray('nullableField', values)).toThrow(
+          'notInArray received a null or undefined value, which makes SQL NOT IN match no rows',
+        );
+      });
+
+      it.each([
+        ['undefined', ['a', undefined]],
+        ['a hole in a sparse array', Array(1)],
+      ])('rejects %s at runtime', (_description, values: any[]) => {
+        expect(() => SQLExpression.inArray('nullableField', values)).toThrow(
+          'inArray received a null or undefined value',
+        );
+      });
+
+      it('accepts every non-null value when the field type cannot be inferred', () => {
+        interface Address {
+          city: string;
+        }
+        const addresses: Address[] = [{ city: 'Oslo' }];
+
+        const fragment = SQLExpression.inArray('stringField', addresses);
+        expect(fragment.getKnexBindings(getColumnForField)).toEqual([
+          'string_field',
+          { city: 'Oslo' },
+        ]);
+      });
+    });
+
     describe(SQLExpression.between, () => {
       it('generates BETWEEN clause with numbers', () => {
         const fragment = SQLExpression.between('intField', 18, 65);
@@ -1261,34 +1302,7 @@ describe('SQLOperator', () => {
         expect(expr.sql).toBe('?? #> ?');
         expect(expr.getKnexBindings(getColumnForField)).toEqual([
           'string_field',
-          '{user,address,city}',
-        ]);
-      });
-
-      it('jsonDeepPath properly quotes path elements with special characters', () => {
-        const fragment = SQLExpression.jsonDeepPath('stringField', ['user', 'first,last', 'na}me']);
-
-        expect(fragment.getKnexBindings(getColumnForField)).toEqual([
-          'string_field',
-          '{user,"first,last","na}me"}',
-        ]);
-      });
-
-      it('jsonDeepPath properly quotes empty path elements', () => {
-        const fragment = SQLExpression.jsonDeepPath('stringField', ['user', '']);
-
-        expect(fragment.getKnexBindings(getColumnForField)).toEqual(['string_field', '{user,""}']);
-      });
-
-      it('jsonDeepPath properly escapes quotes and backslashes in path elements', () => {
-        const fragment = SQLExpression.jsonDeepPath('stringField', [
-          'key"with"quotes',
-          'back\\slash',
-        ]);
-
-        expect(fragment.getKnexBindings(getColumnForField)).toEqual([
-          'string_field',
-          '{"key\\"with\\"quotes","back\\\\slash"}',
+          ['user', 'address', 'city'],
         ]);
       });
 
@@ -1299,7 +1313,7 @@ describe('SQLOperator', () => {
         ]);
         expect(expr).toBeInstanceOf(SQLChainableFragment);
         expect(expr.sql).toBe('?? #> ?');
-        expect(expr.getKnexBindings(getColumnForField)).toEqual(['string_field', '{user,city}']);
+        expect(expr.getKnexBindings(getColumnForField)).toEqual(['string_field', ['user', 'city']]);
       });
 
       it('jsonDeepPathText returns an SQLChainableFragment with correct base SQL', () => {
@@ -1308,7 +1322,7 @@ describe('SQLOperator', () => {
         expect(expr.sql).toBe('?? #>> ?');
         expect(expr.getKnexBindings(getColumnForField)).toEqual([
           'string_field',
-          '{user,address,city}',
+          ['user', 'address', 'city'],
         ]);
       });
 
@@ -1319,7 +1333,7 @@ describe('SQLOperator', () => {
         );
         expect(expr).toBeInstanceOf(SQLChainableFragment);
         expect(expr.sql).toBe('?? #>> ?');
-        expect(expr.getKnexBindings(getColumnForField)).toEqual(['string_field', '{user,city}']);
+        expect(expr.getKnexBindings(getColumnForField)).toEqual(['string_field', ['user', 'city']]);
       });
 
       it('cast returns an SQLChainableFragment with correct base SQL', () => {
@@ -1366,6 +1380,11 @@ describe('SQLOperator', () => {
           'string_field',
           'fallback',
         ]);
+      });
+
+      it('coalesce rejects zero arguments', () => {
+        // @ts-expect-error coalesce requires at least one argument
+        expect(() => SQLExpression.coalesce()).toThrow('coalesce received no arguments');
       });
 
       it('lower returns an SQLChainableFragment with correct base SQL', () => {
@@ -1441,7 +1460,7 @@ describe('SQLOperator', () => {
         expect(fragment.sql).toBe('(?? #> ?)::int > ?');
         expect(fragment.getKnexBindings(getColumnForField)).toEqual([
           'string_field',
-          '{stats,count}',
+          ['stats', 'count'],
           10,
         ]);
       });

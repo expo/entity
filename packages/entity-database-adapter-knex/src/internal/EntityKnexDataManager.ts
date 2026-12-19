@@ -416,17 +416,14 @@ export class EntityKnexDataManager<
     const limit = isForward ? args.first : args.last;
     const cursor = isForward ? args.after : args.before;
 
-    // Decode cursor
-    const decodedExternalCursorEntityID = cursor ? this.decodeOpaqueCursor(cursor) : null;
-
     // Get ordering from strategy
     const orderByClauses = paginationProvider.buildOrderBy(direction);
 
     // Build WHERE clause with cursor condition
     const baseWhere = paginationProvider.whereClause;
-    const cursorCondition = decodedExternalCursorEntityID
+    const cursorCondition = cursor
       ? paginationProvider.buildCursorCondition(
-          decodedExternalCursorEntityID,
+          this.decodeOpaqueCursor(cursor),
           direction,
           orderByClauses,
         )
@@ -592,13 +589,15 @@ export class EntityKnexDataManager<
       );
     }
 
-    if (typeof parsedCursor === 'object' && 'id' in parsedCursor) {
-      return parsedCursor.id;
+    // Reject arrays and objects as well as null. They are never entity IDs, and the sql template
+    // expands an array into a parameter list, which can produce invalid SQL.
+    const id = parsedCursor?.id;
+    if (id === undefined || typeof id === 'object') {
+      throw new EntityDatabaseAdapterPaginationCursorInvalidError(
+        `Cursor does not contain an entity ID in its "id" field. Pass a cursor from an earlier page load or from getPaginationCursorForEntity(). Parsed cursor: ${JSON.stringify(parsedCursor)}`,
+      );
     }
-
-    throw new EntityDatabaseAdapterPaginationCursorInvalidError(
-      `Cursor is missing required 'id' field. Parsed cursor: ${JSON.stringify(parsedCursor)}`,
-    );
+    return id;
   }
 
   private resolveSearchFieldToSQLFragment(

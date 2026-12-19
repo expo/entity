@@ -2,14 +2,16 @@ import type { EntityQueryContext, IEntityMetricsAdapter } from '@expo/entity';
 import { EntityMetricsLoadType, NoOpEntityMetricsAdapter } from '@expo/entity';
 import { StubQueryContextProvider } from '@expo/entity-testing-utils';
 import { describe, expect, it } from '@jest/globals';
-import { anyNumber, anything, deepEqual, instance, mock, verify, when } from 'ts-mockito';
+import { anyNumber, anything, capture, deepEqual, instance, mock, verify, when } from 'ts-mockito';
 
 import { OrderByOrdering } from '../../BasePostgresEntityDatabaseAdapter.ts';
 import { PaginationStrategy } from '../../PaginationStrategy.ts';
 import { PostgresEntityDatabaseAdapter } from '../../PostgresEntityDatabaseAdapter.ts';
+import type { SQLFragment } from '../../SQLOperator.ts';
 import { sql } from '../../SQLOperator.ts';
 import type { TestFields } from '../../__tests__/fixtures/TestEntity.ts';
 import { TestEntity, testEntityConfiguration } from '../../__tests__/fixtures/TestEntity.ts';
+import { EntityDatabaseAdapterPaginationCursorInvalidError } from '../../errors/KnexEntityDatabaseAdapterError.ts';
 import { EntityKnexDataManager } from '../EntityKnexDataManager.ts';
 
 describe(EntityKnexDataManager, () => {
@@ -583,6 +585,50 @@ describe(EntityKnexDataManager, () => {
         });
 
         expect(result.edges).toEqual([]);
+      });
+    });
+
+    describe('cursor decoding', () => {
+      async function getWhereClauseForCursorAsync(
+        cursorJSON: string,
+      ): Promise<SQLFragment<TestFields>> {
+        const queryContext = instance(mock<EntityQueryContext>());
+        const databaseAdapterMock = mock<
+          PostgresEntityDatabaseAdapter<TestFields, 'customIdField'>
+        >(PostgresEntityDatabaseAdapter);
+        when(databaseAdapterMock.paginationMaxPageSize).thenReturn(undefined);
+        when(
+          databaseAdapterMock.fetchManyBySQLFragmentAsync(queryContext, anything(), anything()),
+        ).thenResolve([]);
+        const entityDataManager = new EntityKnexDataManager(
+          testEntityConfiguration,
+          instance(databaseAdapterMock),
+          new NoOpEntityMetricsAdapter(),
+          TestEntity.name,
+        );
+
+        await entityDataManager.loadPageAsync(queryContext, {
+          first: 10,
+          after: Buffer.from(cursorJSON).toString('base64url'),
+          pagination: { strategy: PaginationStrategy.STANDARD, orderBy: [] },
+        });
+
+        const [, whereClause] = capture(databaseAdapterMock.fetchManyBySQLFragmentAsync).last();
+        return whereClause;
+      }
+
+      it.each(['null', '5', '[]', '{}', '{"id":null}', '{"id":[]}', '{"id":{}}'])(
+        'rejects a cursor that decodes to %s',
+        async (cursorJSON) => {
+          await expect(getWhereClauseForCursorAsync(cursorJSON)).rejects.toThrow(
+            EntityDatabaseAdapterPaginationCursorInvalidError,
+          );
+        },
+      );
+
+      it.each([0, '', false])('applies a cursor whose entity ID is %j', async (id) => {
+        const whereClause = await getWhereClauseForCursorAsync(JSON.stringify({ id }));
+        expect(whereClause.bindings).toContainEqual({ type: 'value', value: id });
       });
     });
   });
