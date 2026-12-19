@@ -164,7 +164,7 @@ export class AuthorizationResultBasedEntityAssociationLoader<
     associatedEntityLookupByField: keyof Pick<TAssociatedFields, TAssociatedSelectedFields>,
   ): Promise<Result<TAssociatedEntity> | null> {
     const associatedFieldValue = this.entity.getField(fieldIdentifyingAssociatedEntity);
-    if (!associatedFieldValue) {
+    if (associatedFieldValue === null || associatedFieldValue === undefined) {
       return null;
     }
     const loader = this.entity
@@ -217,7 +217,7 @@ export class AuthorizationResultBasedEntityAssociationLoader<
     associatedEntityLookupByField: keyof Pick<TAssociatedFields, TAssociatedSelectedFields>,
   ): Promise<readonly Result<TAssociatedEntity>[]> {
     const associatedFieldValue = this.entity.getField(fieldIdentifyingAssociatedEntity);
-    if (!associatedFieldValue) {
+    if (associatedFieldValue === null || associatedFieldValue === undefined) {
       return [];
     }
 

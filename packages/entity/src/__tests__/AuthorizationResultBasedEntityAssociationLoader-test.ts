@@ -339,4 +339,37 @@ describe(AuthorizationResultBasedEntityAssociationLoader, () => {
       expect(loadedResult).toBeNull();
     });
   });
+
+  describe('falsy non-null field values', () => {
+    it.each([
+      ['intField', 0],
+      ['stringField', ''],
+    ] as const)('loads associated entities when %s is %j', async (fieldName, fieldValue) => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new TestViewerContext(companionProvider);
+      // The entity is its own associated entity
+      const testEntity = await enforceAsyncResult(
+        TestEntity.creatorWithAuthorizationResults(viewerContext)
+          .setField(fieldName, fieldValue)
+          .createAsync(),
+      );
+      const associationLoader = testEntity.associationLoaderWithAuthorizationResults();
+
+      const loadedResult = await associationLoader.loadAssociatedEntityByFieldEqualingAsync(
+        fieldName,
+        TestEntity,
+        fieldName,
+      );
+      expect(loadedResult?.enforceValue().getID()).toBe(testEntity.getID());
+
+      const loadedMany = await enforceResultsAsync(
+        associationLoader.loadManyAssociatedEntitiesByFieldEqualingAsync(
+          fieldName,
+          TestEntity,
+          fieldName,
+        ),
+      );
+      expect(loadedMany.map((entity) => entity.getID())).toEqual([testEntity.getID()]);
+    });
+  });
 });
