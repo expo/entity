@@ -53,6 +53,34 @@ describe(EntityFieldDefinition, () => {
     const fieldDefinition = new TestFieldDefinition({ columnName: 'wat', cache: true });
     expect(fieldDefinition.validateInputValue('helloworld')).toBe(true);
   });
+
+  test('disallows caching on DateField and BufferField', () => {
+    const dateField = new DateField({ columnName: 'created_at' });
+    expect(dateField.isCacheable).toBe(false);
+    expect(dateField.cache).toBe(false);
+
+    const bufferField = new BufferField({ columnName: 'payload', cache: false });
+    expect(bufferField.isCacheable).toBe(false);
+    expect(bufferField.cache).toBe(false);
+
+    expect(
+      () =>
+        new DateField({
+          columnName: 'created_at',
+          // @ts-expect-error DateField cannot be cached
+          cache: true,
+        }),
+    ).toThrow('Field "created_at" of type DateField cannot be cached');
+
+    expect(
+      () =>
+        new BufferField({
+          columnName: 'payload',
+          // @ts-expect-error BufferField cannot be cached
+          cache: true,
+        }),
+    ).toThrow('Field "payload" of type BufferField cannot be cached');
+  });
 });
 
 describeFieldTestCase(new StringField({ columnName: 'wat' }), ['hello', ''], [1, true, {}, [[]]]);

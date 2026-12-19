@@ -70,14 +70,13 @@ export const redisTestEntityConfiguration = new EntityConfiguration<RedisTestEnt
     }),
     bufferField: new BufferField({
       columnName: 'buffer_field',
-      cache: true,
     }),
   },
   databaseAdapterFlavor: 'postgres',
   cacheAdapterFlavor: 'redis',
   compositeFieldDefinitions: [
     { compositeField: ['id', 'name'], cache: true },
-    { compositeField: ['id', 'dateField'], cache: true },
-    { compositeField: ['id', 'bufferField'], cache: true },
+    { compositeField: ['id', 'dateField'], cache: false },
+    { compositeField: ['id', 'bufferField'], cache: false },
   ],
 });

@@ -15,22 +15,41 @@ import { invertMap, mapMap, reduceMap } from './utils/collections/maps.ts';
 export type EntityCompositeField<TFields extends Record<string, any>> = readonly (keyof TFields)[];
 
 /**
+ * Keys of `TFields` whose field types are eligible for caching (excludes `Date` and `Buffer`).
+ */
+export type EntityCacheableFieldKey<TFields extends Record<string, any>> = {
+  [K in keyof TFields]: Extract<NonNullable<TFields[K]>, Date | Buffer> extends never ? K : never;
+}[keyof TFields];
+
+/**
  * Specification of composite field for an entity and whether it can be cached.
  */
-export type EntityCompositeFieldDefinition<TFields extends Record<string, any>> = {
-  /**
-   * The composite field.
-   */
-  compositeField: EntityCompositeField<TFields>;
+export type EntityCompositeFieldDefinition<TFields extends Record<string, any>> =
+  | {
+      /**
+       * The composite field.
+       */
+      compositeField: readonly EntityCacheableFieldKey<TFields>[];
 
-  /**
-   * Whether or not to cache loaded instances of the entity by this composite field. The column names in
-   * the composite field are used to derive a cache key for the cache entry. If true, the set of columns
-   * must be able uniquely identify the entity and the database must have a unique constraint on the
-   * set of columns.
-   */
-  cache: boolean;
-};
+      /**
+       * Whether or not to cache loaded instances of the entity by this composite field. The column names in
+       * the composite field are used to derive a cache key for the cache entry. If true, the set of columns
+       * must be able uniquely identify the entity and the database must have a unique constraint on the
+       * set of columns.
+       */
+      cache: boolean;
+    }
+  | {
+      /**
+       * The composite field (may contain non-cacheable fields such as `Date` or `Buffer` when `cache` is false).
+       */
+      compositeField: EntityCompositeField<TFields>;
+
+      /**
+       * Non-cacheable composite fields must set `cache: false`.
+       */
+      cache: false;
+    };
 
 /**
  * A composite field value is a mapping of fields to values for a composite field.
@@ -187,6 +206,7 @@ export class EntityConfiguration<
     this.schema = this.validateSchemaMap(new Map(Object.entries(schema)));
 
     this.cacheableKeys = EntityConfiguration.computeCacheableKeys(this.schema);
+    this.validateCacheableFields(compositeFieldDefinitions ?? []);
     this.compositeFieldInfo = new CompositeFieldInfo(compositeFieldDefinitions ?? []);
     this.entityToDBFieldsKeyMapping = EntityConfiguration.computeEntityToDBFieldsKeyMapping(
       this.schema,
@@ -215,6 +235,32 @@ export class EntityConfiguration<
     }
 
     return schemaMap;
+  }
+
+  private validateCacheableFields(
+    compositeFieldDefinitions: readonly EntityCompositeFieldDefinition<TFields>[],
+  ): void {
+    for (const [fieldName, fieldDefinition] of this.schema) {
+      if (fieldDefinition.cache && !fieldDefinition.isCacheable) {
+        throw new Error(
+          `Entity field "${String(fieldName)}" of type ${fieldDefinition.constructor.name} cannot be cached.`,
+        );
+      }
+    }
+
+    for (const keyDefinition of compositeFieldDefinitions) {
+      if (!keyDefinition.cache) {
+        continue;
+      }
+      for (const fieldName of keyDefinition.compositeField) {
+        const fieldDefinition = this.schema.get(fieldName);
+        if (fieldDefinition && !fieldDefinition.isCacheable) {
+          throw new Error(
+            `Composite field (${keyDefinition.compositeField.map(String).join(',')}) cannot be cached because field "${String(fieldName)}" of type ${fieldDefinition.constructor.name} is not cacheable.`,
+          );
+        }
+      }
+    }
   }
 
   private static computeCacheableKeys<TFields extends Record<string, any>>(

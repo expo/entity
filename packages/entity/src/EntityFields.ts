@@ -2,7 +2,10 @@ import type {
   EntityFieldDefinitionOptions,
   EntityFieldDefinitionOptionsExplicitCache,
 } from './EntityFieldDefinition.ts';
-import { EntityFieldDefinition } from './EntityFieldDefinition.ts';
+import {
+  EntityFieldDefinition,
+  NonCacheableEntityFieldDefinition,
+} from './EntityFieldDefinition.ts';
 
 // Use our own regex since the `uuid` package doesn't support validating UUIDv6/7/8 yet
 const UUID_REGEX =
@@ -36,11 +39,11 @@ export class UUIDField<
 
 /**
  * EntityFieldDefinition for a column with a JS Date type.
+ * Date fields are non-cacheable because JS Date values are not safe cache keys.
  */
-export class DateField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  Date,
-  TRequireExplicitCache
-> {
+export class DateField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<Date, TRequireExplicitCache> {
   protected validateInputValueInternal(value: Date): boolean {
     return value instanceof Date;
   }
@@ -156,11 +159,11 @@ export class StrictEnumField<
 
 /**
  * EntityFieldDefinition for a column with a JS Buffer type.
+ * Buffer fields are non-cacheable because JS Buffer values are not safe cache keys.
  */
-export class BufferField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  Buffer,
-  TRequireExplicitCache
-> {
+export class BufferField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<Buffer, TRequireExplicitCache> {
   protected validateInputValueInternal(value: Buffer): boolean {
     return Buffer.isBuffer(value);
   }
