@@ -62,6 +62,19 @@ export class EntityInvalidationUtils<
   }
 
   /**
+   * Invalidate all caches and local dataloaders for multiple field snapshots of an entity.
+   * @internal
+   */
+  public async invalidateFieldsListAsync(
+    objectFieldsList: readonly Readonly<TFields>[],
+  ): Promise<void> {
+    const allPairs = objectFieldsList.flatMap((objectFields) =>
+      this.getKeyValuePairsFromObjectFields(objectFields),
+    );
+    await this.dataManager.invalidateKeyValuePairsAsync(allPairs);
+  }
+
+  /**
    * Invalidate all local dataloaders specific to a transaction for an entity's fields. Exposed primarily for internal use by EntityMutator.
    * @param objectFields - entity data object to be invalidated
    */

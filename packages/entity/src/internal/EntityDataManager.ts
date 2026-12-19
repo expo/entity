@@ -300,13 +300,30 @@ export class EntityDataManager<
   }
 
   /**
-   * Invalidate all caches, in-memory or otherwise, for sets of key-value pairs.
+   * Invalidate all caches, in-memory or otherwise, for sets of key-value pairs,
+   * deduplicating identical (loadKey, serializedLoadValue) pairs.
    * @param pairs - key-value pairs to invalidate
    */
   public async invalidateKeyValuePairsAsync(
     pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
   ): Promise<void> {
-    await Promise.all(pairs.map(([key, value]) => this.invalidateOneAsync(key, value)));
+    const seenByKey = new Map<string, Set<unknown>>();
+    const deduplicatedPairs: LoadPair<TFields, TIDField, any, any, any>[] = [];
+    for (const pair of pairs) {
+      const [key, value] = pair;
+      const loadKeyId = this.getDataLoaderKey(key);
+      let seenValues = seenByKey.get(loadKeyId);
+      if (!seenValues) {
+        seenValues = new Set();
+        seenByKey.set(loadKeyId, seenValues);
+      }
+      const serializedValue = key.serializeLoadValue(value);
+      if (!seenValues.has(serializedValue)) {
+        seenValues.add(serializedValue);
+        deduplicatedPairs.push(pair);
+      }
+    }
+    await Promise.all(deduplicatedPairs.map(([key, value]) => this.invalidateOneAsync(key, value)));
   }
 
   /**

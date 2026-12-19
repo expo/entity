@@ -622,19 +622,18 @@ export class AuthorizationResultBasedUpdateMutator<
     // - any query that returned this entity (pre-update) in the past should no longer have that entity in cache for that query.
     // - any query that will return this entity (post-update) that would not have returned the entity in the past should not
     //   be negatively cached for the entity.
-    // To do this we simply invalidate all of the entity's caches for both the previous version of the entity and the upcoming
-    // version of the entity.
+    // Include the reloaded updatedEntity fields as well so that if a concurrent transaction
+    // modified another cached unique key between load and update, that live key is also invalidated.
+    const fieldsToInvalidate: Readonly<TFields>[] = [
+      this.originalEntity.getAllDatabaseFields(),
+      this.fieldsForEntity,
+    ];
 
     queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(
-        queryContext,
-        this.originalEntity.getAllDatabaseFields(),
-      );
-      invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
-      await Promise.all([
-        invalidationUtils.invalidateFieldsAsync(this.originalEntity.getAllDatabaseFields()),
-        invalidationUtils.invalidateFieldsAsync(this.fieldsForEntity),
-      ]);
+      for (const fields of fieldsToInvalidate) {
+        invalidationUtils.invalidateFieldsForTransaction(queryContext, fields);
+      }
+      await invalidationUtils.invalidateFieldsListAsync(fieldsToInvalidate);
     });
 
     invalidationUtils.invalidateFieldsForTransaction(
@@ -646,6 +645,10 @@ export class AuthorizationResultBasedUpdateMutator<
     const updatedEntity = await enforceAsyncResult(
       entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
     ); // ID is guaranteed to be stable by ensureStableIDField
+
+    const updatedDatabaseFields = updatedEntity.getAllDatabaseFields();
+    fieldsToInvalidate.push(updatedDatabaseFields);
+    invalidationUtils.invalidateFieldsForTransaction(queryContext, updatedDatabaseFields);
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterUpdate,
