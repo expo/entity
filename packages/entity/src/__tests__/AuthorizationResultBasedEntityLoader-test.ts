@@ -740,4 +740,66 @@ describe(AuthorizationResultBasedEntityLoader, () => {
       entityLoader.loadManyByFieldEqualingManyAsync('customIdField', [loadByValue]),
     ).rejects.toEqual(error);
   });
+
+  it('keys results by each Date instance the caller passes, including equal ones', async () => {
+    const viewerContext = instance(mock(ViewerContext));
+    const privacyPolicyEvaluationContext =
+      instance(
+        mock<
+          EntityPrivacyPolicyEvaluationContext<
+            TestFields,
+            'customIdField',
+            ViewerContext,
+            TestEntity
+          >
+        >(),
+      );
+    const metricsAdapter = instance(mock<IEntityMetricsAdapter>());
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const privacyPolicy = new TestEntityPrivacyPolicy();
+    const dataManagerMock = mock<EntityDataManager<TestFields, 'customIdField'>>();
+
+    const timestamp = new Date('2025-06-01T00:00:00.000Z');
+    const id1 = uuidv4();
+    const fieldObject: TestFields = {
+      customIdField: id1,
+      testIndexedField: 'u1',
+      stringField: 'hello',
+      intField: 1,
+      dateField: timestamp,
+      nullableField: null,
+    };
+
+    when(dataManagerMock.loadManyEqualingAsync(queryContext, anything(), anything())).thenResolve(
+      new SingleFieldValueHolderMap<TestFields, 'dateField', readonly Readonly<TestFields>[]>().set(
+        new SingleFieldValueHolder(timestamp),
+        [fieldObject],
+      ),
+    );
+
+    const constructionUtils = new EntityConstructionUtils(
+      viewerContext,
+      queryContext,
+      privacyPolicyEvaluationContext,
+      testEntityConfiguration,
+      TestEntity,
+      undefined,
+      privacyPolicy,
+      metricsAdapter,
+    );
+    const entityLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(dataManagerMock),
+      constructionUtils,
+    );
+
+    const dates = [new Date(timestamp), new Date(timestamp)];
+    const results = await entityLoader.loadManyByFieldEqualingManyAsync('dateField', dates);
+    expect(results.size).toBe(dates.length);
+    for (const date of dates) {
+      expect(results.get(date)?.map((result) => result.enforceValue().getID())).toEqual([id1]);
+    }
+  });
 });

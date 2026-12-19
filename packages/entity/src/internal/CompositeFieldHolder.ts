@@ -9,6 +9,8 @@ import { pick } from '../entityUtils.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
 import { EntityLoadMethodType, LoadValueMap } from '../internal/EntityLoadInterfaces.ts';
 import { getDatabaseFieldForEntityField } from './EntityFieldTransformationUtils.ts';
+import type { SerializedSingleFieldValueHolder } from './SingleFieldHolder.ts';
+import { SingleFieldValueHolder } from './SingleFieldHolder.ts';
 
 declare const CompositeFieldHolderSerializedBrand: unique symbol;
 
@@ -95,10 +97,13 @@ export class CompositeFieldHolder<
       invariant(columnName, `database field mapping missing for ${String(fieldName)}`);
       return columnName;
     });
-    const compositeFieldValues = this.compositeField.map(
-      (fieldName) => value.compositeFieldValue[fieldName],
-    );
-    return [...columnNames, ...compositeFieldValues.map((value) => String(value))];
+    const serializedFieldValues = this.compositeField.map((fieldName) => {
+      const serialized = serializeCompositeFieldMember(value.compositeFieldValue[fieldName]);
+      return serialized !== null && typeof serialized === 'object'
+        ? JSON.stringify(serialized)
+        : String(serialized);
+    });
+    return [...columnNames, ...serializedFieldValues];
   }
 
   getLoadMethodType(): EntityLoadMethodType {
@@ -189,22 +194,54 @@ export class CompositeFieldValueHolder<
   >(
     serialized: SerializedCompositeFieldValueHolder,
   ): CompositeFieldValueHolder<TFields, TCompositeField> {
+    const entries = JSON.parse(serialized) as readonly (readonly [
+      string,
+      SerializedSingleFieldValueHolder,
+    ])[];
     return new CompositeFieldValueHolder(
-      JSON.parse(serialized) as EntityCompositeFieldValue<TFields, TCompositeField>,
+      Object.fromEntries(
+        entries.map(([fieldName, serializedValue]) => [
+          fieldName,
+          SingleFieldValueHolder.deserialize(serializedValue).fieldValue,
+        ]),
+      ) as EntityCompositeFieldValue<TFields, TCompositeField>,
     );
   }
 
   public serialize(): SerializedCompositeFieldValueHolder {
-    // Specify the ordered keys to serialize in a sorted manner to ensure consistent serialization
-    // between two objects of the same keys/values but different order.
-    // The replacer argument is "An array of strings and numbers that acts as an approved list
-    // for selecting the object properties that will be stringified."
-    // but it is a secondary effect of specifying the order of keys in the stringified object.
-    return JSON.stringify(
-      this.compositeFieldValue,
-      Object.keys(this.compositeFieldValue).sort(),
-    ) as SerializedCompositeFieldValueHolder;
+    // Sort by field name so that equal values serialize equally whatever their property order
+    const fieldValues: Readonly<Record<string, any>> = this.compositeFieldValue;
+    const entries = Object.keys(fieldValues)
+      .sort()
+      .map((fieldName) => [fieldName, serializeCompositeFieldMember(fieldValues[fieldName])]);
+    return JSON.stringify(entries) as SerializedCompositeFieldValueHolder;
   }
+}
+
+function serializeCompositeFieldMember(value: unknown): unknown {
+  const serialized: unknown = SingleFieldValueHolder.serializeValue(value);
+  return serialized !== null && typeof serialized === 'object'
+    ? canonicalizeObjectForSerialization(serialized)
+    : serialized;
+}
+
+function canonicalizeObjectForSerialization(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    ('toJSON' in value && typeof value.toJSON === 'function')
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeObjectForSerialization);
+  }
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map((key) => [key, canonicalizeObjectForSerialization(record[key])]),
+  );
 }
 
 /**

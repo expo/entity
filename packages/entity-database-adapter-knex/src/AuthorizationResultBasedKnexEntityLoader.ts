@@ -8,7 +8,13 @@ import type {
   ReadonlyEntity,
   ViewerContext,
 } from '@expo/entity';
-import { EntityNotFoundError, mapMap } from '@expo/entity';
+import {
+  computeIfAbsent,
+  EntityNotFoundError,
+  mapMap,
+  SingleFieldValueHolder,
+  SingleFieldValueHolderMap,
+} from '@expo/entity';
 import type { Result } from '@expo/results';
 import { result } from '@expo/results';
 import assert from 'assert';
@@ -512,12 +518,28 @@ export class AuthorizationResultBasedKnexEntityLoader<
           )
         : [];
 
-    const idsToFieldObjects = new Map<TFields[TIDField], readonly Readonly<TFields>[]>(
-      ids.map((id) => [id, []]),
+    // Match rows to IDs by value because the database returns new Date and Buffer instances
+    const fieldObjectsByIDValue = new SingleFieldValueHolderMap<
+      TFields,
+      TIDField,
+      Readonly<TFields>[]
+    >();
+    const idsToFieldObjects = new Map<TFields[TIDField], Readonly<TFields>[]>(
+      ids.map((id) => [
+        id,
+        computeIfAbsent(fieldObjectsByIDValue, new SingleFieldValueHolder(id), () => []),
+      ]),
     );
     for (const fieldObject of fieldObjects) {
       const id = fieldObject[idField];
-      idsToFieldObjects.set(id, [...(idsToFieldObjects.get(id) ?? []), fieldObject]);
+      const fieldObjectsForID = fieldObjectsByIDValue.get(new SingleFieldValueHolder(id));
+      if (fieldObjectsForID) {
+        fieldObjectsForID.push(fieldObject);
+      } else {
+        // Key the row by its own ID when only the database considers it equal to a requested ID,
+        // such as a citext ID in another case
+        computeIfAbsent(idsToFieldObjects, id, () => []).push(fieldObject);
+      }
     }
 
     const idsToEntityResults =
