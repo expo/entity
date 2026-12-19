@@ -10,6 +10,7 @@ import { PostgresEntityDatabaseAdapter } from '../../PostgresEntityDatabaseAdapt
 import { sql } from '../../SQLOperator.ts';
 import type { TestFields } from '../../__tests__/fixtures/TestEntity.ts';
 import { TestEntity, testEntityConfiguration } from '../../__tests__/fixtures/TestEntity.ts';
+import { EntityDatabaseAdapterPaginationCursorInvalidError } from '../../errors/KnexEntityDatabaseAdapterError.ts';
 import { EntityKnexDataManager } from '../EntityKnexDataManager.ts';
 
 describe(EntityKnexDataManager, () => {
@@ -583,6 +584,77 @@ describe(EntityKnexDataManager, () => {
         });
 
         expect(result.edges).toEqual([]);
+      });
+    });
+
+    describe('cursor validation and falsy entity IDs', () => {
+      it('throws EntityDatabaseAdapterPaginationCursorInvalidError on null, array, and null-id cursors', async () => {
+        const queryContext = instance(mock<EntityQueryContext>());
+        const databaseAdapterMock = mock<
+          PostgresEntityDatabaseAdapter<TestFields, 'customIdField'>
+        >(PostgresEntityDatabaseAdapter);
+        when(databaseAdapterMock.paginationMaxPageSize).thenReturn(undefined);
+
+        const entityDataManager = new EntityKnexDataManager(
+          testEntityConfiguration,
+          instance(databaseAdapterMock),
+          new NoOpEntityMetricsAdapter(),
+          TestEntity.name,
+        );
+
+        const invalidPayloads = ['null', '[]', '{"id":null}', '{}'];
+        for (const payload of invalidPayloads) {
+          const encoded = Buffer.from(payload).toString('base64url');
+          await expect(
+            entityDataManager.loadPageAsync(queryContext, {
+              first: 10,
+              after: encoded,
+              pagination: {
+                strategy: PaginationStrategy.STANDARD,
+                orderBy: [{ fieldName: 'customIdField', order: OrderByOrdering.ASCENDING }],
+              },
+            }),
+          ).rejects.toThrow(EntityDatabaseAdapterPaginationCursorInvalidError);
+        }
+      });
+
+      it('applies cursor condition when decoded entity ID is falsy (0 or empty string)', async () => {
+        const queryContext = instance(mock<EntityQueryContext>());
+        const databaseAdapterMock = mock<
+          PostgresEntityDatabaseAdapter<TestFields, 'customIdField'>
+        >(PostgresEntityDatabaseAdapter);
+        when(databaseAdapterMock.paginationMaxPageSize).thenReturn(undefined);
+
+        const capturedFragments: string[] = [];
+        when(
+          databaseAdapterMock.fetchManyBySQLFragmentAsync(queryContext, anything(), anything()),
+        ).thenCall((_qc, fragment) => {
+          capturedFragments.push(fragment.sql);
+          return Promise.resolve([]);
+        });
+
+        const entityDataManager = new EntityKnexDataManager(
+          testEntityConfiguration,
+          instance(databaseAdapterMock),
+          new NoOpEntityMetricsAdapter(),
+          TestEntity.name,
+        );
+
+        for (const falsyId of [0, ''] as unknown as string[]) {
+          const cursor = entityDataManager.getCursorForEntityID(falsyId);
+          await entityDataManager.loadPageAsync(queryContext, {
+            first: 10,
+            after: cursor,
+            pagination: {
+              strategy: PaginationStrategy.STANDARD,
+              orderBy: [{ fieldName: 'customIdField', order: OrderByOrdering.ASCENDING }],
+            },
+          });
+        }
+
+        expect(capturedFragments).toHaveLength(2);
+        expect(capturedFragments[0]).not.toBe('TRUE');
+        expect(capturedFragments[1]).not.toBe('TRUE');
       });
     });
   });

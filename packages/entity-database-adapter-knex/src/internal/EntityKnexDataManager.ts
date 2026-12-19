@@ -424,13 +424,14 @@ export class EntityKnexDataManager<
 
     // Build WHERE clause with cursor condition
     const baseWhere = paginationProvider.whereClause;
-    const cursorCondition = decodedExternalCursorEntityID
-      ? paginationProvider.buildCursorCondition(
-          decodedExternalCursorEntityID,
-          direction,
-          orderByClauses,
-        )
-      : null;
+    const cursorCondition =
+      decodedExternalCursorEntityID !== null && decodedExternalCursorEntityID !== undefined
+        ? paginationProvider.buildCursorCondition(
+            decodedExternalCursorEntityID,
+            direction,
+            orderByClauses,
+          )
+        : null;
 
     const whereClause = this.combineWhereConditions(baseWhere, cursorCondition);
 
@@ -592,7 +593,14 @@ export class EntityKnexDataManager<
       );
     }
 
-    if (typeof parsedCursor === 'object' && 'id' in parsedCursor) {
+    if (
+      parsedCursor !== null &&
+      typeof parsedCursor === 'object' &&
+      !Array.isArray(parsedCursor) &&
+      'id' in parsedCursor &&
+      parsedCursor.id !== null &&
+      parsedCursor.id !== undefined
+    ) {
       return parsedCursor.id;
     }
 

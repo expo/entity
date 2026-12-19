@@ -1460,6 +1460,47 @@ describe('SQLOperator', () => {
           '%test%',
         ]);
       });
+
+      it('quotes case-insensitive "null" keys in jsonDeepPath / jsonDeepPathText', () => {
+        const deep = SQLExpression.jsonDeepPath('stringField', ['null', 'Null', 'NULL', 'user']);
+        expect(deep.getKnexBindings(getColumnForField)).toEqual([
+          'string_field',
+          '{"null","Null","NULL",user}',
+        ]);
+
+        const deepText = SQLExpression.jsonDeepPathText('stringField', ['Null']);
+        expect(deepText.getKnexBindings(getColumnForField)).toEqual(['string_field', '{"Null"}']);
+      });
+
+      it('rejects null elements in inArray, anyArray, and notInArray', () => {
+        expect(() =>
+          // @ts-expect-error inArray rejects null values
+          SQLExpression.inArray('nullableField', ['a', null]),
+        ).toThrow(
+          'inArray does not accept null or undefined values; combine with isNull() instead',
+        );
+
+        expect(() =>
+          // @ts-expect-error anyArray rejects null values
+          SQLExpression.anyArray('nullableField', [null]),
+        ).toThrow(
+          'anyArray does not accept null or undefined values; combine with isNull() instead',
+        );
+
+        expect(() =>
+          // @ts-expect-error notInArray rejects null values
+          SQLExpression.notInArray('nullableField', ['a', null]),
+        ).toThrow(
+          'notInArray does not accept null or undefined values; combine with isNotNull() instead',
+        );
+      });
+
+      it('rejects coalesce() with zero arguments', () => {
+        expect(() =>
+          // @ts-expect-error coalesce requires at least one argument
+          SQLExpression.coalesce(),
+        ).toThrow('coalesce requires at least one argument');
+      });
     });
   });
 });
