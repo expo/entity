@@ -1,6 +1,10 @@
-import { BufferField, DateField } from '@expo/entity';
+import type { FieldTransformer } from '@expo/entity';
+import { BufferField, DateField, FloatField } from '@expo/entity';
 
-export const redisTransformerMap = new Map([
+// Distinguishes encoded numbers from the strings that Postgres `numeric` columns load as by default
+const ENCODED_NUMBER_PREFIX = 'number:';
+
+export const redisTransformerMap = new Map<string, Required<FieldTransformer<any>>>([
   [
     DateField.name,
     {
@@ -40,7 +44,38 @@ export const redisTransformerMap = new Map([
        *                 objects and pass through null.
        */
       write: (val: Buffer) => (val ? val.toString('base64') : null),
-      read: (val: any) => (val ? Buffer.from(val, 'base64') : val),
+      read: (val: any) => (val === null || val === undefined ? val : Buffer.from(val, 'base64')),
+    },
+  ],
+  [
+    FloatField.name,
+    {
+      /**
+       * All Redis fields are serialized to JSON before being written.
+       * JSON.stringify writes NaN, Infinity, and -Infinity as null and
+       * -0 as 0, so we explicitly serialize these floats as prefixed strings.
+       *
+       * Write behavior: Encode NaN, Infinity, -Infinity, and -0 with
+       *                 ENCODED_NUMBER_PREFIX and pass through all other values.
+       * Read behavior:  Decode strings starting with ENCODED_NUMBER_PREFIX
+       *                 back into numbers and pass through all other values.
+       *                 Other strings occur when the field is backed by a
+       *                 Postgres `numeric` column, which is loaded as a string
+       *                 by default (including `'NaN'`, `'Infinity'`, and
+       *                 `'-Infinity'`).
+       */
+      write: (val: number | string | null) => {
+        if (Object.is(val, -0)) {
+          return `${ENCODED_NUMBER_PREFIX}-0`;
+        }
+        return typeof val === 'number' && !Number.isFinite(val)
+          ? `${ENCODED_NUMBER_PREFIX}${val}`
+          : val;
+      },
+      read: (val: any) =>
+        typeof val === 'string' && val.startsWith(ENCODED_NUMBER_PREFIX)
+          ? Number(val.slice(ENCODED_NUMBER_PREFIX.length))
+          : val,
     },
   ],
 ]);

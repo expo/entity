@@ -48,8 +48,8 @@ export enum RedisCacheInvalidationStrategy {
   SURROUNDING_CACHE_KEY_VERSIONS = 'surrounding-cache-key-versions',
 
   /**
-   * Invalidate cache keys based on user-specified function from the current cacheKeyVersion to a list of cache key
-   * versions to invalidate.
+   * Invalidate the cache key(s) for the current cacheKeyVersion and for the cache key versions returned by a
+   * user-specified function.
    */
   CUSTOM = 'custom',
 }
@@ -75,6 +75,8 @@ export type GenericRedisCacheInvalidationConfig =
 
       /**
        * Function that takes the current cache key version and returns the cache key versions to invalidate.
+       * The current version is invalidated even when the returned list omits it. Returning an empty list is
+       * treated as a misconfiguration and throws.
        */
       cacheKeyVersionsToInvalidateFn: (cacheKeyVersion: number) => readonly number[];
     };
@@ -283,14 +285,17 @@ export class GenericRedisCacher<
           this.makeCacheKeyForCacheKeyVersion(key, value, cacheKeyVersion),
         );
       case RedisCacheInvalidationStrategy.CUSTOM: {
-        const cacheKeyVersions = this.context.invalidationConfig.cacheKeyVersionsToInvalidateFn(
-          this.entityConfiguration.cacheKeyVersion,
-        );
-        if (cacheKeyVersions.length === 0) {
+        const currentCacheKeyVersion = this.entityConfiguration.cacheKeyVersion;
+        const customCacheKeyVersions =
+          this.context.invalidationConfig.cacheKeyVersionsToInvalidateFn(currentCacheKeyVersion);
+        if (customCacheKeyVersions.length === 0) {
           throw new Error(
-            `GenericRedisCacheContext.invalidationConfig.cacheKeyVersionsToInvalidateFn returned an empty list for cacheKeyVersion ${this.entityConfiguration.cacheKeyVersion}; this would silently disable invalidation`,
+            `GenericRedisCacheContext.invalidationConfig.cacheKeyVersionsToInvalidateFn returned an empty list for cacheKeyVersion ${currentCacheKeyVersion}. Return at least one version, or use RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION to invalidate only the current version.`,
           );
         }
+        const cacheKeyVersions = customCacheKeyVersions.includes(currentCacheKeyVersion)
+          ? customCacheKeyVersions
+          : [...customCacheKeyVersions, currentCacheKeyVersion];
         return cacheKeyVersions.map((cacheKeyVersion) =>
           this.makeCacheKeyForCacheKeyVersion(key, value, cacheKeyVersion),
         );

@@ -363,6 +363,41 @@ describe(GenericRedisCacher, () => {
         ),
       ).toThrow(/empty list/);
     });
+
+    it.each([
+      {
+        description: 'appends the current version when the CUSTOM strategy omits it',
+        customCacheKeyVersions: [0, 1],
+        expectedCacheKeyVersions: [0, 1, 2],
+      },
+      {
+        description: 'keeps the CUSTOM strategy versions as is when they include the current one',
+        customCacheKeyVersions: [1, 2, 3],
+        expectedCacheKeyVersions: [1, 2, 3],
+      },
+    ])('$description', ({ customCacheKeyVersions, expectedCacheKeyVersions }) => {
+      const genericCacher = new GenericRedisCacher(
+        {
+          redisClient: instance(mock<Redis>()),
+          cacheKeyDelimiter: ':',
+          cacheKeyPrefix: 'hello-',
+          ttlSecondsPositive: 1,
+          ttlSecondsNegative: 2,
+          invalidationConfig: {
+            invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM,
+            cacheKeyVersionsToInvalidateFn: () => customCacheKeyVersions,
+          },
+        },
+        entityConfiguration, // cacheKeyVersion = 2
+      );
+      const cacheKeys = genericCacher['makeCacheKeysForInvalidation'](
+        new SingleFieldHolder('id'),
+        new SingleFieldValueHolder('wat'),
+      );
+      expect(cacheKeys).toEqual(
+        expectedCacheKeyVersions.map((version) => `hello-:single:blah:v4.${version}:id:wat`),
+      );
+    });
   });
 
   describe('GenericRedisCacheContext validation', () => {
