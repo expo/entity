@@ -11,13 +11,13 @@ import { AllowIfInParentCascadeDeletionPrivacyPolicyRule } from '../AllowIfInPar
 // Define test field types
 type ParentFields = {
   id: string;
-  name: string;
+  name: string | number | null | undefined;
 };
 
 type ChildFields = {
   id: string;
   parent_id: string | null;
-  parent_name: string | null;
+  parent_name: string | number | null;
 };
 
 // Create a mock privacy policy for the parent entity
@@ -320,6 +320,22 @@ when(childEntityWithNameRefMock.getField('parent_name')).thenReturn('test-name')
 const childEntityWithNameRefMockWithNullifiedField = mock(TestChildEntity);
 when(childEntityWithNameRefMockWithNullifiedField.getField('parent_name')).thenReturn(null);
 
+const createParentEntityWithName = (name: ParentFields['name']): TestParentEntity => {
+  const entityMock = mock(TestParentEntity);
+  when(entityMock.getField('name')).thenReturn(name);
+  const entity = instance(entityMock);
+  Object.setPrototypeOf(entity, TestParentEntity.prototype);
+  return entity;
+};
+
+const createChildEntityWithParentName = (
+  parentName: ChildFields['parent_name'],
+): TestChildEntity => {
+  const entityMock = mock(TestChildEntity);
+  when(entityMock.getField('parent_name')).thenReturn(parentName);
+  return instance(entityMock);
+};
+
 describePrivacyPolicyRule(
   new AllowIfInParentCascadeDeletionPrivacyPolicyRule<
     ChildFields,
@@ -365,6 +381,36 @@ describePrivacyPolicyRule(
         },
         entity: instance(childEntityWithNameRefMockWithNullifiedField),
       },
+      // falsy parent name matches parent being deleted, field not yet nullified and then nullified
+      ...[0, ''].flatMap((name) =>
+        [name, null].map((parentName) => ({
+          viewerContext: instance(mock(ViewerContext)),
+          queryContext: instance(mock(EntityQueryContext)),
+          evaluationContext: {
+            action: anything(),
+            previousValue: createChildEntityWithParentName(name),
+            cascadingDeleteCause: {
+              entity: createParentEntityWithName(name),
+              cascadingDeleteCause: null,
+            },
+          },
+          entity: createChildEntityWithParentName(parentName),
+        })),
+      ),
     ],
+    // parent being deleted has no name, field null and no previous value
+    skipCases: [null, undefined].map((name) => ({
+      viewerContext: instance(mock(ViewerContext)),
+      queryContext: instance(mock(EntityQueryContext)),
+      evaluationContext: {
+        action: anything(),
+        previousValue: null,
+        cascadingDeleteCause: {
+          entity: createParentEntityWithName(name),
+          cascadingDeleteCause: null,
+        },
+      },
+      entity: createChildEntityWithParentName(null),
+    })),
   },
 );
