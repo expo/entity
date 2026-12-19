@@ -1,4 +1,5 @@
 import {
+  BufferField,
   CacheStatus,
   CompositeFieldHolder,
   CompositeFieldValueHolder,
@@ -13,6 +14,7 @@ import type { Pipeline, Redis } from 'ioredis';
 import { anything, instance, mock, verify, when } from 'ts-mockito';
 
 import { GenericRedisCacher, RedisCacheInvalidationStrategy } from '../GenericRedisCacher.ts';
+import { redisTransformerMap } from '../RedisCommon.ts';
 
 type BlahFields = {
   id: string;
@@ -423,6 +425,43 @@ describe(GenericRedisCacher, () => {
 
     it('accepts a valid context', () => {
       expect(() => new GenericRedisCacher(validContext, entityConfiguration)).not.toThrow();
+    });
+  });
+
+  describe('redisTransformerMap BufferField and CUSTOM invalidation', () => {
+    it('round-trips empty Buffer (Buffer.alloc(0)) and preserves null', () => {
+      const bufferTransformer = redisTransformerMap.get(BufferField.name)!;
+      const encodedEmpty = bufferTransformer.write(Buffer.alloc(0) as any);
+      expect(encodedEmpty).toBe('');
+      const decodedEmpty = bufferTransformer.read(encodedEmpty);
+      expect(Buffer.isBuffer(decodedEmpty)).toBe(true);
+      expect((decodedEmpty as Buffer).length).toBe(0);
+
+      expect(bufferTransformer.write(null as any)).toBeNull();
+      expect(bufferTransformer.read(null)).toBeNull();
+    });
+
+    it('throws when CUSTOM invalidation strategy omits active cacheKeyVersion', () => {
+      const genericCacher = new GenericRedisCacher(
+        {
+          redisClient: instance(mock<Redis>()),
+          cacheKeyDelimiter: ':',
+          cacheKeyPrefix: 'hello-',
+          ttlSecondsPositive: 1,
+          ttlSecondsNegative: 2,
+          invalidationConfig: {
+            invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM,
+            cacheKeyVersionsToInvalidateFn: () => [0, 1],
+          },
+        },
+        entityConfiguration, // cacheKeyVersion = 2
+      );
+      expect(() =>
+        genericCacher.makeCacheKeysForInvalidation(
+          new SingleFieldHolder('id'),
+          new SingleFieldValueHolder('wat'),
+        ),
+      ).toThrow('must include active cacheKeyVersion 2');
     });
   });
 });

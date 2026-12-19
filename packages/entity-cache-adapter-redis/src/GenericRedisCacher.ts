@@ -291,6 +291,11 @@ export class GenericRedisCacher<
             `GenericRedisCacheContext.invalidationConfig.cacheKeyVersionsToInvalidateFn returned an empty list for cacheKeyVersion ${this.entityConfiguration.cacheKeyVersion}; this would silently disable invalidation`,
           );
         }
+        if (!cacheKeyVersions.includes(this.entityConfiguration.cacheKeyVersion)) {
+          throw new Error(
+            `GenericRedisCacheContext.invalidationConfig.cacheKeyVersionsToInvalidateFn must include active cacheKeyVersion ${this.entityConfiguration.cacheKeyVersion}`,
+          );
+        }
         return cacheKeyVersions.map((cacheKeyVersion) =>
           this.makeCacheKeyForCacheKeyVersion(key, value, cacheKeyVersion),
         );

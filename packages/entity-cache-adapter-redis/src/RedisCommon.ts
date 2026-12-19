@@ -39,8 +39,9 @@ export const redisTransformerMap = new Map([
        *                 behavior is to convert base64 strings back into Buffer
        *                 objects and pass through null.
        */
-      write: (val: Buffer) => (val ? val.toString('base64') : null),
-      read: (val: any) => (val ? Buffer.from(val, 'base64') : val),
+      write: (val: Buffer | null) =>
+        val !== null && val !== undefined ? val.toString('base64') : null,
+      read: (val: any) => (val !== null && val !== undefined ? Buffer.from(val, 'base64') : val),
     },
   ],
 ]);
