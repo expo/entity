@@ -204,4 +204,27 @@ describe(GenericSecondaryEntityCache, () => {
     expect(results2.get(loadParams)).toBe(null);
     expect(secondaryCacheLoader.databaseLoadCount).toEqual(1);
   });
+
+  it('handles duplicate loadParams and distinct objects mapping to the same cache key', async () => {
+    const viewerContext = new ViewerContext(createUnitTestEntityCompanionProvider());
+    const createdEntity = await TestEntity.creator(viewerContext)
+      .setField('intField', 7)
+      .createAsync();
+
+    const secondaryCacheLoader = new TestSecondaryCacheLoader(
+      new TestSecondaryEntityCache(
+        new TestGenericCacher(),
+        (params) => `intValue.${params.intValue}`,
+      ),
+      EntitySecondaryCacheLoader.getConstructionUtilsForEntityClass(TestEntity, viewerContext),
+      TestEntity.loaderWithAuthorizationResults(viewerContext),
+    );
+
+    const p1 = { intValue: 7 };
+    const p2 = { intValue: 7 };
+    const results = await secondaryCacheLoader.loadManyAsync([p1, p2, p1]);
+    expect(results.get(p1)?.enforceValue().getID()).toBe(createdEntity.getID());
+    expect(results.get(p2)?.enforceValue().getID()).toBe(createdEntity.getID());
+    expect(secondaryCacheLoader.databaseLoadCount).toBe(1);
+  });
 });

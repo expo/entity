@@ -61,6 +61,37 @@ describe(GenericEntityCacheAdapter, () => {
       verify(mockGenericCacher.loadManyAsync(anything())).once();
     });
 
+    it('deduplicates identical load values and throws when distinct values collide on a cache key', async () => {
+      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
+      when(
+        mockGenericCacher.makeCacheKeyForStorage(
+          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
+          anything(),
+        ),
+      ).thenReturn('shared-key');
+      when(mockGenericCacher.loadManyAsync(deepEqual(['shared-key']))).thenResolve(
+        new Map([['shared-key', { status: CacheStatus.HIT, item: { id: 'wat' } }]]),
+      );
+
+      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
+      const dedupedResults = await cacheAdapter.loadManyAsync(
+        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
+        [new SingleFieldValueHolder('v1'), new SingleFieldValueHolder('v1')],
+      );
+      expect(dedupedResults.size).toBe(1);
+      expect(dedupedResults.get(new SingleFieldValueHolder('v1'))).toMatchObject({
+        status: CacheStatus.HIT,
+        item: { id: 'wat' },
+      });
+
+      await expect(
+        cacheAdapter.loadManyAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
+          new SingleFieldValueHolder('v1'),
+          new SingleFieldValueHolder('v2'),
+        ]),
+      ).rejects.toThrow('Cache key collision');
+    });
+
     it('returns empty map when passed empty array of load values', async () => {
       const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
       when(mockGenericCacher.loadManyAsync(deepEqual([]))).thenResolve(new Map([]));
