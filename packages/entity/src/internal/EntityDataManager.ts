@@ -50,28 +50,32 @@ export class EntityDataManager<
     private readonly entityClassName: string,
   ) {}
 
+  private getDataLoaderKey<
+    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
+    TSerializedLoadValue,
+    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
+  >(key: TLoadKey): string {
+    return key.getLoadMethodType() + key.getDataManagerDataLoaderKey();
+  }
+
   private getDataLoaderForLoadKey<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey): DataLoader<TSerializedLoadValue, readonly Readonly<TFields>[]> {
-    return computeIfAbsent(
-      this.dataLoaders,
-      key.getLoadMethodType() + key.getDataManagerDataLoaderKey(),
-      () => {
-        return new DataLoader(
-          async (
-            serializedLoadValues: readonly TSerializedLoadValue[],
-          ): Promise<readonly (readonly TFields[])[]> => {
-            const values = serializedLoadValues.map((serializedLoadValue) =>
-              key.deserializeLoadValue(serializedLoadValue),
-            );
-            const objectMap = await this.loadManyForNonTransactionalDataLoaderAsync(key, values);
-            return values.map((value) => objectMap.get(value) ?? []);
-          },
-        );
-      },
-    );
+    return computeIfAbsent(this.dataLoaders, this.getDataLoaderKey(key), () => {
+      return new DataLoader(
+        async (
+          serializedLoadValues: readonly TSerializedLoadValue[],
+        ): Promise<readonly (readonly TFields[])[]> => {
+          const values = serializedLoadValues.map((serializedLoadValue) =>
+            key.deserializeLoadValue(serializedLoadValue),
+          );
+          const objectMap = await this.loadManyForNonTransactionalDataLoaderAsync(key, values);
+          return values.map((value) => objectMap.get(value) ?? []);
+        },
+      );
+    });
   }
 
   private async loadManyForNonTransactionalDataLoaderAsync<
@@ -124,31 +128,27 @@ export class EntityDataManager<
         return new Map();
       },
     );
-    return computeIfAbsent(
-      dataLoaderMapForTransaction,
-      key.getLoadMethodType() + key.getDataManagerDataLoaderKey(),
-      () => {
-        return new DataLoader(
-          async (
-            serializedLoadValues: readonly TSerializedLoadValue[],
-          ): Promise<readonly (readonly TFields[])[]> => {
-            const values = serializedLoadValues.map((serializedLoadValue) =>
-              key.deserializeLoadValue(serializedLoadValue),
-            );
-            const objectMap = await this.loadManyForTransactionalDataLoaderAsync(
-              queryContext,
-              key,
-              values,
-            );
-            return values.map((value) => objectMap.get(value) ?? []);
-          },
-          {
-            // only cache if transactional dataloader caching is enabled for the transactional query context
-            cache: queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.ENABLED,
-          },
-        );
-      },
-    );
+    return computeIfAbsent(dataLoaderMapForTransaction, this.getDataLoaderKey(key), () => {
+      return new DataLoader(
+        async (
+          serializedLoadValues: readonly TSerializedLoadValue[],
+        ): Promise<readonly (readonly TFields[])[]> => {
+          const values = serializedLoadValues.map((serializedLoadValue) =>
+            key.deserializeLoadValue(serializedLoadValue),
+          );
+          const objectMap = await this.loadManyForTransactionalDataLoaderAsync(
+            queryContext,
+            key,
+            values,
+          );
+          return values.map((value) => objectMap.get(value) ?? []);
+        },
+        {
+          // only cache if transactional dataloader caching is enabled for the transactional query context
+          cache: queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.ENABLED,
+        },
+      );
+    });
   }
 
   private async loadManyForTransactionalDataLoaderAsync<
@@ -281,8 +281,11 @@ export class EntityDataManager<
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey, value: TLoadValue): Promise<void> {
-    await this.entityCache.invalidateManyAsync(key, [value]);
-    this.getDataLoaderForLoadKey(key).clear(key.serializeLoadValue(value));
+    try {
+      await this.entityCache.invalidateManyAsync(key, [value]);
+    } finally {
+      this.dataLoaders.get(this.getDataLoaderKey(key))?.clear(key.serializeLoadValue(value));
+    }
   }
 
   private invalidateOneForTransaction<
@@ -290,9 +293,10 @@ export class EntityDataManager<
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(queryContext: EntityTransactionalQueryContext, key: TLoadKey, value: TLoadValue): void {
-    this.getTransactionalDataLoaderForLoadKey(queryContext, key).clear(
-      key.serializeLoadValue(value),
-    );
+    this.transactionalDataLoaders
+      .get(queryContext.transactionId)
+      ?.get(this.getDataLoaderKey(key))
+      ?.clear(key.serializeLoadValue(value));
   }
 
   /**

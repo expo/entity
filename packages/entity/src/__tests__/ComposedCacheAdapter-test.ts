@@ -4,6 +4,7 @@ import { ComposedEntityCacheAdapter } from '../ComposedEntityCacheAdapter.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { UUIDField } from '../EntityFields.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
+import { EntityCacheAdapterTransientError } from '../errors/EntityCacheAdapterError.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from '../internal/ReadThroughEntityCache.ts';
 import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
@@ -432,6 +433,45 @@ describe(ComposedEntityCacheAdapter, () => {
       await cacheAdapter.invalidateManyAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [] as readonly SingleFieldValueHolder<BlahFields, 'id'>[],
+      );
+    });
+
+    it('still invalidates higher cache layers when a lower layer throws', async () => {
+      const { primaryCache, primaryCacheAdapter } = makeTestCacheAdapters();
+      const key = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      const value = new SingleFieldValueHolder<BlahFields, 'id'>('test-id-1');
+
+      await primaryCacheAdapter.cacheManyAsync(key, new Map([[value, { id: 'test-id-1' }]]));
+
+      const failingFallback: IEntityCacheAdapter<BlahFields, 'id'> = {
+        loadManyAsync: async () => new Map(),
+        cacheManyAsync: async () => {},
+        cacheDBMissesAsync: async () => {},
+        invalidateManyAsync: async () => {
+          throw new EntityCacheAdapterTransientError('redis down');
+        },
+      };
+
+      const composed = new ComposedEntityCacheAdapter([primaryCacheAdapter, failingFallback]);
+      await expect(composed.invalidateManyAsync(key, [value])).rejects.toThrow(
+        EntityCacheAdapterTransientError,
+      );
+
+      const primaryKey = primaryCacheAdapter['makeCacheKey'](key, value);
+      expect(primaryCache.get(primaryKey)).toBe(undefined);
+
+      // When multiple layers fail, rethrow the first (lowest-layer) error without wrapping in AggregateError
+      const failingPrimary: IEntityCacheAdapter<BlahFields, 'id'> = {
+        loadManyAsync: async () => new Map(),
+        cacheManyAsync: async () => {},
+        cacheDBMissesAsync: async () => {},
+        invalidateManyAsync: async () => {
+          throw new Error('local fail');
+        },
+      };
+      const bothFail = new ComposedEntityCacheAdapter([failingPrimary, failingFallback]);
+      await expect(bothFail.invalidateManyAsync(key, [value])).rejects.toThrow(
+        EntityCacheAdapterTransientError,
       );
     });
   });

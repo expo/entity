@@ -42,4 +42,19 @@ describe(GenericRedisCacher, () => {
       RedisTestEntity.creator(vc1).setField('name', 'blah').createAsync(),
     ).rejects.toThrow(EntityCacheAdapterTransientError);
   });
+
+  it('preserves EntityCacheAdapterTransientError when multiple mutations fail post-commit invalidation', async () => {
+    redisClient.disconnect();
+
+    const vc1 = new TestViewerContext(
+      createRedisIntegrationTestEntityCompanionProvider(genericRedisCacheContext),
+    );
+
+    await expect(
+      vc1.runInTransactionForDatabaseAdapterFlavorAsync('postgres', async (queryContext) => {
+        await RedisTestEntity.creator(vc1, queryContext).setField('name', 'a').createAsync();
+        await RedisTestEntity.creator(vc1, queryContext).setField('name', 'b').createAsync();
+      }),
+    ).rejects.toThrow(EntityCacheAdapterTransientError);
+  });
 });

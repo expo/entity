@@ -120,10 +120,23 @@ export class ComposedEntityCacheAdapter<
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    // delete from lower layers first
+    let firstError: unknown;
+    let hasError = false;
+    // delete from lower layers first, continuing through higher layers even if a lower layer fails
     for (let i = this.cacheAdapters.length - 1; i >= 0; i--) {
       const cacheAdapter = nullthrows(this.cacheAdapters[i]);
-      await cacheAdapter.invalidateManyAsync(key, values);
+      try {
+        await cacheAdapter.invalidateManyAsync(key, values);
+      } catch (e) {
+        if (!hasError) {
+          firstError = e;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) {
+      // Rethrow the first error rather than AggregateError to preserve instanceof checks (e.g., EntityCacheAdapterTransientError); using AggregateError is deferred.
+      throw firstError;
     }
   }
 }
