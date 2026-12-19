@@ -26,7 +26,7 @@ import type {
 import type { EntityPrivacyPolicy } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext, EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import type { ViewerContext } from './ViewerContext.ts';
-import { enforceResultsAsync } from './entityUtils.ts';
+import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
 import { settleAllOrRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
@@ -115,7 +115,13 @@ import { mapMapAsync } from './utils/collections/maps.ts';
  * One may have noticed that the above invalidation strategy still isn't perfect. Cache invalidation is hard.
  * There still exists a very short moment in time between when invalidation occurs and when the transaction is committed,
  * so dirty cache writes are still possible, especially in systems reading an object frequently and writing to the same object.
- * For now, the entity framework does not attempt to provide a further solution to this problem since it is likely
+ *
+ * Invalidation also covers only the field values that the mutator knows. When a row changes after an entity is loaded,
+ * and the entity is then used to overwrite the changed field or delete the row, loads by the overwritten or deleted value
+ * can stay cached. The same is true of any changed value when an updated entity cannot be reloaded, such as when the
+ * viewer can no longer read it, and the transaction still commits.
+ *
+ * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
  * solutions will be case-specific. Some fun reads on the topic:
  * - https://engineering.fb.com/2013/06/25/core-infra/tao-the-power-of-the-graph/
  * - https://hazelcast.com/blog/a-hitchhikers-guide-to-caching-patterns/
@@ -620,35 +626,39 @@ export class AuthorizationResultBasedUpdateMutator<
       );
     }
 
-    // Invalidate all caches for the entity being updated so that any previously-cached loads
-    // are consistent. This means:
-    // - any query that returned this entity (pre-update) in the past should no longer have that entity in cache for that query.
-    // - any query that will return this entity (post-update) that would not have returned the entity in the past should not
-    //   be negatively cached for the entity.
-    // To do this we simply invalidate all of the entity's caches for both the previous version of the entity and the upcoming
-    // version of the entity.
-
+    // Invalidate all caches for both the original and the updated version of the entity so that:
+    // - loads that returned the original version no longer return it
+    // - loads that return the updated version are not negatively cached
+    //
+    // Schedule the invalidation before reloading the entity because the transaction can still
+    // commit if the reload fails.
+    const originalFields = this.originalEntity.getAllDatabaseFields();
+    const fieldsToInvalidate: Readonly<TFields>[] = [originalFields, this.fieldsForEntity];
     queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(
-        queryContext,
-        this.originalEntity.getAllDatabaseFields(),
-      );
-      invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
-      await settleAllOrRethrowFirstAsync([
-        invalidationUtils.invalidateFieldsAsync(this.originalEntity.getAllDatabaseFields()),
-        invalidationUtils.invalidateFieldsAsync(this.fieldsForEntity),
-      ]);
+      invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
+      await invalidationUtils.invalidateFieldsListAsync(fieldsToInvalidate);
     });
-
-    invalidationUtils.invalidateFieldsForTransaction(
-      queryContext,
-      this.originalEntity.getAllDatabaseFields(),
-    );
-    invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
+    invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
 
     const updatedEntity = await enforceAsyncResult(
       entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
     ); // ID is guaranteed to be stable by ensureStableIDField
+
+    // Invalidate the row as it was right before and right after this update too, since it can have
+    // changed after the original entity was loaded. For the row before the update, use the original
+    // values of the fields that the update sets, since the values it overwrote are not known.
+    const reloadedFields = updatedEntity.getAllDatabaseFields();
+    const fieldsBeforeUpdate = {
+      ...reloadedFields,
+      ...pick(originalFields, Object.keys(this.updatedFields)),
+    };
+    const currentFieldsList = [fieldsBeforeUpdate, reloadedFields];
+    invalidationUtils.invalidateFieldsListForTransaction(
+      queryContext,
+      currentFieldsList,
+      fieldsToInvalidate,
+    );
+    fieldsToInvalidate.push(...currentFieldsList);
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterUpdate,
