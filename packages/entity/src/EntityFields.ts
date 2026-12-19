@@ -42,7 +42,7 @@ export class DateField<TRequireExplicitCache extends boolean> extends EntityFiel
   TRequireExplicitCache
 > {
   protected validateInputValueInternal(value: Date): boolean {
-    return value instanceof Date;
+    return value instanceof Date && !Number.isNaN(value.getTime());
   }
 }
 
@@ -73,14 +73,14 @@ export class IntField<TRequireExplicitCache extends boolean> extends EntityField
 
 /**
  * EntityFieldDefinition for a column with a JS number type.
- * Enforces that the number is a float (which includes integers in JS).
+ * Enforces that the number is a finite float (which includes integers in JS).
  */
 export class FloatField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
   number,
   TRequireExplicitCache
 > {
   protected validateInputValueInternal(value: number): boolean {
-    return typeof value === 'number';
+    return typeof value === 'number' && Number.isFinite(value);
   }
 }
 
@@ -93,7 +93,15 @@ export class StringArrayField<TRequireExplicitCache extends boolean> extends Ent
   TRequireExplicitCache
 > {
   protected validateInputValueInternal(value: string[]): boolean {
-    return Array.isArray(value) && value.every((subValue) => typeof subValue === 'string');
+    if (!Array.isArray(value)) {
+      return false;
+    }
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] !== 'string') {
+        return false;
+      }
+    }
+    return true;
   }
 }
 
@@ -137,10 +145,20 @@ export class StrictEnumField<
   ) {
     super(options);
     // Numeric TypeScript enums contain reverse mappings (e.g. { ADMIN: 0, 0: "ADMIN" });
-    // filter out the numeric string keys so reverse-mapped names don't pass validation.
+    // filter out only genuine reverse-mapping entries so string enums with numeric or
+    // whitespace keys are preserved.
+    const enumObj = options.enum as Record<string, unknown>;
     this.enumValues = new Set(
-      Object.entries(options.enum)
-        .filter(([key]) => Number.isNaN(Number(key)))
+      Object.entries(enumObj)
+        .filter(
+          ([key, value]) =>
+            !(
+              typeof value === 'string' &&
+              Object.hasOwn(enumObj, value) &&
+              typeof enumObj[value] === 'number' &&
+              String(enumObj[value]) === key
+            ),
+        )
         .map(([, value]) => value)
         .filter(
           (value): value is string | number =>
