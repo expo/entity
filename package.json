@@ -19,7 +19,9 @@
     "integration:all": "yarn integration",
     "ctix": "ctix build && resources/prepend-barrels.sh",
     "package-files": "yarn workspaces foreach --all --no-private --parallel --topological pack --dry-run",
-    "typedoc": "yarn build && typedoc"
+    "typedoc": "yarn build && typedoc",
+    "bench": "yarn workspace @expo/entity-benchmarks bench",
+    "bench:compare": "yarn workspace @expo/entity-benchmarks bench:compare"
   },
   "devDependencies": {
     "@tsconfig/bases": "1.0.28",

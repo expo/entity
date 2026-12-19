@@ -9,6 +9,7 @@ export default {
     '!packages/entity-example/**',
     '!packages/entity-codemod/**',
     '!packages/entity-testing-utils/**',
+    '!packages/entity-benchmarks/**',
     '!**/__*test*__/**',
   ],
   coverageProvider: 'v8',
