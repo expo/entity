@@ -275,4 +275,88 @@ describe(LocalMemorySecondaryEntityCache, () => {
     expect(results.size).toBe(1);
     expect(results.get(loadParams)).toBe(null);
   });
+
+  it('produces identical cache keys regardless of loadParams property insertion order', async () => {
+    type Params = { a: number; b?: { x: number; y: number }; c?: string };
+    const cache = new LocalMemorySecondaryEntityCache<LocalMemoryTestEntityFields, 'id', Params>(
+      localMemoryTestEntityConfiguration,
+      createTTLCache<LocalMemoryTestEntityFields>(),
+    );
+
+    let fetchCount = 0;
+    const flat1: Params = { a: 1, c: 'hi' };
+    const flat2: Params = { c: 'hi', a: 1 };
+    const p1: Params = { a: 1, b: { x: 10, y: 20 } };
+    const p2: Params = { b: { y: 20, x: 10 }, a: 1 };
+
+    await cache.loadManyThroughAsync([flat1, p1], async () => {
+      fetchCount++;
+      return new Map<Params, LocalMemoryTestEntityFields>([
+        [flat1, { id: 'e0', name: 'flat-v1' }],
+        [p1, { id: 'e1', name: 'v1' }],
+      ]);
+    });
+    expect(fetchCount).toBe(1);
+
+    // Loading with reordered keys hits cache on both flat and nested params
+    const hit = await cache.loadManyThroughAsync([flat2, p2], async () => {
+      fetchCount++;
+      return new Map<Params, LocalMemoryTestEntityFields>([
+        [flat2, { id: 'e0', name: 'flat-v2' }],
+        [p2, { id: 'e1', name: 'v2' }],
+      ]);
+    });
+    expect(fetchCount).toBe(1);
+    expect(hit.get(flat2)?.name).toBe('flat-v1');
+    expect(hit.get(p2)?.name).toBe('v1');
+
+    // Invalidating with reordered keys evicts the original entries
+    await cache.invalidateManyAsync([flat2, p2]);
+    const afterInvalidation = await cache.loadManyThroughAsync([flat1, p1], async () => {
+      fetchCount++;
+      return new Map<Params, LocalMemoryTestEntityFields>([
+        [flat1, { id: 'e0', name: 'flat-v2' }],
+        [p1, { id: 'e1', name: 'v2' }],
+      ]);
+    });
+    expect(fetchCount).toBe(2);
+    expect(afterInvalidation.get(flat1)?.name).toBe('flat-v2');
+    expect(afterInvalidation.get(p1)?.name).toBe('v2');
+  });
+
+  it('distinguishes boxed primitives and handles sparse arrays cleanly', async () => {
+    const cache = new LocalMemorySecondaryEntityCache<
+      LocalMemoryTestEntityFields,
+      'id',
+      Record<string, unknown>
+    >(localMemoryTestEntityConfiguration, createTTLCache<LocalMemoryTestEntityFields>());
+
+    const pNum1 = { a: new Number(1) };
+    const pNum2 = { a: new Number(2) };
+    const pBoxedStr = { a: new String('ab') };
+    const pObj = { a: { 0: 'a', 1: 'b' } };
+    const sparse: (number | undefined)[] = [];
+    sparse[0] = 1;
+    sparse[2] = 3;
+    const pSparse = { a: sparse };
+    const pDense = { a: [1, null, 3] };
+
+    await cache.loadManyThroughAsync([pNum1, pBoxedStr, pSparse], async () => {
+      return new Map<Record<string, unknown>, LocalMemoryTestEntityFields>([
+        [pNum1, { id: 'e1', name: 'num1' }],
+        [pBoxedStr, { id: 'e2', name: 'str' }],
+        [pSparse, { id: 'e3', name: 'sparse' }],
+      ]);
+    });
+
+    let missedForNum2AndObj = 0;
+    const res = await cache.loadManyThroughAsync([pNum2, pObj, pDense], async (missing) => {
+      missedForNum2AndObj = missing.length;
+      return new Map(missing.map((m) => [m, null]));
+    });
+    expect(missedForNum2AndObj).toBe(2); // pNum2 and pObj miss; pDense matches pSparse JSON
+    expect(res.get(pNum2)).toBeNull();
+    expect(res.get(pObj)).toBeNull();
+    expect(res.get(pDense)?.name).toBe('sparse');
+  });
 });

@@ -44,7 +44,11 @@ export class LocalMemoryCacheAdapterProvider implements IEntityCacheAdapterProvi
   public getCacheAdapter<TFields extends Record<string, any>, TIDField extends keyof TFields>(
     entityConfiguration: EntityConfiguration<TFields, TIDField>,
   ): IEntityCacheAdapter<TFields, TIDField> {
-    return computeIfAbsent(this.localMemoryCacheAdapterMap, entityConfiguration.tableName, () => {
+    const mapKey = JSON.stringify([
+      entityConfiguration.databaseAdapterFlavor,
+      entityConfiguration.tableName,
+    ]);
+    return computeIfAbsent(this.localMemoryCacheAdapterMap, mapKey, () => {
       const localMemoryCache = this.localMemoryCacheCreator<TFields>();
       return new GenericEntityCacheAdapter(
         new GenericLocalMemoryCacher(entityConfiguration, localMemoryCache),

@@ -114,6 +114,7 @@ export class GenericLocalMemoryCacher<
     const cacheKeyType = key.getLoadMethodType();
     const keyAndValueParts = key.createCacheKeyPartsForLoadValue(this.entityConfiguration, value);
     const parts = [
+      String(this.entityConfiguration.databaseAdapterFlavor),
       this.entityConfiguration.tableName,
       cacheKeyType,
       `${this.entityConfiguration.cacheKeyVersion}`,
