@@ -1,0 +1,36 @@
+{
+  "name": "@expo/entity-benchmarks",
+  "version": "0.72.0",
+  "private": true,
+  "description": "Local performance and I/O operation benchmarks for the entity framework",
+  "keywords": [
+    "entity"
+  ],
+  "license": "MIT",
+  "author": "Expo",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --build",
+    "clean": "yarn build --clean",
+    "lint": "yarn run --top-level oxlint --type-aware src",
+    "lint-fix": "yarn lint --fix",
+    "test": "yarn test:all --rootDir $(pwd)",
+    "bench": "yarn build && node --expose-gc build/src/cli.js",
+    "bench:compare": "yarn build && node build/src/compare.js"
+  },
+  "dependencies": {
+    "@expo/entity": "workspace:^",
+    "@expo/entity-cache-adapter-local-memory": "workspace:^",
+    "@expo/entity-cache-adapter-redis": "workspace:^",
+    "@expo/entity-database-adapter-knex": "workspace:^",
+    "@expo/entity-secondary-cache-local-memory": "workspace:^",
+    "mitata": "^1.0.34"
+  },
+  "devDependencies": {
+    "@jest/globals": "30.5.2",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
