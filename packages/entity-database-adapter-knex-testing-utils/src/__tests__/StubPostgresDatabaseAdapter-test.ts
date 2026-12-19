@@ -223,6 +223,50 @@ describe(StubPostgresDatabaseAdapter, () => {
         results.get(new CompositeFieldValueHolder({ stringField: 'a', testIndexedField: 'b:c' })),
       ).toHaveLength(1);
     });
+
+    it('matches Date values by value across database operations', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const date = new Date('2025-02-03T04:05:06.789Z');
+      const databaseAdapter = new StubPostgresDatabaseAdapter<DateIDTestFields, 'id'>(
+        dateIDTestEntityConfiguration,
+        StubPostgresDatabaseAdapter.convertFieldObjectsToDataStore(
+          dateIDTestEntityConfiguration,
+          new Map([[dateIDTestEntityConfiguration.tableName, [{ id: date }]]]),
+        ),
+      );
+
+      const whereResults = await databaseAdapter.fetchManyWhereAsync(
+        queryContext,
+        new SingleFieldHolder('id'),
+        [new SingleFieldValueHolder(new Date(date.getTime()))],
+      );
+      expect(whereResults.get(new SingleFieldValueHolder(new Date(date.getTime())))).toHaveLength(
+        1,
+      );
+
+      await expect(
+        databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          [{ fieldName: 'id', fieldValue: new Date(date.getTime()) }],
+          {},
+        ),
+      ).resolves.toHaveLength(1);
+      await expect(
+        databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          [{ fieldName: 'id', fieldValues: [new Date(date.getTime())] }],
+          {},
+        ),
+      ).resolves.toHaveLength(1);
+
+      await databaseAdapter.updateAsync(queryContext, 'id', new Date(date.getTime()), {
+        id: new Date(date.getTime()),
+      });
+      await databaseAdapter.deleteAsync(queryContext, 'id', new Date(date.getTime()));
+      expect(
+        databaseAdapter.getObjectCollectionForTable(dateIDTestEntityConfiguration.tableName),
+      ).toHaveLength(0);
+    });
   });
 
   describe('fetchOneWhereAsync', () => {

@@ -19,7 +19,7 @@ export function isEqualWithEntityAware(expected: any, actual: any): boolean {
     }
 
     if (expected instanceof SingleFieldValueHolder && actual instanceof SingleFieldValueHolder) {
-      return expected.fieldValue === actual.fieldValue;
+      return expected.serialize() === actual.serialize();
     }
 
     if (expected instanceof CompositeFieldHolder && actual instanceof CompositeFieldHolder) {

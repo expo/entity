@@ -6,9 +6,10 @@ import type {
   IEntityClass,
   IEntityMetricsAdapter,
   ReadonlyEntity,
+  SerializedSingleFieldValueHolder,
   ViewerContext,
 } from '@expo/entity';
-import { EntityNotFoundError, mapMap } from '@expo/entity';
+import { computeIfAbsent, EntityNotFoundError, mapMap, SingleFieldValueHolder } from '@expo/entity';
 import type { Result } from '@expo/results';
 import { result } from '@expo/results';
 import assert from 'assert';
@@ -501,23 +502,47 @@ export class AuthorizationResultBasedKnexEntityLoader<
     modifiers: EntityLoaderRowLockingModifiers,
   ): Promise<ReadonlyMap<TFields[TIDField], Result<TEntity> | null>> {
     const idField = this.entityConfiguration.idField;
-    this.constructionUtils.validateFieldAndValues(idField, ids);
+    // Snapshot ids before awaiting the database query so caller mutations to the input array
+    // cannot drop or swap entries in the returned map
+    const requestedIds = [...ids];
+    this.constructionUtils.validateFieldAndValues(idField, requestedIds);
 
     const fieldObjects =
-      ids.length > 0
+      requestedIds.length > 0
         ? await this.knexDataManager.loadManyByFieldEqualityConjunctionAsync(
             this.queryContext,
-            [{ fieldName: idField, fieldValues: ids }],
+            [{ fieldName: idField, fieldValues: requestedIds }],
             modifiers,
           )
         : [];
 
-    const idsToFieldObjects = new Map<TFields[TIDField], readonly Readonly<TFields>[]>(
-      ids.map((id) => [id, []]),
-    );
+    // Match rows to IDs by serialized value because the database may return distinct instances for equal IDs
+    const fieldObjectsBySerializedID = new Map<
+      SerializedSingleFieldValueHolder,
+      Readonly<TFields>[]
+    >();
+    const idsToFieldObjects = new Map<TFields[TIDField], Readonly<TFields>[]>();
+    for (const id of requestedIds) {
+      const serializedID = SingleFieldValueHolder.serializeValue(id);
+      let fieldObjectsForID = fieldObjectsBySerializedID.get(serializedID);
+      if (!fieldObjectsForID) {
+        fieldObjectsForID = [];
+        fieldObjectsBySerializedID.set(serializedID, fieldObjectsForID);
+      }
+      idsToFieldObjects.set(id, fieldObjectsForID);
+    }
     for (const fieldObject of fieldObjects) {
       const id = fieldObject[idField];
-      idsToFieldObjects.set(id, [...(idsToFieldObjects.get(id) ?? []), fieldObject]);
+      const fieldObjectsForID = fieldObjectsBySerializedID.get(
+        SingleFieldValueHolder.serializeValue(id),
+      );
+      if (fieldObjectsForID) {
+        fieldObjectsForID.push(fieldObject);
+      } else {
+        // Key the row by its own ID when only the database considers it equal to a requested ID,
+        // such as a citext ID in another case
+        computeIfAbsent(idsToFieldObjects, id, () => []).push(fieldObject);
+      }
     }
 
     const idsToEntityResults =

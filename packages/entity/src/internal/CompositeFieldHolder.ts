@@ -9,6 +9,8 @@ import { pick } from '../entityUtils.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
 import { EntityLoadMethodType, LoadValueMap } from '../internal/EntityLoadInterfaces.ts';
 import { getDatabaseFieldForEntityField } from './EntityFieldTransformationUtils.ts';
+import type { SerializedSingleFieldValueHolder } from './SingleFieldHolder.ts';
+import { SingleFieldValueHolder } from './SingleFieldHolder.ts';
 
 declare const CompositeFieldHolderSerializedBrand: unique symbol;
 
@@ -95,10 +97,21 @@ export class CompositeFieldHolder<
       invariant(columnName, `database field mapping missing for ${String(fieldName)}`);
       return columnName;
     });
-    const compositeFieldValues = this.compositeField.map(
+    const fieldValues = this.compositeField.map(
       (fieldName) => value.compositeFieldValue[fieldName],
     );
-    return [...columnNames, ...compositeFieldValues.map((value) => String(value))];
+    if (!fieldValues.some((fieldValue) => typeof fieldValue === 'object' && fieldValue !== null)) {
+      return [...columnNames, ...fieldValues.map(String)];
+    }
+    // Encode composites with Date, Buffer, or structured values once into a 3-part 't' (typed)
+    // key: 1-byte per-member type tags preserve value types without double JSON encoding, the
+    // odd part count stays disjoint from legacy even (2k) v4 keys, and one JSON values part
+    // prevents cross-part collisions even under multi-character delimiters
+    return [
+      't',
+      JSON.stringify(columnNames),
+      JSON.stringify(fieldValues.map(encodeCompositeCacheKeyValue)),
+    ];
   }
 
   getLoadMethodType(): EntityLoadMethodType {
@@ -189,22 +202,67 @@ export class CompositeFieldValueHolder<
   >(
     serialized: SerializedCompositeFieldValueHolder,
   ): CompositeFieldValueHolder<TFields, TCompositeField> {
+    const entries = JSON.parse(serialized) as readonly (readonly [
+      string,
+      SerializedSingleFieldValueHolder,
+    ])[];
+    const compositeFieldValue: Record<string, unknown> = {};
+    for (const [fieldName, serializedValue] of entries) {
+      compositeFieldValue[fieldName] = SingleFieldValueHolder.deserializeValue(serializedValue);
+    }
     return new CompositeFieldValueHolder(
-      JSON.parse(serialized) as EntityCompositeFieldValue<TFields, TCompositeField>,
+      compositeFieldValue as EntityCompositeFieldValue<TFields, TCompositeField>,
     );
   }
 
   public serialize(): SerializedCompositeFieldValueHolder {
-    // Specify the ordered keys to serialize in a sorted manner to ensure consistent serialization
-    // between two objects of the same keys/values but different order.
-    // The replacer argument is "An array of strings and numbers that acts as an approved list
-    // for selecting the object properties that will be stringified."
-    // but it is a secondary effect of specifying the order of keys in the stringified object.
-    return JSON.stringify(
-      this.compositeFieldValue,
-      Object.keys(this.compositeFieldValue).sort(),
-    ) as SerializedCompositeFieldValueHolder;
+    // Sort by field name so that equal values serialize equally whatever their property order
+    const fieldValues: Readonly<Record<string, any>> = this.compositeFieldValue;
+    const entries = Object.keys(fieldValues)
+      .sort()
+      .map((fieldName) => [fieldName, serializeCompositeFieldMember(fieldValues[fieldName])]);
+    return JSON.stringify(entries) as SerializedCompositeFieldValueHolder;
   }
+}
+
+// 1-byte tags: lowercase for primitives (s=string, n=number, b=boolean, i=bigint),
+// uppercase for objects (D=Date, B=Buffer, J=JSON)
+type EncodedCompositeCacheKeyValue =
+  | readonly ['s', string]
+  | readonly ['n', string]
+  | readonly ['b', boolean]
+  | readonly ['i', string]
+  | readonly ['D', string]
+  | readonly ['B', string]
+  | readonly ['J', unknown];
+
+function encodeCompositeCacheKeyValue(value: unknown): EncodedCompositeCacheKeyValue {
+  if (typeof value === 'string') {
+    return ['s', value];
+  }
+  if (typeof value === 'number') {
+    return ['n', String(value)];
+  }
+  if (typeof value === 'boolean') {
+    return ['b', value];
+  }
+  if (typeof value === 'bigint') {
+    return ['i', value.toString()];
+  }
+  if (value instanceof Date) {
+    return ['D', String(value.getTime())];
+  }
+  if (Buffer.isBuffer(value)) {
+    return ['B', value.toString('base64')];
+  }
+  return ['J', SingleFieldValueHolder.canonicalizeObject(value)];
+}
+
+function serializeCompositeFieldMember(value: unknown): unknown {
+  const serialized: unknown = SingleFieldValueHolder.serializeValue(value);
+  return serialized !== null && typeof serialized === 'object'
+    ? SingleFieldValueHolder.canonicalizeObject(serialized)
+    : serialized;
 }
 
 /**
