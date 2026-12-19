@@ -40,7 +40,7 @@ export const redisTransformerMap = new Map([
        *                 objects and pass through null.
        */
       write: (val: Buffer) => (val ? val.toString('base64') : null),
-      read: (val: any) => (val ? Buffer.from(val, 'base64') : val),
+      read: (val: any) => (typeof val === 'string' ? Buffer.from(val, 'base64') : val),
     },
   ],
 ]);

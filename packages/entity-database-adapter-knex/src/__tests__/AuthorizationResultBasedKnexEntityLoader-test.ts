@@ -17,6 +17,12 @@ import { AuthorizationResultBasedKnexEntityLoader } from '../AuthorizationResult
 import { OrderByOrdering } from '../BasePostgresEntityDatabaseAdapter.ts';
 import { PaginationStrategy } from '../PaginationStrategy.ts';
 import { sql } from '../SQLOperator.ts';
+import type { PostgresDateIDTestEntityFields } from '../__testfixtures__/PostgresDateIDTestEntity.ts';
+import {
+  PostgresDateIDTestEntity,
+  postgresDateIDTestEntityConfiguration,
+  PostgresDateIDTestEntityPrivacyPolicy,
+} from '../__testfixtures__/PostgresDateIDTestEntity.ts';
 import { EntityKnexDataManager } from '../internal/EntityKnexDataManager.ts';
 import type { TestFields } from './fixtures/TestEntity.ts';
 import {
@@ -1436,6 +1442,118 @@ describe(AuthorizationResultBasedKnexEntityLoader, () => {
       ).rejects.toThrow(
         'loadByFieldEqualingFromDatabase: Multiple entities of type TestEntity found for testIndexedField=many',
       );
+    });
+
+    it('matches rows to each Date ID instance the caller passes, including equal ones', async () => {
+      const viewerContext = instance(mock(ViewerContext));
+      const queryContext = instance(mock<EntityQueryContext>());
+      const metricsAdapter = instance(mock<IEntityMetricsAdapter>());
+      const privacyPolicyEvaluationContext =
+        instance(
+          mock<
+            EntityPrivacyPolicyEvaluationContext<
+              PostgresDateIDTestEntityFields,
+              'dateId',
+              ViewerContext,
+              PostgresDateIDTestEntity
+            >
+          >(),
+        );
+      const knexDataManagerMock =
+        mock<EntityKnexDataManager<PostgresDateIDTestEntityFields, 'dateId'>>(
+          EntityKnexDataManager,
+        );
+      const constructionUtils = new EntityConstructionUtils(
+        viewerContext,
+        queryContext,
+        privacyPolicyEvaluationContext,
+        postgresDateIDTestEntityConfiguration,
+        PostgresDateIDTestEntity,
+        undefined,
+        new PostgresDateIDTestEntityPrivacyPolicy(),
+        metricsAdapter,
+      );
+      const knexEntityLoader = new AuthorizationResultBasedKnexEntityLoader(
+        queryContext,
+        postgresDateIDTestEntityConfiguration,
+        PostgresDateIDTestEntity,
+        instance(knexDataManagerMock),
+        metricsAdapter,
+        constructionUtils,
+      );
+
+      const timestamp = new Date('2025-01-01T00:00:00.000Z');
+      when(
+        knexDataManagerMock.loadManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          anything(),
+          anything(),
+        ),
+      ).thenResolve([{ dateId: new Date(timestamp), label: 'matched' }]);
+
+      const equalIDs = [new Date(timestamp), new Date(timestamp)];
+      const missingID = new Date(0);
+      const results = await knexEntityLoader.loadManyByIDsNullableFromDatabaseAsync(
+        [...equalIDs, missingID],
+        { forUpdate: true },
+      );
+      expect(results.size).toBe(3);
+      for (const id of equalIDs) {
+        expect(results.get(id)!.enforceValue().getField('label')).toBe('matched');
+      }
+      expect(results.get(missingID)).toBeNull();
+    });
+
+    it('keys a row by its own ID when only the database considers it equal to a requested ID', async () => {
+      const { knexEntityLoader, knexDataManagerMock, queryContext } = setup();
+      const requestedID = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+      const databaseID = requestedID.toUpperCase();
+      when(
+        knexDataManagerMock.loadManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          anything(),
+          anything(),
+        ),
+      ).thenResolve([makeFieldObject(databaseID, '1'), makeFieldObject(databaseID, '2')]);
+
+      const results = await knexEntityLoader.loadManyByIDsNullableFromDatabaseAsync([requestedID], {
+        forUpdate: true,
+      });
+      expect(results.get(requestedID)).toBeNull();
+      expect(results.get(databaseID)!.enforceValue().getID()).toBe(databaseID);
+      expect(results.get(databaseID)!.enforceValue().getField('testIndexedField')).toBe('1');
+    });
+
+    it('keeps results keyed by the original IDs when the caller mutates ids during load', async () => {
+      const { knexEntityLoader, knexDataManagerMock, queryContext } = setup();
+      const id1 = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+      const id2 = 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e';
+      let resolveLoad!: (rows: readonly Readonly<TestFields>[]) => void;
+      when(
+        knexDataManagerMock.loadManyByFieldEqualityConjunctionAsync(
+          queryContext,
+          anything(),
+          anything(),
+        ),
+      ).thenCall(
+        () =>
+          new Promise((resolve) => {
+            resolveLoad = resolve;
+          }),
+      );
+
+      const ids = [id1, id2];
+      const resultsPromise = knexEntityLoader.loadManyByIDsNullableFromDatabaseAsync(ids, {
+        forUpdate: true,
+      });
+      ids.length = 0;
+      // Return only id1 so the missing id2 entry cannot be reconstructed by the citext fallback
+      resolveLoad([makeFieldObject(id1, '1')]);
+
+      const results = await resultsPromise;
+      expect(results.size).toBe(2);
+      expect(results.get(id1)!.enforceValue().getID()).toBe(id1);
+      expect(results.get(id2)).toBeNull();
     });
   });
 });

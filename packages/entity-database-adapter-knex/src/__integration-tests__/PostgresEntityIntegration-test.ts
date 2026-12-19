@@ -17,6 +17,10 @@ import { NullsOrdering, OrderByOrdering } from '../BasePostgresEntityDatabaseAda
 import { PaginationStrategy } from '../PaginationStrategy.ts';
 import type { SQLFragment } from '../SQLOperator.ts';
 import { entityField, sql, SQLExpression, unsafeRaw } from '../SQLOperator.ts';
+import {
+  PostgresDateIDTestEntity,
+  postgresDateIDTestEntityConfiguration,
+} from '../__testfixtures__/PostgresDateIDTestEntity.ts';
 import type { PostgresTestEntityFields } from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTestEntity } from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTriggerTestEntity } from '../__testfixtures__/PostgresTriggerTestEntity.ts';
@@ -4263,6 +4267,66 @@ describe('postgres entity integration', () => {
         const backwardResults = lastPage.edges.map((e) => e.node.getID());
         expect(backwardResults).toEqual(forwardLastTwo);
       });
+    });
+  });
+
+  describe('Date and Buffer equality loads', () => {
+    it('loads entities by Date and Buffer fields', async () => {
+      const viewerContext = new ViewerContext(
+        createKnexIntegrationTestEntityCompanionProvider(knexInstance),
+      );
+      const timestamp = new Date('2025-06-15T12:34:56.789Z');
+      const bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+      const entity = await PostgresTestEntity.creator(viewerContext)
+        .setField('dateField', timestamp)
+        .setField('binaryField', bytes)
+        .createAsync();
+
+      const dates = [new Date(timestamp), new Date(timestamp)];
+      const entitiesByDate = await PostgresTestEntity.loader(
+        viewerContext,
+      ).loadManyByFieldEqualingManyAsync('dateField', dates);
+      for (const date of dates) {
+        expect(entitiesByDate.get(date)?.map((e) => e.getID())).toEqual([entity.getID()]);
+      }
+
+      const entitiesByBuffer = await PostgresTestEntity.loader(
+        viewerContext,
+      ).loadManyByFieldEqualingAsync('binaryField', Buffer.from(bytes));
+      expect(entitiesByBuffer.map((e) => e.getID())).toEqual([entity.getID()]);
+    });
+
+    it('loads entities by Date ID with loadManyByIDsFromDatabaseAsync', async () => {
+      const tableName = postgresDateIDTestEntityConfiguration.tableName;
+      await knexInstance.schema.dropTableIfExists(tableName);
+      await knexInstance.schema.createTable(tableName, (table) => {
+        table.dateTime('date_id', { useTz: true }).primary();
+        table.string('label').notNullable();
+      });
+
+      try {
+        const viewerContext = new ViewerContext(
+          createKnexIntegrationTestEntityCompanionProvider(knexInstance),
+        );
+        const timestamp = new Date('2025-07-01T00:00:00.123Z');
+        await PostgresDateIDTestEntity.creator(viewerContext)
+          .setField('dateId', timestamp)
+          .setField('label', 'by-date-id')
+          .createAsync();
+
+        const id = new Date(timestamp);
+        const entities = await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) =>
+            await PostgresDateIDTestEntity.knexLoader(
+              viewerContext,
+              queryContext,
+            ).loadManyByIDsFromDatabaseAsync([id], { forShare: true }),
+        );
+        expect(entities.get(id)?.getField('label')).toBe('by-date-id');
+      } finally {
+        await knexInstance.schema.dropTableIfExists(tableName);
+      }
     });
   });
 });

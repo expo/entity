@@ -4,6 +4,7 @@ import {
   getDatabaseFieldForEntityField,
   IntField,
   mapMap,
+  SingleFieldValueHolder,
   StringField,
   transformFieldsToDatabaseObject,
 } from '@expo/entity';
@@ -81,7 +82,7 @@ export class StubPostgresDatabaseAdapter<
         return acc.concat(
           objectCollection.filter((obj) => {
             return tableColumns.every((tableColumn, index) => {
-              return obj[tableColumn] === tableTuple[index];
+              return SingleFieldValueHolder.areValuesEqual(obj[tableColumn], tableTuple[index]);
             });
           }),
         );
@@ -165,11 +166,17 @@ export class StubPostgresDatabaseAdapter<
   ): Promise<object[]> {
     let filteredObjects = this.getObjectCollectionForTable(tableName);
     for (const { tableField, tableValue } of tableFieldSingleValueEqualityOperands) {
-      filteredObjects = filteredObjects.filter((obj) => obj[tableField] === tableValue);
+      filteredObjects = filteredObjects.filter((obj) =>
+        SingleFieldValueHolder.areValuesEqual(obj[tableField], tableValue),
+      );
     }
 
     for (const { tableField, tableValues } of tableFieldMultiValueEqualityOperands) {
-      filteredObjects = filteredObjects.filter((obj) => tableValues.includes(obj[tableField]));
+      filteredObjects = filteredObjects.filter((obj) =>
+        tableValues.some((tableValue) =>
+          SingleFieldValueHolder.areValuesEqual(obj[tableField], tableValue),
+        ),
+      );
     }
 
     const orderBy = querySelectionModifiers.orderBy;
@@ -283,7 +290,7 @@ export class StubPostgresDatabaseAdapter<
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
-      return obj[tableIdField] === id;
+      return SingleFieldValueHolder.areValuesEqual(obj[tableIdField], id);
     });
 
     // SQL updates to a nonexistent row succeed but affect 0 rows,
@@ -308,7 +315,7 @@ export class StubPostgresDatabaseAdapter<
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
-      return obj[tableIdField] === id;
+      return SingleFieldValueHolder.areValuesEqual(obj[tableIdField], id);
     });
 
     // SQL deletes to a nonexistent row succeed and affect 0 rows,

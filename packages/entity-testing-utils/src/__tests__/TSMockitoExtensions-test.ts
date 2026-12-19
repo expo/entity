@@ -48,6 +48,19 @@ describe(isEqualWithEntityAware, () => {
     const singleFieldValueHolder3 = new SingleFieldValueHolder('bar');
     expect(isEqualWithEntityAware(singleFieldValueHolder1, singleFieldValueHolder2)).toBe(true);
     expect(isEqualWithEntityAware(singleFieldValueHolder1, singleFieldValueHolder3)).toBe(false);
+
+    expect(
+      isEqualWithEntityAware(
+        new SingleFieldValueHolder(new Date(0)),
+        new SingleFieldValueHolder(new Date(0)),
+      ),
+    ).toBe(true);
+    expect(
+      isEqualWithEntityAware(
+        new SingleFieldValueHolder(new Date(0)),
+        new SingleFieldValueHolder(new Date(1)),
+      ),
+    ).toBe(false);
   });
 
   it('works for SerializableKeyMap', () => {

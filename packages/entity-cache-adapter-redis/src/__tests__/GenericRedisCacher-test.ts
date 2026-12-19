@@ -1,4 +1,5 @@
 import {
+  BufferField,
   CacheStatus,
   CompositeFieldHolder,
   CompositeFieldValueHolder,
@@ -6,6 +7,8 @@ import {
   SingleFieldHolder,
   SingleFieldValueHolder,
   StringField,
+  transformCacheObjectToFields,
+  transformFieldsToCacheObject,
   UUIDField,
 } from '@expo/entity';
 import { describe, expect, it } from '@jest/globals';
@@ -423,6 +426,49 @@ describe(GenericRedisCacher, () => {
 
     it('accepts a valid context', () => {
       expect(() => new GenericRedisCacher(validContext, entityConfiguration)).not.toThrow();
+    });
+  });
+
+  describe('redisTransformerMap', () => {
+    it('round-trips empty Buffer.alloc(0) as a Buffer instead of an empty string', async () => {
+      const { redisTransformerMap } = await import('../RedisCommon.ts');
+      type BufferEntityFields = { id: string; data: Buffer | null };
+      const bufferEntityConfig = new EntityConfiguration<BufferEntityFields, 'id'>({
+        idField: 'id',
+        tableName: 'buf_test',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          data: new BufferField({ columnName: 'data', cache: true }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+
+      const cachedEmpty = transformFieldsToCacheObject(bufferEntityConfig, redisTransformerMap, {
+        id: '1',
+        data: Buffer.alloc(0),
+      });
+      expect(cachedEmpty).toEqual({ id: '1', data: '' });
+
+      const restoredEmpty = transformCacheObjectToFields(
+        bufferEntityConfig,
+        redisTransformerMap,
+        cachedEmpty,
+      );
+      expect(Buffer.isBuffer(restoredEmpty.data)).toBe(true);
+      expect(restoredEmpty.data).toEqual(Buffer.alloc(0));
+
+      const cachedNull = transformFieldsToCacheObject(bufferEntityConfig, redisTransformerMap, {
+        id: '2',
+        data: null,
+      });
+      expect(cachedNull).toEqual({ id: '2', data: null });
+      const restoredNull = transformCacheObjectToFields(
+        bufferEntityConfig,
+        redisTransformerMap,
+        cachedNull,
+      );
+      expect(restoredNull.data).toBeNull();
     });
   });
 });

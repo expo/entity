@@ -10,7 +10,9 @@ import {
   when,
 } from 'ts-mockito';
 
+import { EntityConfiguration } from '../../EntityConfiguration.ts';
 import type { EntityDatabaseAdapter } from '../../EntityDatabaseAdapter.ts';
+import { BufferField, DateField, StringField } from '../../EntityFields.ts';
 import { TransactionalDataLoaderMode } from '../../EntityQueryContext.ts';
 import type { IEntityMetricsAdapter } from '../../metrics/IEntityMetricsAdapter.ts';
 import {
@@ -1205,6 +1207,80 @@ describe(EntityDataManager, () => {
         [new SingleFieldValueHolder(undefined)],
       ),
     ).rejects.toThrow('Invalid load: TestEntity (nullableField = undefined)');
+  });
+
+  it('matches database rows to equal Date and Buffer values in different instances', async () => {
+    type DateBufferFields = { id: string; createdAt: Date; token: Buffer };
+    const configuration = new EntityConfiguration<DateBufferFields, 'id'>({
+      idField: 'id',
+      tableName: 'date_buffer_test',
+      schema: {
+        id: new StringField({ columnName: 'id', cache: true }),
+        createdAt: new DateField({ columnName: 'created_at' }),
+        token: new BufferField({ columnName: 'token' }),
+      },
+      compositeFieldDefinitions: [{ compositeField: ['createdAt', 'token'], cache: false }],
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const timestamp = new Date('2025-01-01T00:00:00.000Z');
+    const token = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+    const objects = new Map<string, DateBufferFields[]>([
+      [
+        configuration.tableName,
+        [
+          {
+            id: '1',
+            createdAt: new Date(timestamp),
+            token: Buffer.from(token),
+          },
+        ],
+      ],
+    ]);
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(configuration, objects);
+    const databaseAdapter = new StubDatabaseAdapter<DateBufferFields, 'id'>(
+      configuration,
+      dataStore,
+    );
+    const cacheAdapter = new NoCacheStubCacheAdapterProvider().getCacheAdapter(configuration);
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(configuration, cacheAdapter),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      'DateBufferEntity',
+    );
+    const queryContext = queryContextProvider.getQueryContext();
+
+    const result = await entityDataManager.loadManyEqualingAsync(
+      queryContext,
+      new SingleFieldHolder<DateBufferFields, 'id', 'createdAt'>('createdAt'),
+      [new SingleFieldValueHolder(new Date(timestamp))],
+    );
+    expect(result.get(new SingleFieldValueHolder(new Date(timestamp)))).toMatchObject([
+      { id: '1' },
+    ]);
+
+    const compositeKey = new CompositeFieldHolder<DateBufferFields, 'id'>(['createdAt', 'token']);
+    const compositeResult = await entityDataManager.loadManyEqualingAsync(
+      queryContext,
+      compositeKey,
+      [
+        new CompositeFieldValueHolder({
+          createdAt: new Date(timestamp),
+          token: Buffer.from(token),
+        }),
+      ],
+    );
+    expect(
+      compositeResult.get(
+        new CompositeFieldValueHolder({
+          createdAt: new Date(timestamp),
+          token: Buffer.from(token),
+        }),
+      ),
+    ).toMatchObject([{ id: '1' }]);
   });
 
   it('throws when a composite value load-by value is null or undefined', async () => {
