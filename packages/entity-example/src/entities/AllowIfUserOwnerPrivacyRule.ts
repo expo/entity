@@ -44,7 +44,8 @@ export class AllowIfUserOwnerPrivacyRule<
     entity: TEntity,
   ): Promise<RuleEvaluationResult> {
     if (viewerContext.isUserViewerContext()) {
-      if (String(entity.getField(this.entityOwnerField)) === viewerContext.userID) {
+      const ownerID = entity.getField(this.entityOwnerField);
+      if (ownerID !== null && ownerID !== undefined && String(ownerID) === viewerContext.userID) {
         return RuleEvaluationResult.ALLOW;
       }
     }

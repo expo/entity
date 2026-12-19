@@ -1014,6 +1014,51 @@ describe('compareByOrderBys', () => {
       ).toEqual(-1);
     });
   });
+
+  it('does not mutate backing dataStore order on unfiltered sorted reads', async () => {
+    const queryContext = instance(mock(EntityQueryContext));
+    const dataStore = StubPostgresDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      new Map([
+        [
+          testEntityConfiguration.tableName,
+          [
+            {
+              customIdField: '2',
+              testIndexedField: 'h2',
+              intField: 2,
+              stringField: 'b',
+              dateField: new Date(0),
+              nullableField: null,
+            },
+            {
+              customIdField: '1',
+              testIndexedField: 'h1',
+              intField: 1,
+              stringField: 'a',
+              dateField: new Date(0),
+              nullableField: null,
+            },
+          ],
+        ],
+      ]),
+    );
+    const databaseAdapter = new StubPostgresDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+
+    const sorted = await databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
+      queryContext,
+      [],
+      { orderBy: [{ fieldName: 'intField', order: OrderByOrdering.ASCENDING }] },
+    );
+    expect(sorted.map((r) => r.customIdField)).toEqual(['1', '2']);
+    expect(dataStore.get(testEntityConfiguration.tableName)?.map((r) => r['custom_id'])).toEqual([
+      '2',
+      '1',
+    ]);
+  });
 });
 
 /**

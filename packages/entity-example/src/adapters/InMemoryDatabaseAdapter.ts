@@ -6,7 +6,16 @@ import type {
 import { EntityDatabaseAdapter, getDatabaseFieldForEntityField } from '@expo/entity';
 import { v4 as uuidv4 } from 'uuid';
 
-const dbObjects: Readonly<{ [key: string]: any }>[] = [];
+const dbObjectsByTable = new Map<string, Readonly<{ [key: string]: any }>[]>();
+
+function getTableObjects(tableName: string): Readonly<{ [key: string]: any }>[] {
+  let tableObjects = dbObjectsByTable.get(tableName);
+  if (!tableObjects) {
+    tableObjects = [];
+    dbObjectsByTable.set(tableName, tableObjects);
+  }
+  return tableObjects;
+}
 
 export class InMemoryDatabaseAdapterProvider implements IEntityDatabaseAdapterProvider {
   getDatabaseAdapter<TFields extends Record<string, any>, TIDField extends keyof TFields>(
@@ -30,13 +39,14 @@ class InMemoryDatabaseAdapter<
 
   protected async fetchManyWhereInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableColumns: readonly string[],
     tableTuples: (readonly any[])[],
   ): Promise<object[]> {
+    const tableObjects = getTableObjects(tableName);
     const results = tableTuples.reduce((acc, tableTuple) => {
       return acc.concat(
-        dbObjects.filter((obj) => {
+        tableObjects.filter((obj) => {
           return tableColumns.every((tableColumn, index) => {
             return obj[tableColumn] === tableTuple[index];
           });
@@ -63,7 +73,7 @@ class InMemoryDatabaseAdapter<
 
   protected async insertInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     object: object,
   ): Promise<object[]> {
     const configurationPrivate = this['entityConfiguration'];
@@ -75,13 +85,13 @@ class InMemoryDatabaseAdapter<
       [idField]: uuidv4(),
       ...object,
     };
-    dbObjects.push(objectToInsert);
+    getTableObjects(tableName).push(objectToInsert);
     return [objectToInsert];
   }
 
   protected async updateInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableIdField: string,
     id: any,
     object: object,
@@ -91,7 +101,8 @@ class InMemoryDatabaseAdapter<
       throw new Error(`Empty update (${tableIdField} = ${id})`);
     }
 
-    const objectIndex = dbObjects.findIndex((obj) => {
+    const tableObjects = getTableObjects(tableName);
+    const objectIndex = tableObjects.findIndex((obj) => {
       return obj[tableIdField] === id;
     });
 
@@ -101,8 +112,8 @@ class InMemoryDatabaseAdapter<
       return { updatedRowCount: 0 };
     }
 
-    dbObjects[objectIndex] = {
-      ...dbObjects[objectIndex],
+    tableObjects[objectIndex] = {
+      ...tableObjects[objectIndex],
       ...object,
     };
     return { updatedRowCount: 1 };
@@ -110,11 +121,12 @@ class InMemoryDatabaseAdapter<
 
   protected async deleteInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableIdField: string,
     id: any,
   ): Promise<number> {
-    const objectIndex = dbObjects.findIndex((obj) => {
+    const tableObjects = getTableObjects(tableName);
+    const objectIndex = tableObjects.findIndex((obj) => {
       return obj[tableIdField] === id;
     });
 
@@ -124,7 +136,7 @@ class InMemoryDatabaseAdapter<
       return 0;
     }
 
-    dbObjects.splice(objectIndex, 1);
+    tableObjects.splice(objectIndex, 1);
     return 1;
   }
 }
