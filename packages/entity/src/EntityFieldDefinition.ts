@@ -165,6 +165,20 @@ export interface EntityFieldDefinitionOptions extends EntityFieldDefinitionOptio
   cache?: boolean;
 }
 
+export interface EntityFieldDefinitionOptionsExplicitNonCacheable extends EntityFieldDefinitionOptionsBase {
+  /**
+   * This field type does not support caching and must explicitly set `cache: false` when used as an ID field.
+   */
+  cache: false;
+}
+
+export interface EntityFieldDefinitionOptionsNonCacheable extends EntityFieldDefinitionOptionsBase {
+  /**
+   * This field type does not support caching.
+   */
+  cache?: false;
+}
+
 /**
  * Definition for a field referencing a column in the underlying database. Specifies things like
  * cache behavior and associations, and handles input validation.
@@ -173,6 +187,13 @@ export abstract class EntityFieldDefinition<T, TRequireExplicitCache extends boo
   readonly columnName: string;
   readonly cache: boolean;
   readonly association: EntityAssociationDefinition<any, any, any, any, any, any> | undefined;
+
+  /**
+   * Whether this field type can be cached as a single-field or composite cache key.
+   */
+  public get isCacheable(): boolean {
+    return true;
+  }
 
   // @ts-expect-error this is to ensure that different constructor requirements produce incompatible
   // objects in the eyes of the type system
@@ -204,4 +225,29 @@ export abstract class EntityFieldDefinition<T, TRequireExplicitCache extends boo
     return this.validateInputValueInternal(value);
   }
   protected abstract validateInputValueInternal(value: T): boolean;
+}
+
+/**
+ * Base class for field definitions that cannot be cached as single-field or composite cache keys.
+ */
+export abstract class NonCacheableEntityFieldDefinition<
+  T,
+  TRequireExplicitCache extends boolean,
+> extends EntityFieldDefinition<T, TRequireExplicitCache> {
+  public override get isCacheable(): boolean {
+    return false;
+  }
+
+  constructor(
+    options: TRequireExplicitCache extends true
+      ? EntityFieldDefinitionOptionsExplicitNonCacheable
+      : EntityFieldDefinitionOptionsNonCacheable,
+  ) {
+    super(options);
+    if (this.cache) {
+      throw new Error(
+        `Field "${this.columnName}" of type ${this.constructor.name} cannot be cached`,
+      );
+    }
+  }
 }

@@ -2,7 +2,7 @@ import { describe, expect, it, test } from '@jest/globals';
 
 import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { RESERVED_ENTITY_COUNT_QUERY_ALIAS } from '../EntityDatabaseAdapter.ts';
-import { StringField, UUIDField } from '../EntityFields.ts';
+import { BufferField, DateField, StringField, UUIDField } from '../EntityFields.ts';
 import { CompositeFieldHolder } from '../internal/CompositeFieldHolder.ts';
 
 describe(EntityConfiguration, () => {
@@ -195,6 +195,78 @@ describe(EntityConfiguration, () => {
           `Entity field name not allowed to prevent conflicts with standard Object prototype fields: ${keyName}`,
         );
       });
+    });
+
+    it('disallows caching composite fields containing DateField or BufferField', () => {
+      type DateBufferFields = {
+        id: string;
+        dateField: Date;
+        bufferField: Buffer;
+      };
+
+      const nonCachedConfig = new EntityConfiguration<DateBufferFields, 'id'>({
+        idField: 'id',
+        tableName: 'blah_table',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          dateField: new DateField({ columnName: 'date_field' }),
+          bufferField: new BufferField({ columnName: 'buffer_field' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+        compositeFieldDefinitions: [
+          { compositeField: ['id', 'dateField'], cache: false },
+          { compositeField: ['id', 'bufferField'], cache: false },
+        ],
+      });
+      expect(nonCachedConfig.compositeFieldInfo.canCacheCompositeField(['id', 'dateField'])).toBe(
+        false,
+      );
+      expect(nonCachedConfig.compositeFieldInfo.canCacheCompositeField(['id', 'bufferField'])).toBe(
+        false,
+      );
+
+      expect(
+        () =>
+          new EntityConfiguration<DateBufferFields, 'id'>({
+            idField: 'id',
+            tableName: 'blah_table',
+            schema: {
+              id: new UUIDField({ columnName: 'id', cache: true }),
+              dateField: new DateField({ columnName: 'date_field' }),
+              bufferField: new BufferField({ columnName: 'buffer_field' }),
+            },
+            databaseAdapterFlavor: 'postgres',
+            cacheAdapterFlavor: 'redis',
+            compositeFieldDefinitions: [
+              // @ts-expect-error DateField cannot be in a cached composite field
+              { compositeField: ['id', 'dateField'], cache: true },
+            ],
+          }),
+      ).toThrow(
+        'Composite field (id,dateField) cannot be cached because field "dateField" of type DateField is not cacheable.',
+      );
+
+      expect(
+        () =>
+          new EntityConfiguration<DateBufferFields, 'id'>({
+            idField: 'id',
+            tableName: 'blah_table',
+            schema: {
+              id: new UUIDField({ columnName: 'id', cache: true }),
+              dateField: new DateField({ columnName: 'date_field' }),
+              bufferField: new BufferField({ columnName: 'buffer_field' }),
+            },
+            databaseAdapterFlavor: 'postgres',
+            cacheAdapterFlavor: 'redis',
+            compositeFieldDefinitions: [
+              // @ts-expect-error BufferField cannot be in a cached composite field
+              { compositeField: ['id', 'bufferField'], cache: true },
+            ],
+          }),
+      ).toThrow(
+        'Composite field (id,bufferField) cannot be cached because field "bufferField" of type BufferField is not cacheable.',
+      );
     });
 
     it('disallows RESERVED_ENTITY_COUNT_QUERY_ALIAS as a column name', () => {
