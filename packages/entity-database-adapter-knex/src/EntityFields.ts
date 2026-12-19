@@ -1,12 +1,11 @@
-import { EntityFieldDefinition } from '@expo/entity';
+import { EntityFieldDefinition, NonCacheableEntityFieldDefinition } from '@expo/entity';
 
 /**
- * EntityFieldDefinition for a Postres column with a JS JSON array type.
+ * EntityFieldDefinition for a Postgres column with a JS JSON array type.
  */
-export class JSONArrayField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  any[],
-  TRequireExplicitCache
-> {
+export class JSONArrayField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<any[], TRequireExplicitCache> {
   protected validateInputValueInternal(value: any[]): boolean {
     return Array.isArray(value);
   }
@@ -18,7 +17,7 @@ export class JSONArrayField<TRequireExplicitCache extends boolean> extends Entit
  */
 export class MaybeJSONArrayField<
   TRequireExplicitCache extends boolean,
-> extends EntityFieldDefinition<any | any[], TRequireExplicitCache> {
+> extends NonCacheableEntityFieldDefinition<any | any[], TRequireExplicitCache> {
   protected validateInputValueInternal(_value: any): boolean {
     return true;
   }

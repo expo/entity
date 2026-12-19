@@ -165,6 +165,20 @@ export interface EntityFieldDefinitionOptions extends EntityFieldDefinitionOptio
   cache?: boolean;
 }
 
+export interface EntityFieldDefinitionOptionsExplicitNonCacheable extends EntityFieldDefinitionOptionsExplicitCache {
+  /**
+   * Fields of this type cannot be cached.
+   */
+  cache: false;
+}
+
+export interface EntityFieldDefinitionOptionsNonCacheable extends EntityFieldDefinitionOptions {
+  /**
+   * Fields of this type cannot be cached.
+   */
+  cache?: false;
+}
+
 /**
  * Definition for a field referencing a column in the underlying database. Specifies things like
  * cache behavior and associations, and handles input validation.
@@ -204,4 +218,29 @@ export abstract class EntityFieldDefinition<T, TRequireExplicitCache extends boo
     return this.validateInputValueInternal(value);
   }
   protected abstract validateInputValueInternal(value: T): boolean;
+}
+
+/**
+ * Definition for a field that cannot be cached, either by itself or as part of a composite field.
+ *
+ * Cache keys contain `String(value)`, so extend this class for types whose distinct values can have the
+ * same string. For example, `Date` strings omit milliseconds, `Buffer` strings replace invalid UTF-8
+ * bytes, array strings do not escape commas, and plain object strings are all `[object Object]`.
+ */
+export abstract class NonCacheableEntityFieldDefinition<
+  T,
+  TRequireExplicitCache extends boolean,
+> extends EntityFieldDefinition<T, TRequireExplicitCache> {
+  constructor(
+    options: TRequireExplicitCache extends true
+      ? EntityFieldDefinitionOptionsExplicitNonCacheable
+      : EntityFieldDefinitionOptionsNonCacheable,
+  ) {
+    super(options);
+    if (this.cache) {
+      throw new Error(
+        `${this.constructor.name} for column "${this.columnName}" cannot be cached because its values do not form unique cache keys. Set \`cache: false\` in its options.`,
+      );
+    }
+  }
 }

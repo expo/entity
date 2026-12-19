@@ -1,7 +1,10 @@
 import { describe, expect, it, test } from '@jest/globals';
 import { v1 as uuidv1, v3 as uuidv3, v4 as uuidv4, v5 as uuidv5, v7 as uuidv7 } from 'uuid';
 
-import { EntityFieldDefinition } from '../EntityFieldDefinition.ts';
+import {
+  EntityFieldDefinition,
+  NonCacheableEntityFieldDefinition,
+} from '../EntityFieldDefinition.ts';
 import {
   BooleanField,
   BufferField,
@@ -52,6 +55,23 @@ describe(EntityFieldDefinition, () => {
   test('validator returns true when value is valid', () => {
     const fieldDefinition = new TestFieldDefinition({ columnName: 'wat', cache: true });
     expect(fieldDefinition.validateInputValue('helloworld')).toBe(true);
+  });
+});
+
+describe(NonCacheableEntityFieldDefinition, () => {
+  test.each([
+    // @ts-expect-error cache cannot be true
+    [DateField, () => new DateField({ columnName: 'wat', cache: true })],
+    // @ts-expect-error cache cannot be true
+    [BufferField, () => new BufferField({ columnName: 'wat', cache: true })],
+    // @ts-expect-error cache cannot be true
+    [StringArrayField, () => new StringArrayField({ columnName: 'wat', cache: true })],
+    // @ts-expect-error cache cannot be true
+    [JSONObjectField, () => new JSONObjectField({ columnName: 'wat', cache: true })],
+  ])('disallows caching %p', (fieldClass, createCachedField) => {
+    expect(createCachedField).toThrow(
+      `${fieldClass.name} for column "wat" cannot be cached because its values do not form unique cache keys. Set \`cache: false\` in its options.`,
+    );
   });
 });
 

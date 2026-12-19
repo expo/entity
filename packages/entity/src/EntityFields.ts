@@ -2,7 +2,10 @@ import type {
   EntityFieldDefinitionOptions,
   EntityFieldDefinitionOptionsExplicitCache,
 } from './EntityFieldDefinition.ts';
-import { EntityFieldDefinition } from './EntityFieldDefinition.ts';
+import {
+  EntityFieldDefinition,
+  NonCacheableEntityFieldDefinition,
+} from './EntityFieldDefinition.ts';
 
 // Use our own regex since the `uuid` package doesn't support validating UUIDv6/7/8 yet
 const UUID_REGEX =
@@ -37,10 +40,9 @@ export class UUIDField<
 /**
  * EntityFieldDefinition for a column with a JS Date type.
  */
-export class DateField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  Date,
-  TRequireExplicitCache
-> {
+export class DateField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<Date, TRequireExplicitCache> {
   protected validateInputValueInternal(value: Date): boolean {
     return value instanceof Date;
   }
@@ -88,10 +90,9 @@ export class FloatField<TRequireExplicitCache extends boolean> extends EntityFie
  * EntityFieldDefinition for a column with a JS string array type.
  * Enforces that every member of the string array is a string.
  */
-export class StringArrayField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  string[],
-  TRequireExplicitCache
-> {
+export class StringArrayField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<string[], TRequireExplicitCache> {
   protected validateInputValueInternal(value: string[]): boolean {
     return Array.isArray(value) && value.every((subValue) => typeof subValue === 'string');
   }
@@ -100,10 +101,9 @@ export class StringArrayField<TRequireExplicitCache extends boolean> extends Ent
 /**
  * EntityFieldDefinition for a column with a JS JSON object type.
  */
-export class JSONObjectField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  object,
-  TRequireExplicitCache
-> {
+export class JSONObjectField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<object, TRequireExplicitCache> {
   protected validateInputValueInternal(value: object): boolean {
     return typeof value === 'object' && !Array.isArray(value);
   }
@@ -157,10 +157,9 @@ export class StrictEnumField<
 /**
  * EntityFieldDefinition for a column with a JS Buffer type.
  */
-export class BufferField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
-  Buffer,
-  TRequireExplicitCache
-> {
+export class BufferField<
+  TRequireExplicitCache extends boolean,
+> extends NonCacheableEntityFieldDefinition<Buffer, TRequireExplicitCache> {
   protected validateInputValueInternal(value: Buffer): boolean {
     return Buffer.isBuffer(value);
   }
