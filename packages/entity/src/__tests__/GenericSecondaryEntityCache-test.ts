@@ -1,5 +1,5 @@
 import nullthrows from '@expo/nullthrows';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import type { AuthorizationResultBasedEntityLoader } from '../AuthorizationResultBasedEntityLoader.ts';
 import type { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
@@ -203,5 +203,58 @@ describe(GenericSecondaryEntityCache, () => {
     expect(results2.size).toBe(1);
     expect(results2.get(loadParams)).toBe(null);
     expect(secondaryCacheLoader.databaseLoadCount).toEqual(1);
+  });
+
+  it('loads each cache key once and returns its result for every load params object', async () => {
+    const cacher = new TestGenericCacher();
+    const cacherLoadSpy = jest.spyOn(cacher, 'loadManyAsync');
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(cacher, (params) => `intValue.${params.intValue}`);
+
+    const fields: TestFields = {
+      customIdField: '1',
+      testIndexedField: 'unique1',
+      stringField: 'hello',
+      intField: 1,
+      dateField: new Date(),
+      nullableField: null,
+    };
+    const fetcher = jest.fn(
+      async (loadParamsArray: readonly Readonly<TestLoadParams>[]) =>
+        new Map(
+          loadParamsArray.map((loadParams) => [
+            loadParams,
+            loadParams.intValue === fields.intField ? fields : null,
+          ]),
+        ),
+    );
+
+    const existing1 = { intValue: 1 };
+    const existing2 = { intValue: 1 };
+    const missing1 = { intValue: 2 };
+    const missing2 = { intValue: 2 };
+    const loadParamsArray = [existing1, missing1, existing2, missing2, existing1];
+
+    const fetchedResults = await secondaryEntityCache.loadManyThroughAsync(
+      loadParamsArray,
+      fetcher,
+    );
+    const cachedResults = await secondaryEntityCache.loadManyThroughAsync(loadParamsArray, fetcher);
+
+    for (const results of [fetchedResults, cachedResults]) {
+      expect(results.size).toBe(4);
+      expect(results.get(existing1)).toBe(fields);
+      expect(results.get(existing2)).toBe(fields);
+      expect(results.get(missing1)).toBeNull();
+      expect(results.get(missing2)).toBeNull();
+    }
+    expect(fetcher.mock.calls).toEqual([[[{ intValue: 1 }, { intValue: 2 }]]]);
+    expect(cacherLoadSpy.mock.calls).toEqual([
+      [['intValue.1', 'intValue.2']],
+      [['intValue.1', 'intValue.2']],
+    ]);
   });
 });

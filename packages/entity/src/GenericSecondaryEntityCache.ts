@@ -29,10 +29,12 @@ export abstract class GenericSecondaryEntityCache<
     const cacheKeys = loadParamsArray.map(this.constructCacheKey);
     const cacheKeyToLoadParamsMap = zipToMap(cacheKeys, loadParamsArray);
 
-    const cacheLoadResults = await this.cacher.loadManyAsync(cacheKeys);
+    const cacheLoadResults = await this.cacher.loadManyAsync(
+      Array.from(cacheKeyToLoadParamsMap.keys()),
+    );
 
     invariant(
-      cacheLoadResults.size === loadParamsArray.length,
+      cacheLoadResults.size === cacheKeyToLoadParamsMap.size,
       `${this.constructor.name} loadMany should return a result for each key`,
     );
 
@@ -87,6 +89,14 @@ export abstract class GenericSecondaryEntityCache<
         this.cacher.cacheManyAsync(objectsToCache),
         this.cacher.cacheDBMissesAsync(fetchMisses.map(this.constructCacheKey)),
       ]);
+    }
+
+    // Give every load params object that shares a cache key the result loaded for that key
+    if (cacheKeyToLoadParamsMap.size < cacheKeys.length) {
+      cacheKeys.forEach((cacheKey, i) => {
+        const representativeLoadParams = cacheKeyToLoadParamsMap.get(cacheKey)!;
+        results.set(loadParamsArray[i]!, results.get(representativeLoadParams) ?? null);
+      });
     }
 
     return results;
