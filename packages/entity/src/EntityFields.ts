@@ -36,13 +36,14 @@ export class UUIDField<
 
 /**
  * EntityFieldDefinition for a column with a JS Date type.
+ * Enforces that the date is not an `Invalid Date`.
  */
 export class DateField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
   Date,
   TRequireExplicitCache
 > {
   protected validateInputValueInternal(value: Date): boolean {
-    return value instanceof Date;
+    return value instanceof Date && !Number.isNaN(value.getTime());
   }
 }
 
@@ -93,7 +94,10 @@ export class StringArrayField<TRequireExplicitCache extends boolean> extends Ent
   TRequireExplicitCache
 > {
   protected validateInputValueInternal(value: string[]): boolean {
-    return Array.isArray(value) && value.every((subValue) => typeof subValue === 'string');
+    // Use findIndex because it visits the holes of a sparse array, which every and some skip
+    return (
+      Array.isArray(value) && value.findIndex((subValue) => typeof subValue !== 'string') === -1
+    );
   }
 }
 
@@ -136,11 +140,16 @@ export class StrictEnumField<
       : EntityFieldDefinitionOptions & { enum: T },
   ) {
     super(options);
-    // Numeric TypeScript enums contain reverse mappings (e.g. { ADMIN: 0, 0: "ADMIN" });
-    // filter out the numeric string keys so reverse-mapped names don't pass validation.
+    // Skip the reverse mappings that TypeScript adds for numeric members ('0': 'ADMIN' beside
+    // ADMIN: 0) so that member names don't pass validation
+    const enumObject = options.enum as Record<string, unknown>;
+    const isReverseMapping = (key: string, value: unknown): boolean =>
+      typeof value === 'string' &&
+      typeof enumObject[value] === 'number' &&
+      String(enumObject[value]) === key;
     this.enumValues = new Set(
-      Object.entries(options.enum)
-        .filter(([key]) => Number.isNaN(Number(key)))
+      Object.entries(enumObject)
+        .filter(([key, value]) => !isReverseMapping(key, value))
         .map(([, value]) => value)
         .filter(
           (value): value is string | number =>

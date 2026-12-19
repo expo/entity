@@ -61,14 +61,20 @@ describeFieldTestCase(
   [uuidv1(), uuidv3('wat', uuidv3.DNS), uuidv4(), uuidv5('wat', uuidv5.DNS), uuidv7()],
   [uuidv4().replace('-', ''), '', 'hello', uuidv4().toUpperCase()],
 );
-describeFieldTestCase(new DateField({ columnName: 'wat' }), [new Date()], [Date.now()]);
+describeFieldTestCase(
+  new DateField({ columnName: 'wat' }),
+  [new Date()],
+  [Date.now(), new Date(NaN)],
+);
 describeFieldTestCase(new BooleanField({ columnName: 'wat' }), [true, false], [0, 1, '']);
 describeFieldTestCase(new IntField({ columnName: 'wat' }), [1], ['1', 0.5, true]);
 describeFieldTestCase(new FloatField({ columnName: 'wat' }), [1, 0.5, -0.5], ['1']);
+const sparseStringArray = ['hello'];
+sparseStringArray.length = 2;
 describeFieldTestCase(
   new StringArrayField({ columnName: 'wat' }),
   [[['what']] as any, [[]] as any], // jest test cases need extra wrapping array
-  ['hello'],
+  ['hello', ['hello', 1], sparseStringArray], // no wrapping unless all are arrays
 );
 describeFieldTestCase(new JSONObjectField({ columnName: 'wat' }), [{}], [true, 'hello']);
 describeFieldTestCase(new EnumField({ columnName: 'wat' }), ['hello', 1], [true]);
@@ -81,6 +87,12 @@ enum TestEnum {
 enum NumericTestEnum {
   ADMIN,
   USER,
+  NEGATIVE = -0.5,
+}
+
+enum HeterogeneousTestEnum {
+  ZERO,
+  ' ' = 'ZERO', // Number(' ') is 0, the key of ZERO's reverse mapping
 }
 
 describeFieldTestCase(
@@ -91,8 +103,20 @@ describeFieldTestCase(
 
 describeFieldTestCase(
   new StrictEnumField({ columnName: 'wat', enum: NumericTestEnum }),
-  [NumericTestEnum.ADMIN, NumericTestEnum.USER],
-  ['ADMIN', 'USER', 2, true],
+  [NumericTestEnum.ADMIN, NumericTestEnum.USER, NumericTestEnum.NEGATIVE],
+  ['ADMIN', 'USER', 'NEGATIVE', 2, true],
+);
+
+describeFieldTestCase(
+  new StrictEnumField({ columnName: 'wat', enum: HeterogeneousTestEnum }),
+  [HeterogeneousTestEnum.ZERO, HeterogeneousTestEnum[' ']],
+  [' ', '0'],
+);
+
+describeFieldTestCase(
+  new StrictEnumField({ columnName: 'wat', enum: { 200: 'OK', 404: 'NOT_FOUND' } }),
+  ['OK', 'NOT_FOUND'],
+  ['200', 200],
 );
 
 describeFieldTestCase(
