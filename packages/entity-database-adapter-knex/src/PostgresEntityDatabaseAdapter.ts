@@ -41,7 +41,8 @@ export class PostgresEntityDatabaseAdapter<
            * JSON array fields must be stringified before insertion using Knex.
            * http://knexjs.org/#Schema-json
            */
-          write: (val: any[]) => JSON.stringify(val),
+          write: (val: any[] | null) =>
+            val === null || val === undefined ? val : JSON.stringify(val),
         },
       ],
       [
@@ -191,22 +192,16 @@ export class PostgresEntityDatabaseAdapter<
     let result = query;
 
     if (tableFieldSingleValueEqualityOperands.length > 0) {
-      const whereObject: { [key: string]: any } = {};
       const nonNullTableFieldSingleValueEqualityOperands =
         tableFieldSingleValueEqualityOperands.filter(({ tableValue }) => tableValue !== null);
       const nullTableFieldSingleValueEqualityOperands =
         tableFieldSingleValueEqualityOperands.filter(({ tableValue }) => tableValue === null);
 
-      if (nonNullTableFieldSingleValueEqualityOperands.length > 0) {
-        for (const { tableField, tableValue } of nonNullTableFieldSingleValueEqualityOperands) {
-          whereObject[tableField] = tableValue;
-        }
-        result = result.where(whereObject);
+      for (const { tableField, tableValue } of nonNullTableFieldSingleValueEqualityOperands) {
+        result = result.where(tableField, tableValue);
       }
-      if (nullTableFieldSingleValueEqualityOperands.length > 0) {
-        for (const { tableField } of nullTableFieldSingleValueEqualityOperands) {
-          result = result.whereNull(tableField);
-        }
+      for (const { tableField } of nullTableFieldSingleValueEqualityOperands) {
+        result = result.whereNull(tableField);
       }
     }
 

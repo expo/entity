@@ -16,9 +16,18 @@ export abstract class BaseSQLQueryBuilder<
 > {
   private executed = false;
 
+  private readonly modifiers: {
+    limit?: number;
+    offset?: number;
+    orderBy?: readonly EntityLoaderOrderByClause<TFields, TSelectedFields>[];
+    forUpdate?: boolean;
+    forShare?: boolean;
+    skipLocked?: boolean;
+  };
+
   constructor(
     private readonly sqlFragment: SQLFragment<Pick<TFields, TSelectedFields>>,
-    private readonly modifiers: {
+    modifiers: {
       limit?: number;
       offset?: number;
       orderBy?: readonly EntityLoaderOrderByClause<TFields, TSelectedFields>[];
@@ -26,7 +35,9 @@ export abstract class BaseSQLQueryBuilder<
       forShare?: boolean;
       skipLocked?: boolean;
     },
-  ) {}
+  ) {
+    this.modifiers = { ...modifiers };
+  }
 
   /**
    * Limit the number of results

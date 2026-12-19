@@ -11,8 +11,11 @@ import { describe, expect, it } from '@jest/globals';
 
 import { AuthorizationResultBasedKnexEntityLoader } from '../AuthorizationResultBasedKnexEntityLoader.ts';
 import { EnforcingKnexEntityLoader } from '../EnforcingKnexEntityLoader.ts';
+import { JSONArrayField } from '../EntityFields.ts';
 import { PostgresEntity } from '../PostgresEntity.ts';
+import { PostgresEntityDatabaseAdapter } from '../PostgresEntityDatabaseAdapter.ts';
 import { ReadonlyPostgresEntity } from '../ReadonlyPostgresEntity.ts';
+import { sql } from '../SQLOperator.ts';
 import { createUnitTestPostgresEntityCompanionProvider } from './fixtures/createUnitTestPostgresEntityCompanionProvider.ts';
 
 type TestPostgresFields = {
@@ -168,5 +171,50 @@ describe(ReadonlyPostgresEntity, () => {
         TestReadonlyPostgresEntity.knexLoaderWithAuthorizationResults(viewerContext),
       ).toBeInstanceOf(AuthorizationResultBasedKnexEntityLoader);
     });
+  });
+
+  it('does not mutate caller queryModifiers passed to loadManyBySQL', () => {
+    const companionProvider = createUnitTestPostgresEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const sharedModifiers: { limit?: number; offset?: number } = { offset: 2 };
+
+    const builder = TestPostgresEntity.knexLoader(viewerContext).loadManyBySQL(
+      sql`TRUE`,
+      sharedModifiers,
+    );
+    builder.limit(10);
+
+    expect(sharedModifiers).toEqual({ offset: 2 });
+  });
+
+  it('preserves SQL null in JSONArrayField write transformer and preserves repeated conjunction predicates', () => {
+    const adapter = new PostgresEntityDatabaseAdapter(testPostgresEntityConfiguration);
+    const transformer = adapter['getFieldTransformerMap']().get(JSONArrayField.name);
+    expect(transformer?.write?.(null)).toBeNull();
+    expect(transformer?.write?.(undefined as any)).toBeUndefined();
+    expect(transformer?.write?.(['a', 'b'])).toBe('["a","b"]');
+
+    const whereCalls: [string, unknown][] = [];
+    const fakeKnexQuery = {
+      where(field: string, value: unknown) {
+        whereCalls.push([field, value]);
+        return fakeKnexQuery;
+      },
+      whereNull() {
+        return fakeKnexQuery;
+      },
+    };
+    adapter['applyFieldEqualityConjunctionWhereClause'](
+      fakeKnexQuery as any,
+      [
+        { tableField: 'name', tableValue: 'a' },
+        { tableField: 'name', tableValue: 'b' },
+      ],
+      [],
+    );
+    expect(whereCalls).toEqual([
+      ['name', 'a'],
+      ['name', 'b'],
+    ]);
   });
 });
