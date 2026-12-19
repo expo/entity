@@ -137,7 +137,7 @@ export interface EntityAssociationDefinition<
  */
 export interface EntityFieldDefinitionOptionsBase {
   /**
-   * Column name in the database.
+   * Column name in the database. Each field of an entity must have its own column.
    */
   columnName: string;
 
