@@ -1,15 +1,18 @@
 import type { GenericEntityCacheAdapter, IEntityGenericCacher } from '@expo/entity';
 import {
   CacheStatus,
+  EntityConfiguration,
   SingleFieldHolder,
   SingleFieldValueHolder,
+  UUIDField,
   ViewerContext,
 } from '@expo/entity';
+import { TTLCache } from '@isaacs/ttlcache';
 import { describe, expect, it } from '@jest/globals';
 import { v4 as uuidv4 } from 'uuid';
 
 import { GenericLocalMemoryCacher } from '../GenericLocalMemoryCacher.ts';
-import type { LocalMemoryCacheAdapterProvider } from '../LocalMemoryCacheAdapterProvider.ts';
+import { LocalMemoryCacheAdapterProvider } from '../LocalMemoryCacheAdapterProvider.ts';
 import type { LocalMemoryTestEntityFields } from '../__testfixtures__/LocalMemoryTestEntity.ts';
 import { LocalMemoryTestEntity } from '../__testfixtures__/LocalMemoryTestEntity.ts';
 import {
@@ -41,12 +44,12 @@ describe(GenericLocalMemoryCacher, () => {
     const localMemoryCacheAdapterProvider = entityCompanionProvider['cacheAdapterFlavors'].get(
       'local-memory',
     )!.cacheAdapterProvider as LocalMemoryCacheAdapterProvider;
-    const entitySpecificGenericCacher = localMemoryCacheAdapterProvider[
-      'localMemoryCacheAdapterMap'
-    ].get(
-      viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
-        .entityCompanionDefinition.entityConfiguration.tableName,
-    )!['genericCacher'] as IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'>;
+    const entitySpecificGenericCacher: IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'> = (
+      localMemoryCacheAdapterProvider.getCacheAdapter(
+        viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
+          .entityCompanionDefinition.entityConfiguration,
+      ) as GenericEntityCacheAdapter<LocalMemoryTestEntityFields, 'id'>
+    )['genericCacher'];
     const cachedResult = await entitySpecificGenericCacher.loadManyAsync([
       genericCacher.makeCacheKeyForStorage(
         new SingleFieldHolder('id'),
@@ -139,12 +142,12 @@ describe(GenericLocalMemoryCacher, () => {
     const localMemoryCacheAdapterProvider = entityCompanionProvider['cacheAdapterFlavors'].get(
       'local-memory',
     )!.cacheAdapterProvider as LocalMemoryCacheAdapterProvider;
-    const entitySpecificGenericCacher = localMemoryCacheAdapterProvider[
-      'localMemoryCacheAdapterMap'
-    ].get(
-      viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
-        .entityCompanionDefinition.entityConfiguration.tableName,
-    )!['genericCacher'] as IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'>;
+    const entitySpecificGenericCacher: IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'> = (
+      localMemoryCacheAdapterProvider.getCacheAdapter(
+        viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
+          .entityCompanionDefinition.entityConfiguration,
+      ) as GenericEntityCacheAdapter<LocalMemoryTestEntityFields, 'id'>
+    )['genericCacher'];
     const cachedResult = await entitySpecificGenericCacher.loadManyAsync([
       cacheKeyMaker(new SingleFieldHolder('id'), new SingleFieldValueHolder(entity1.getID())),
     ]);
@@ -174,5 +177,46 @@ describe(GenericLocalMemoryCacher, () => {
     ).toMatchObject({
       status: CacheStatus.MISS,
     });
+  });
+
+  it('isolates caches across different databaseAdapterFlavors with the same tableName', async () => {
+    type SharedTableFields = { id: string };
+    const configDb1 = new EntityConfiguration<SharedTableFields, 'id'>({
+      idField: 'id',
+      tableName: 'users',
+      schema: { id: new UUIDField({ columnName: 'id', cache: true }) },
+      databaseAdapterFlavor: 'postgres_db1',
+      cacheAdapterFlavor: 'local-memory',
+    });
+    const configDb2 = new EntityConfiguration<SharedTableFields, 'id'>({
+      idField: 'id',
+      tableName: 'users',
+      schema: { id: new UUIDField({ columnName: 'id', cache: true }) },
+      databaseAdapterFlavor: 'postgres_db2',
+      cacheAdapterFlavor: 'local-memory',
+    });
+
+    const provider = LocalMemoryCacheAdapterProvider.createProviderWithCacheCreator(
+      () => new TTLCache({ max: 100, ttl: 10_000 }),
+    );
+    const adapter1 = provider.getCacheAdapter(configDb1);
+    const adapter2 = provider.getCacheAdapter(configDb2);
+    expect(adapter1).not.toBe(adapter2);
+
+    const id = uuidv4();
+    const key = new SingleFieldHolder<SharedTableFields, 'id', 'id'>('id');
+    const val = new SingleFieldValueHolder<SharedTableFields, 'id'>(id);
+    await adapter1.cacheManyAsync(key, new Map([[val, { id }]]));
+
+    const db2Result = await adapter2.loadManyAsync(key, [val]);
+    expect(db2Result.get(val)).toEqual({ status: CacheStatus.MISS });
+
+    // Even when sharing a single backing TTLCache instance directly, keys differ by flavor
+    const sharedCache = new TTLCache<string, any>({ max: 100, ttl: 10_000 });
+    const cacher1 = new GenericLocalMemoryCacher(configDb1, sharedCache);
+    const cacher2 = new GenericLocalMemoryCacher(configDb2, sharedCache);
+    expect(cacher1.makeCacheKeyForStorage(key, val)).not.toBe(
+      cacher2.makeCacheKeyForStorage(key, val),
+    );
   });
 });
