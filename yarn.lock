@@ -856,6 +856,23 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@expo/entity-benchmarks@workspace:packages/entity-benchmarks":
+  version: 0.0.0-use.local
+  resolution: "@expo/entity-benchmarks@workspace:packages/entity-benchmarks"
+  dependencies:
+    "@expo/entity": "workspace:^"
+    "@expo/entity-cache-adapter-local-memory": "workspace:^"
+    "@expo/entity-cache-adapter-redis": "workspace:^"
+    "@expo/entity-database-adapter-knex": "workspace:^"
+    "@expo/entity-secondary-cache-local-memory": "workspace:^"
+    "@expo/results": "npm:^1.0.0"
+    "@jest/globals": "npm:30.5.2"
+    mitata: "npm:^1.0.34"
+    typescript: "npm:6.0.3"
+    uuid: "npm:14.0.3"
+  languageName: unknown
+  linkType: soft
+
 "@expo/entity-cache-adapter-local-memory@workspace:^, @expo/entity-cache-adapter-local-memory@workspace:packages/entity-cache-adapter-local-memory":
   version: 0.0.0-use.local
   resolution: "@expo/entity-cache-adapter-local-memory@workspace:packages/entity-cache-adapter-local-memory"
@@ -976,7 +993,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@expo/entity-secondary-cache-local-memory@workspace:packages/entity-secondary-cache-local-memory":
+"@expo/entity-secondary-cache-local-memory@workspace:^, @expo/entity-secondary-cache-local-memory@workspace:packages/entity-secondary-cache-local-memory":
   version: 0.0.0-use.local
   resolution: "@expo/entity-secondary-cache-local-memory@workspace:packages/entity-secondary-cache-local-memory"
   dependencies:
@@ -8064,6 +8081,13 @@ __metadata:
   dependencies:
     minipass: "npm:^7.1.2"
   checksum: 10c0/5aad75ab0090b8266069c9aabe582c021ae53eb33c6c691054a13a45db3b4f91a7fb1bd79151e6b4e9e9a86727b522527c0a06ec7d45206b745d54cd3097bcec
+  languageName: node
+  linkType: hard
+
+"mitata@npm:^1.0.34":
+  version: 1.0.34
+  resolution: "mitata@npm:1.0.34"
+  checksum: 10c0/a78a0dd18203e47f444915e64e900e9686d5b6c53c461105f79a6b4795983a2f1fa573ce6fea697ebb29c31ff31b2e7e4f0ce072e0611e0313ebef274a0a5811
   languageName: node
   linkType: hard
 
