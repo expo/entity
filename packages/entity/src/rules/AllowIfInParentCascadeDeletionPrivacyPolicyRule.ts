@@ -159,28 +159,28 @@ export class AllowIfInParentCascadeDeletionPrivacyPolicyRule<
 
     const entityBeingDeleted = deleteCause.entity;
 
-    // allow if parent foreign key field matches specified field in the entity being authorized
-    const valueInThisEntityReferencingParent = entity.getField(
-      this.directive.fieldIdentifyingParentEntity,
-    );
     const valueInParent = this.directive.parentEntityLookupByField
       ? entityBeingDeleted.getField(this.directive.parentEntityLookupByField)
       : entityBeingDeleted.getID();
 
-    if (
-      valueInThisEntityReferencingParent &&
-      valueInThisEntityReferencingParent === valueInParent
-    ) {
+    // Skip when the parent has no value to reference, so that a null reference never matches a null
+    // parent field
+    if (valueInParent === null || valueInParent === undefined) {
+      return RuleEvaluationResult.SKIP;
+    }
+
+    // Allow when the entity being authorized still references the parent
+    const valueInThisEntityReferencingParent = entity.getField(
+      this.directive.fieldIdentifyingParentEntity,
+    );
+    if (valueInThisEntityReferencingParent === valueInParent) {
       return RuleEvaluationResult.ALLOW;
     }
 
-    // allow if parent foreign key field matches specified field in the entity being authorized, and the
-    // field in the entity being authorized has been null'ed out  due to cascading set null
+    // Allow when the entity being authorized referenced the parent until the cascading set null
     const valueInPreviousValueOfThisEntityReferencingParent =
       evaluationContext.previousValue?.getField(this.directive.fieldIdentifyingParentEntity);
-
     if (
-      valueInPreviousValueOfThisEntityReferencingParent &&
       valueInPreviousValueOfThisEntityReferencingParent === valueInParent &&
       valueInThisEntityReferencingParent === null
     ) {
