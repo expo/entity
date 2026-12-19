@@ -89,6 +89,22 @@ export class EntityInvalidationUtils<
   }
 
   /**
+   * Clear all in-memory non-transactional DataLoaders for this entity.
+   * @internal
+   */
+  public clearNonTransactionalDataLoaders(): void {
+    this.dataManager.clearNonTransactionalDataLoaders();
+  }
+
+  /**
+   * Clear all in-memory transactional DataLoaders for this entity across the transaction tree.
+   * @internal
+   */
+  public clearTransactionalDataLoaders(queryContext: EntityTransactionalQueryContext): void {
+    this.dataManager.clearTransactionalDataLoaders(queryContext);
+  }
+
+  /**
    * Invalidate all caches and local dataloaders for an entity. One potential use case would be to keep the entity
    * framework in sync with changes made to data outside of the framework.
    * @param entity - entity to be invalidated

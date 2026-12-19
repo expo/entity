@@ -129,7 +129,28 @@ export async function createWithUniqueConstraintRecoveryAsync<
     );
   } catch (e) {
     if (e instanceof EntityDatabaseAdapterUniqueConstraintError) {
-      const entity = await getAsync(viewerContext, getArgs, queryContext);
+      // Clear any negatively cached DataLoader entries for this entity class so both the
+      // recovery load (even if getAsync ignores queryContext) and subsequent loads in this
+      // request/transaction do not observe a stale negative entry.
+      const companion = viewerContext.getViewerScopedEntityCompanionForClass(entityClass);
+      const invalidationUtils = companion.getLoaderFactory().invalidationUtils();
+      if (queryContext) {
+        invalidationUtils.clearTransactionalDataLoaders(queryContext);
+      } else {
+        invalidationUtils.clearNonTransactionalDataLoaders();
+      }
+      // Run recovery load in a transactional context (nested if already in a transaction,
+      // or a fresh transaction otherwise) so it queries the database directly and bypasses
+      // any Redis NEGATIVE cache entry written before the concurrent creator's DEL completes.
+      const entity = queryContext
+        ? await queryContext.runInNestedTransactionAsync((nestedQueryContext) =>
+            getAsync(viewerContext, getArgs, nestedQueryContext),
+          )
+        : await companion
+            .getQueryContextProvider()
+            .runInTransactionAsync((transactionalQueryContext) =>
+              getAsync(viewerContext, getArgs, transactionalQueryContext),
+            );
       if (!entity) {
         throw new EntityNotFoundError(
           `Expected entity to exist after unique constraint error: ${entityClass.name}`,

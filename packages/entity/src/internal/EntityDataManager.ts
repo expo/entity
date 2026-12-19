@@ -300,6 +300,37 @@ export class EntityDataManager<
   }
 
   /**
+   * Clear all in-memory non-transactional DataLoader caches for this entity.
+   */
+  public clearNonTransactionalDataLoaders(): void {
+    for (const dataLoader of this.dataLoaders.values()) {
+      dataLoader.clearAll();
+    }
+  }
+
+  /**
+   * Clear all in-memory transactional DataLoader caches across the transaction tree.
+   */
+  public clearTransactionalDataLoaders(queryContext: EntityTransactionalQueryContext): void {
+    const outermostTransactionalQueryContext =
+      EntityDataManager.getOutermostTransactionalQueryContextIfInNestedTransaction(queryContext);
+    const allQueryContextsToClear = [
+      outermostTransactionalQueryContext,
+      ...EntityDataManager.getAllDescendantTransactionalQueryContexts(
+        outermostTransactionalQueryContext,
+      ),
+    ];
+    for (const currentQueryContext of allQueryContextsToClear) {
+      const dataLoaderMap = this.transactionalDataLoaders.get(currentQueryContext.transactionId);
+      if (dataLoaderMap) {
+        for (const dataLoader of dataLoaderMap.values()) {
+          dataLoader.clearAll();
+        }
+      }
+    }
+  }
+
+  /**
    * Invalidate all caches, in-memory or otherwise, for sets of key-value pairs,
    * deduplicating identical (loadKey, serializedLoadValue) pairs.
    * @param pairs - key-value pairs to invalidate
