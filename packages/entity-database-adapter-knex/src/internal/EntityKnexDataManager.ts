@@ -424,13 +424,14 @@ export class EntityKnexDataManager<
 
     // Build WHERE clause with cursor condition
     const baseWhere = paginationProvider.whereClause;
-    const cursorCondition = decodedExternalCursorEntityID
-      ? paginationProvider.buildCursorCondition(
-          decodedExternalCursorEntityID,
-          direction,
-          orderByClauses,
-        )
-      : null;
+    const cursorCondition =
+      decodedExternalCursorEntityID !== null
+        ? paginationProvider.buildCursorCondition(
+            decodedExternalCursorEntityID,
+            direction,
+            orderByClauses,
+          )
+        : null;
 
     const whereClause = this.combineWhereConditions(baseWhere, cursorCondition);
 
@@ -575,8 +576,8 @@ export class EntityKnexDataManager<
     );
   }
 
-  private encodeOpaqueCursor(idField: TFields[TIDField]): string {
-    return Buffer.from(JSON.stringify({ id: idField })).toString('base64url');
+  private encodeOpaqueCursor(entityID: TFields[TIDField]): string {
+    return Buffer.from(JSON.stringify({ id: entityID })).toString('base64url');
   }
 
   private decodeOpaqueCursor(cursor: string): TFields[TIDField] {
@@ -592,13 +593,13 @@ export class EntityKnexDataManager<
       );
     }
 
-    if (typeof parsedCursor === 'object' && 'id' in parsedCursor) {
-      return parsedCursor.id;
+    const id = parsedCursor?.id;
+    if (typeof id !== 'string' && typeof id !== 'number') {
+      throw new EntityDatabaseAdapterPaginationCursorInvalidError(
+        `Cursor does not contain an entity ID (string or number) in its "id" field. Pass a cursor from an earlier page load or from getPaginationCursorForEntity(). Parsed cursor: ${JSON.stringify(parsedCursor)}`,
+      );
     }
-
-    throw new EntityDatabaseAdapterPaginationCursorInvalidError(
-      `Cursor is missing required 'id' field. Parsed cursor: ${JSON.stringify(parsedCursor)}`,
-    );
+    return id as TFields[TIDField];
   }
 
   private resolveSearchFieldToSQLFragment(

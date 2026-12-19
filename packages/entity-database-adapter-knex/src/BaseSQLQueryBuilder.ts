@@ -1,7 +1,4 @@
-import type {
-  EntityLoaderOrderByClause,
-  EntityLoaderQuerySelectionModifiers,
-} from './AuthorizationResultBasedKnexEntityLoader.ts';
+import type { EntityLoaderQuerySelectionModifiers } from './AuthorizationResultBasedKnexEntityLoader.ts';
 import type { NullsOrdering } from './BasePostgresEntityDatabaseAdapter.ts';
 import { OrderByOrdering } from './BasePostgresEntityDatabaseAdapter.ts';
 import type { SQLFragment } from './SQLOperator.ts';
@@ -16,17 +13,15 @@ export abstract class BaseSQLQueryBuilder<
 > {
   private executed = false;
 
+  private readonly modifiers: EntityLoaderQuerySelectionModifiers<TFields, TSelectedFields>;
+
   constructor(
     private readonly sqlFragment: SQLFragment<Pick<TFields, TSelectedFields>>,
-    private readonly modifiers: {
-      limit?: number;
-      offset?: number;
-      orderBy?: readonly EntityLoaderOrderByClause<TFields, TSelectedFields>[];
-      forUpdate?: boolean;
-      forShare?: boolean;
-      skipLocked?: boolean;
-    },
-  ) {}
+    modifiers: EntityLoaderQuerySelectionModifiers<TFields, TSelectedFields>,
+  ) {
+    // Copy the modifiers so that chained calls do not change the caller's object
+    this.modifiers = { ...modifiers };
+  }
 
   /**
    * Limit the number of results
