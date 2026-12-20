@@ -303,8 +303,8 @@ export function sql<TFields extends Record<string, any>>(
   let sqlString = '';
   const bindings: SQLBinding<TFields>[] = [];
 
-  strings.forEach((string, i) => {
-    sqlString += string;
+  for (let i = 0; i < strings.length; i++) {
+    sqlString += strings[i]!;
     if (i < values.length) {
       const value = values[i]!;
 
@@ -329,15 +329,22 @@ export function sql<TFields extends Record<string, any>>(
         sqlString += value.rawSql;
       } else if (Array.isArray(value)) {
         // Handle IN clauses
-        sqlString += `(${value.map(() => '?').join(', ')})`;
-        bindings.push(...value.map((v): SQLBinding<TFields> => ({ type: 'value', value: v })));
+        sqlString += '(';
+        for (let j = 0; j < value.length; j++) {
+          if (j > 0) {
+            sqlString += ', ';
+          }
+          sqlString += '?';
+          bindings.push({ type: 'value', value: value[j] });
+        }
+        sqlString += ')';
       } else {
         // Regular value binding
         sqlString += '?';
         bindings.push({ type: 'value', value });
       }
     }
-  });
+  }
 
   return new SQLFragment(sqlString, bindings);
 }
@@ -1709,10 +1716,19 @@ function joinSQLFragments<TFields extends Record<string, any>>(
   fragments: readonly SQLFragment<TFields>[],
   separator: string,
 ): SQLFragment<TFields> {
-  return new SQLFragment(
-    fragments.map((f) => f.sql).join(separator),
-    fragments.flatMap((f) => f.bindings),
-  );
+  let sqlString = '';
+  const bindings: SQLBinding<TFields>[] = [];
+  for (let i = 0; i < fragments.length; i++) {
+    const fragment = fragments[i]!;
+    if (i > 0) {
+      sqlString += separator;
+    }
+    sqlString += fragment.sql;
+    for (const binding of fragment.bindings) {
+      bindings.push(binding);
+    }
+  }
+  return new SQLFragment(sqlString, bindings);
 }
 
 // Internal helper to properly quote elements for PostgreSQL array literals.

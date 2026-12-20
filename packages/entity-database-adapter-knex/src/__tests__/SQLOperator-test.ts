@@ -58,6 +58,9 @@ describe('SQLOperator', () => {
         'pending',
         'approved',
       ]);
+
+      expect(sql`status IN ${['active']}`.sql).toBe('status IN (?)');
+      expect(sql`status IN ${[]}`.sql).toBe('status IN ()');
     });
 
     it('handles arrayValue as a single bound parameter', () => {
@@ -1114,6 +1117,12 @@ describe('SQLOperator', () => {
         const fragment = makeExpr<string>(stringFieldFragment()).eq(null);
         expect(fragment.sql).toBe('?? IS NULL');
         expect(fragment.getKnexBindings(getColumnForField)).toEqual(['string_field']);
+      });
+
+      it('inlines a fragment compared through an any-typed expression', () => {
+        const fragment = makeExpr<any>(stringFieldFragment()).eq(sql`LOWER(${'ACTIVE'})`);
+        expect(fragment.sql).toBe('?? = LOWER(?)');
+        expect(fragment.getKnexBindings(getColumnForField)).toEqual(['string_field', 'ACTIVE']);
       });
 
       it('neq(value)', () => {

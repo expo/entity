@@ -18,7 +18,7 @@ import {
 } from '../utils/__testfixtures__/TestEntityWithMutationTriggers.ts';
 
 describe(EntityCompanion, () => {
-  it('correctly instantiates mutator and loader factories', () => {
+  it('vends a loader factory and constructs the mutator factory once, on first use', () => {
     const entityCompanionProvider = instance(mock<EntityCompanionProvider>());
 
     const tableDataCoordinatorMock = mock<EntityTableDataCoordinator<TestMTFields, 'id'>>();
@@ -31,7 +31,11 @@ describe(EntityCompanion, () => {
       instance(mock<IEntityMetricsAdapter>()),
     );
     expect(companion.getLoaderFactory()).toBeInstanceOf(EntityLoaderFactory);
-    expect(companion.getMutatorFactory()).toBeInstanceOf(EntityMutatorFactory);
+
+    expect(companion['entityMutatorFactory']).toBeNull();
+    const mutatorFactory = companion.getMutatorFactory();
+    expect(mutatorFactory).toBeInstanceOf(EntityMutatorFactory);
+    expect(companion.getMutatorFactory()).toBe(mutatorFactory);
   });
 
   it('correctly merges local and global mutation triggers', () => {
