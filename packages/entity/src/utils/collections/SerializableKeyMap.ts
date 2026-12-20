@@ -15,9 +15,12 @@ export abstract class SerializableKeyMap<TSerialized, K extends ISerializable<TS
   protected readonly underlyingMap: Map<TSerialized, V>;
 
   constructor(iterable?: Iterable<readonly [K, V]> | null) {
-    this.underlyingMap = new Map(
-      Array.from(iterable ?? []).map(([key, value]) => [key.serialize(), value]),
-    );
+    this.underlyingMap = new Map();
+    if (iterable) {
+      for (const [key, value] of iterable) {
+        this.underlyingMap.set(key.serialize(), value);
+      }
+    }
   }
 
   protected abstract deserializeKey(serializedKey: TSerialized): K;
@@ -68,10 +71,8 @@ export abstract class SerializableKeyMap<TSerialized, K extends ISerializable<TS
     }
   }
 
-  *values(): MapIterator<V> {
-    for (const value of this.underlyingMap.values()) {
-      yield value;
-    }
+  values(): MapIterator<V> {
+    return this.underlyingMap.values();
   }
 
   [Symbol.iterator](): MapIterator<[K, V]> {

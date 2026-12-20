@@ -43,14 +43,14 @@ export class EntityCompanion<
     TPrivacyPolicy,
     TSelectedFields
   >;
-  private readonly entityMutatorFactory: EntityMutatorFactory<
+  private entityMutatorFactory: EntityMutatorFactory<
     TFields,
     TIDField,
     TViewerContext,
     TEntity,
     TPrivacyPolicy,
     TSelectedFields
-  >;
+  > | null = null;
 
   constructor(
     public readonly entityCompanionProvider: EntityCompanionProvider,
@@ -74,20 +74,6 @@ export class EntityCompanion<
       TPrivacyPolicy,
       TSelectedFields
     >(this, tableDataCoordinator.dataManager, metricsAdapter);
-    this.entityMutatorFactory = new EntityMutatorFactory(
-      entityCompanionProvider,
-      tableDataCoordinator.entityConfiguration,
-      entityCompanionDefinition.entityClass,
-      this.privacyPolicy,
-      entityCompanionDefinition.mutationValidators ?? {},
-      mergeEntityMutationTriggerConfigurations(
-        entityCompanionDefinition.mutationTriggers ?? {},
-        entityCompanionProvider.globalMutationTriggers ?? {},
-      ),
-      this.entityLoaderFactory,
-      tableDataCoordinator.databaseAdapter,
-      metricsAdapter,
-    );
   }
 
   getLoaderFactory(): EntityLoaderFactory<
@@ -101,6 +87,11 @@ export class EntityCompanion<
     return this.entityLoaderFactory;
   }
 
+  /**
+   * Get the mutator factory for this entity, constructing it on first use.
+   * `entityCompanionDefinition.mutationTriggers` and `entityCompanionProvider.globalMutationTriggers`
+   * are merged on first call and must remain immutable after registration.
+   */
   getMutatorFactory(): EntityMutatorFactory<
     TFields,
     TIDField,
@@ -109,6 +100,21 @@ export class EntityCompanion<
     TPrivacyPolicy,
     TSelectedFields
   > {
+    // Construct the mutator factory on first use so that read-only requests skip merging mutation triggers
+    this.entityMutatorFactory ??= new EntityMutatorFactory(
+      this.entityCompanionProvider,
+      this.tableDataCoordinator.entityConfiguration,
+      this.entityCompanionDefinition.entityClass,
+      this.privacyPolicy,
+      this.entityCompanionDefinition.mutationValidators ?? {},
+      mergeEntityMutationTriggerConfigurations(
+        this.entityCompanionDefinition.mutationTriggers ?? {},
+        this.entityCompanionProvider.globalMutationTriggers ?? {},
+      ),
+      this.entityLoaderFactory,
+      this.tableDataCoordinator.databaseAdapter,
+      this.metricsAdapter,
+    );
     return this.entityMutatorFactory;
   }
 

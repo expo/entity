@@ -126,10 +126,6 @@ export interface EntityCompanionDefinition<
  * EntityCompanion for each type of Entity.
  */
 export class EntityCompanionProvider {
-  private readonly companionDefinitionMap: Map<
-    IEntityClass<any, any, any, any, any, any>,
-    EntityCompanionDefinition<any, any, any, any, any, any>
-  > = new Map();
   private readonly companionMap: Map<
     IEntityClass<any, any, any, any, any, any>,
     EntityCompanion<any, any, any, any, any, any>
@@ -192,16 +188,12 @@ export class EntityCompanionProvider {
       TSelectedFields
     >,
   ): EntityCompanion<TFields, TIDField, TViewerContext, TEntity, TPrivacyPolicy, TSelectedFields> {
-    const entityCompanionDefinition = computeIfAbsent(
-      this.companionDefinitionMap,
-      entityClass,
-      () => entityClass.defineCompanionDefinition(),
-    );
-    const tableDataCoordinator = this.getTableDataCoordinatorForEntity(
-      entityCompanionDefinition.entityConfiguration,
-      entityClass.name,
-    );
     return computeIfAbsent(this.companionMap, entityClass, () => {
+      const entityCompanionDefinition = entityClass.defineCompanionDefinition();
+      const tableDataCoordinator = this.getTableDataCoordinatorForEntity(
+        entityCompanionDefinition.entityConfiguration,
+        entityClass.name,
+      );
       return new EntityCompanion(
         this,
         entityCompanionDefinition,
