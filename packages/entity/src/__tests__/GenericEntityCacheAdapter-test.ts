@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { anything, deepEqual, instance, mock, verify, when } from 'ts-mockito';
 
 import { GenericEntityCacheAdapter } from '../GenericEntityCacheAdapter.ts';
@@ -180,6 +180,86 @@ describe(GenericEntityCacheAdapter, () => {
       );
 
       verify(mockGenericCacher.invalidateManyAsync(deepEqual([]))).once();
+    });
+  });
+
+  describe('batching', () => {
+    const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+    const objectMap = new Map([
+      [new SingleFieldValueHolder<BlahFields, 'id'>('wat'), { id: 'wat' }],
+    ]);
+    const missValues = [new SingleFieldValueHolder<BlahFields, 'id'>('who')];
+
+    function makeGenericCacher(
+      overrides: Partial<IEntityGenericCacher<BlahFields, 'id'>> = {},
+    ): IEntityGenericCacher<BlahFields, 'id'> {
+      return {
+        loadManyAsync: async () => new Map(),
+        cacheManyAsync: jest.fn(async () => {}),
+        cacheDBMissesAsync: jest.fn(async () => {}),
+        cacheManyAndDBMissesAsync: jest.fn(async () => {}),
+        invalidateManyAsync: jest.fn(async () => {}),
+        makeCacheKeyForStorage: (_key, value) => `id.${String(value.serialize())}`,
+        makeCacheKeysForInvalidation: (_key, value) => [
+          `v1.id.${String(value.serialize())}`,
+          `v2.id.${String(value.serialize())}`,
+        ],
+        ...overrides,
+      };
+    }
+
+    it('combines writes when the cacher supports it', async () => {
+      const genericCacher = makeGenericCacher({ supportsCombinedCacheWrites: true });
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+
+      await cacheAdapter.cacheManyAndDBMissesAsync(idKey, objectMap, missValues);
+
+      expect(genericCacher.cacheManyAndDBMissesAsync).toHaveBeenCalledTimes(1);
+      expect(genericCacher.cacheManyAndDBMissesAsync).toHaveBeenCalledWith(
+        new Map([['id.wat', { id: 'wat' }]]),
+        ['id.who'],
+      );
+      expect(genericCacher.cacheManyAsync).not.toHaveBeenCalled();
+      expect(genericCacher.cacheDBMissesAsync).not.toHaveBeenCalled();
+    });
+
+    it('writes separately when the cacher does not support combined writes', async () => {
+      const genericCacher = makeGenericCacher();
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+
+      await cacheAdapter.cacheManyAndDBMissesAsync(idKey, objectMap, missValues);
+
+      expect(genericCacher.cacheManyAsync).toHaveBeenCalledWith(
+        new Map([['id.wat', { id: 'wat' }]]),
+      );
+      expect(genericCacher.cacheDBMissesAsync).toHaveBeenCalledWith(['id.who']);
+      expect(genericCacher.cacheManyAndDBMissesAsync).not.toHaveBeenCalled();
+    });
+
+    it('invalidates the keys of every pair in one call', async () => {
+      const genericCacher = makeGenericCacher();
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+
+      await cacheAdapter.invalidateKeyValuePairsAsync([
+        [idKey, new SingleFieldValueHolder('wat')],
+        [idKey, new SingleFieldValueHolder('who')],
+      ]);
+
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledTimes(1);
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledWith([
+        'v1.id.wat',
+        'v2.id.wat',
+        'v1.id.who',
+        'v2.id.who',
+      ]);
+    });
+
+    it('is off for subclasses, whose overrides it would bypass', () => {
+      class SubclassedCacheAdapter extends GenericEntityCacheAdapter<BlahFields, 'id'> {}
+      const cacheAdapter = new SubclassedCacheAdapter(makeGenericCacher());
+
+      expect(cacheAdapter.supportsCombinedCacheWrites).toBeUndefined();
+      expect(cacheAdapter.supportsBatchedInvalidation).toBeUndefined();
     });
   });
 });

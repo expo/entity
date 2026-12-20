@@ -24,31 +24,48 @@ export class EntityInvalidationUtils<
     protected readonly metricsAdapter: IEntityMetricsAdapter,
   ) {}
 
-  private getKeyValuePairsFromObjectFields(
-    objectFields: Readonly<TFields>,
+  private getKeyValuePairsFromObjectFieldsList(
+    objectFieldsList: readonly Readonly<TFields>[],
   ): readonly LoadPair<TFields, TIDField, any, any, any>[] {
-    const keys = Object.keys(objectFields) as (keyof TFields)[];
-    const singleFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const fieldName of keys) {
-      const value = objectFields[fieldName];
-      if (value !== undefined && value !== null) {
-        singleFieldKeyValues.push([
-          new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
-          new SingleFieldValueHolder(value),
-        ]);
+    const compositeFieldHolders =
+      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+    const keyValuePairs: LoadPair<TFields, TIDField, any, any, any>[] = [];
+    const seenObjectFieldsList: Readonly<TFields>[] = [];
+    for (const objectFields of objectFieldsList) {
+      for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
+        const value = objectFields[fieldName];
+        if (
+          value !== undefined &&
+          value !== null &&
+          !seenObjectFieldsList.some((seen) => Object.is(seen[fieldName], value))
+        ) {
+          keyValuePairs.push([
+            new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
+            new SingleFieldValueHolder(value),
+          ]);
+        }
       }
-    }
 
-    const compositeFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const compositeFieldHolder of this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders()) {
-      const compositeFieldValueHolder =
-        compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
-      if (compositeFieldValueHolder) {
-        compositeFieldKeyValues.push([compositeFieldHolder, compositeFieldValueHolder]);
+      for (const compositeFieldHolder of compositeFieldHolders) {
+        if (
+          seenObjectFieldsList.some((seen) =>
+            compositeFieldHolder.compositeField.every((fieldName) =>
+              Object.is(seen[fieldName], objectFields[fieldName]),
+            ),
+          )
+        ) {
+          continue;
+        }
+        const compositeFieldValueHolder =
+          compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
+        if (compositeFieldValueHolder) {
+          keyValuePairs.push([compositeFieldHolder, compositeFieldValueHolder]);
+        }
       }
-    }
 
-    return [...singleFieldKeyValues, ...compositeFieldKeyValues];
+      seenObjectFieldsList.push(objectFields);
+    }
+    return keyValuePairs;
   }
 
   /**
@@ -56,8 +73,21 @@ export class EntityInvalidationUtils<
    * @param objectFields - entity data object to be invalidated
    */
   public async invalidateFieldsAsync(objectFields: Readonly<TFields>): Promise<void> {
+    await this.invalidateFieldsListAsync([objectFields]);
+  }
+
+  /**
+   * Invalidate all caches and local dataloaders for several versions of an entity's fields together, such as those from
+   * before and after an update. Field values are compared with `Object.is`, so values shared across versions are
+   * invalidated once unless they are separate objects, such as `Date` instances. Exposed primarily for internal use by
+   * EntityMutator.
+   * @param objectFieldsList - entity data objects to be invalidated
+   */
+  public async invalidateFieldsListAsync(
+    objectFieldsList: readonly Readonly<TFields>[],
+  ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      this.getKeyValuePairsFromObjectFieldsList(objectFieldsList),
     );
   }
 
@@ -71,7 +101,7 @@ export class EntityInvalidationUtils<
   ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      this.getKeyValuePairsFromObjectFieldsList([objectFields]),
     );
   }
 

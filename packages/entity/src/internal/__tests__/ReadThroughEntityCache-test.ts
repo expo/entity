@@ -2,7 +2,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { anything, instance, mock, verify, when } from 'ts-mockito';
 
 import { EntityConfiguration } from '../../EntityConfiguration.ts';
-import { UUIDField } from '../../EntityFields.ts';
+import { StringField, UUIDField } from '../../EntityFields.ts';
 import type { IEntityCacheAdapter } from '../../IEntityCacheAdapter.ts';
 import {
   deepEqualEntityAware,
@@ -466,6 +466,139 @@ describe(ReadThroughEntityCache, () => {
     });
   });
 
+  describe('invalidateKeyValuePairsAsync', () => {
+    type PairFields = { id: string; email: string; bio: string };
+    const entityConfiguration = new EntityConfiguration<PairFields, 'id'>({
+      idField: 'id',
+      tableName: 'pairs',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        email: new StringField({ columnName: 'email', cache: true }),
+        bio: new StringField({ columnName: 'bio', cache: false }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const idKey = new SingleFieldHolder<PairFields, 'id', 'id'>('id');
+    const idValue = new SingleFieldValueHolder<PairFields, 'id'>('1');
+    const emailKey = new SingleFieldHolder<PairFields, 'id', 'email'>('email');
+    const emailValue = new SingleFieldValueHolder<PairFields, 'email'>('a@example.com');
+    const bioKey = new SingleFieldHolder<PairFields, 'id', 'bio'>('bio');
+    const bioValue = new SingleFieldValueHolder<PairFields, 'bio'>('text');
+
+    it('invalidates cacheable pairs in one call when the cache adapter supports it', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      when(cacheAdapterMock.supportsBatchedInvalidation).thenReturn(true);
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await entityCache.invalidateKeyValuePairsAsync([
+        [idKey, idValue],
+        [emailKey, emailValue],
+        [bioKey, bioValue],
+      ]);
+
+      verify(cacheAdapterMock.invalidateKeyValuePairsAsync!(anything())).once();
+      verify(
+        cacheAdapterMock.invalidateKeyValuePairsAsync!(
+          deepEqualEntityAware([
+            [idKey, idValue],
+            [emailKey, emailValue],
+          ]),
+        ),
+      ).once();
+      verify(cacheAdapterMock.invalidateManyAsync(anything(), anything())).never();
+    });
+
+    it('invalidates each cacheable pair separately for an adapter that does not opt in', async () => {
+      // This mock has a truthy value for every property, including the capability flags
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await entityCache.invalidateKeyValuePairsAsync([
+        [idKey, idValue],
+        [emailKey, emailValue],
+        [bioKey, bioValue],
+      ]);
+
+      verify(cacheAdapterMock.invalidateManyAsync(anything(), anything())).twice();
+      verify(cacheAdapterMock.invalidateManyAsync(idKey, deepEqualEntityAware([idValue]))).once();
+      verify(
+        cacheAdapterMock.invalidateManyAsync(emailKey, deepEqualEntityAware([emailValue])),
+      ).once();
+      verify(cacheAdapterMock.invalidateKeyValuePairsAsync!(anything())).never();
+    });
+
+    it('waits for every separate invalidation before it reports a failure', async () => {
+      const invalidatedKeys: unknown[] = [];
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      when(cacheAdapterMock.invalidateManyAsync(idKey, anything())).thenCall(async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        invalidatedKeys.push(idKey);
+      });
+      when(cacheAdapterMock.invalidateManyAsync(emailKey, anything())).thenReject(
+        new Error('email failed'),
+      );
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await expect(
+        entityCache.invalidateKeyValuePairsAsync([
+          [idKey, idValue],
+          [emailKey, emailValue],
+        ]),
+      ).rejects.toThrow('email failed');
+
+      expect(invalidatedKeys).toEqual([idKey]);
+    });
+
+    it('does not call an opting-in cache adapter when no pairs are cacheable', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      when(cacheAdapterMock.supportsBatchedInvalidation).thenReturn(true);
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await entityCache.invalidateKeyValuePairsAsync([[bioKey, bioValue]]);
+
+      verify(cacheAdapterMock.invalidateKeyValuePairsAsync!(anything())).never();
+      verify(cacheAdapterMock.invalidateManyAsync(anything(), anything())).never();
+    });
+
+    it('still invalidates remaining pairs when a separate invalidation throws synchronously', async () => {
+      const invalidatedKeys: unknown[] = [];
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      when(cacheAdapterMock.invalidateManyAsync(idKey, anything())).thenThrow(
+        new Error('id sync failed'),
+      );
+      when(cacheAdapterMock.invalidateManyAsync(emailKey, anything())).thenCall(async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        invalidatedKeys.push(emailKey);
+      });
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await expect(
+        entityCache.invalidateKeyValuePairsAsync([
+          [idKey, idValue],
+          [emailKey, emailValue],
+        ]),
+      ).rejects.toThrow('id sync failed');
+
+      expect(invalidatedKeys).toEqual([emailKey]);
+    });
+  });
+
   describe('invalidateManyAsync', () => {
     it('calls cache adapter invalidate', async () => {
       const cacheAdapterMock = mock<IEntityCacheAdapter<BlahFields, 'id'>>();
@@ -480,6 +613,18 @@ describe(ReadThroughEntityCache, () => {
           deepEqualEntityAware([new SingleFieldValueHolder('wat')]),
         ),
       ).once();
+    });
+
+    it('skips cache adapter invalidate when the key is not cacheable', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<BlahFields, 'id'>>();
+      const entityCache = new ReadThroughEntityCache(
+        makeEntityConfiguration(false),
+        instance(cacheAdapterMock),
+      );
+      await entityCache.invalidateManyAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
+        new SingleFieldValueHolder('wat'),
+      ]);
+      verify(cacheAdapterMock.invalidateManyAsync(anything(), anything())).never();
     });
   });
 });
