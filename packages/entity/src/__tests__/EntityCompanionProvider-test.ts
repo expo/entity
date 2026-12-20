@@ -184,6 +184,7 @@ describe(EntityCompanionProvider, () => {
     expect(companion1).not.toEqual(companion2);
     expect(companion1.entityCompanionDefinition.entityClass).toBe(DuplicateNameEntityOne);
     expect(companion2.entityCompanionDefinition.entityClass).toBe(DuplicateNameEntityTwo);
+    expect(entityCompanionProvider.getCompanionForEntity(DuplicateNameEntityOne)).toBe(companion1);
   });
 
   it('does not share table data coordinators across database adapter flavors', () => {

@@ -2,9 +2,17 @@ import type { EntityMutationTriggerConfiguration } from '../EntityMutationTrigge
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
 
-function nonNullish<TValue>(value: TValue | null | undefined): value is NonNullable<TValue> {
-  return value !== null && value !== undefined;
-}
+const TRIGGER_KEYS: readonly (keyof EntityMutationTriggerConfiguration<any, any, any, any>)[] = [
+  'beforeCreate',
+  'afterCreate',
+  'beforeUpdate',
+  'afterUpdate',
+  'beforeDelete',
+  'afterDelete',
+  'beforeAll',
+  'afterAll',
+  'afterCommit',
+];
 
 export function mergeEntityMutationTriggerConfigurations<
   TFields extends Record<string, any>,
@@ -21,24 +29,19 @@ export function mergeEntityMutationTriggerConfigurations<
     TSelectedFields
   >[]
 ): EntityMutationTriggerConfiguration<TFields, TIDField, TViewerContext, TEntity, TSelectedFields> {
-  const merged = {
-    beforeCreate: mutationTriggerConfigurations.flatMap((c) => c.beforeCreate).filter(nonNullish),
-    afterCreate: mutationTriggerConfigurations.flatMap((c) => c.afterCreate).filter(nonNullish),
-    beforeUpdate: mutationTriggerConfigurations.flatMap((c) => c.beforeUpdate).filter(nonNullish),
-    afterUpdate: mutationTriggerConfigurations.flatMap((c) => c.afterUpdate).filter(nonNullish),
-    beforeDelete: mutationTriggerConfigurations.flatMap((c) => c.beforeDelete).filter(nonNullish),
-    afterDelete: mutationTriggerConfigurations.flatMap((c) => c.afterDelete).filter(nonNullish),
-    beforeAll: mutationTriggerConfigurations.flatMap((c) => c.beforeAll).filter(nonNullish),
-    afterAll: mutationTriggerConfigurations.flatMap((c) => c.afterAll).filter(nonNullish),
-    afterCommit: mutationTriggerConfigurations.flatMap((c) => c.afterCommit).filter(nonNullish),
-  };
-
-  /** Remove any trigger that is an empty array */
-  for (const key of Object.keys(merged) as (keyof typeof merged)[]) {
-    if (merged[key].length === 0) {
-      delete merged[key];
+  const merged: Record<string, unknown[]> = {};
+  for (const key of TRIGGER_KEYS) {
+    for (const configuration of mutationTriggerConfigurations) {
+      const triggers = configuration[key];
+      if (!triggers) {
+        continue;
+      }
+      for (const trigger of triggers) {
+        if (trigger) {
+          (merged[key] ??= []).push(trigger);
+        }
+      }
     }
   }
-
   return merged;
 }
