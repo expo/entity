@@ -8,6 +8,8 @@ import { EntityNotFoundError } from '../errors/EntityNotFoundError.ts';
 
 /**
  * Create an entity if it doesn't exist, or get the existing entity if it does.
+ *
+ * @param getAsync - gets the existing entity, as {@link createWithUniqueConstraintRecoveryAsync} describes
  */
 export async function createOrGetExistingAsync<
   TFields extends object,
@@ -54,11 +56,9 @@ export async function createOrGetExistingAsync<
       return maybeEntity;
     }
   } else {
-    // This is done in a nested transaction since entity may negatively cache load results per-transaction (when configured).
-    // Without it, it would
-    // 1. load the entity in the current query context, negatively cache it
-    // 2. then try to create it in the nested transaction, which may fail due to a unique constraint error
-    // 3. then try to load the entity again in the current query context, which would return null due to negative cache
+    // Get the entity in a nested transaction so that the outer transaction's DataLoaders do not cache
+    // misses. `getAsync` can also load entities of other classes, and recovery does not invalidate
+    // their misses.
     const maybeEntity = await queryContext.runInNestedTransactionAsync((nestedQueryContext) =>
       getAsync(viewerContext, getArgs, nestedQueryContext),
     );
@@ -80,6 +80,9 @@ export async function createOrGetExistingAsync<
 /**
  * Account for concurrent requests that may try to create the same entity.
  * Return the existing entity if we get a Unique Constraint error.
+ *
+ * @param getAsync - gets the existing entity, using the query context it receives for every load. After a
+ *                   unique constraint error, it receives a new transaction even when `queryContext` is omitted.
  */
 export async function createWithUniqueConstraintRecoveryAsync<
   TFields extends object,
@@ -129,13 +132,30 @@ export async function createWithUniqueConstraintRecoveryAsync<
     );
   } catch (e) {
     if (e instanceof EntityDatabaseAdapterUniqueConstraintError) {
-      const entity = await getAsync(viewerContext, getArgs, queryContext);
-      if (!entity) {
-        throw new EntityNotFoundError(
-          `Expected entity to exist after unique constraint error: ${entityClass.name}`,
-        );
-      }
-      return entity;
+      const companion = viewerContext.getViewerScopedEntityCompanionForClass(entityClass);
+      const getExistingEntityAsync = async (
+        recoveryQueryContext: EntityTransactionalQueryContext,
+      ): Promise<TEntity> => {
+        const entity = await getAsync(viewerContext, getArgs, recoveryQueryContext);
+        if (!entity) {
+          throw new EntityNotFoundError(
+            `Expected entity to exist after unique constraint error: ${entityClass.name}`,
+          );
+        }
+
+        // Invalidate the entity as a create does, since loads before it existed can have cached misses
+        const invalidationUtils = companion.getLoaderFactory().invalidationUtils();
+        recoveryQueryContext.appendPostCommitInvalidationCallback(async () => {
+          invalidationUtils.invalidateEntityForTransaction(recoveryQueryContext, entity);
+          await invalidationUtils.invalidateEntityAsync(entity);
+        });
+        return entity;
+      };
+
+      // Use a new transaction since it starts with no cached misses and does not read the shared cache
+      return queryContext
+        ? await queryContext.runInNestedTransactionAsync(getExistingEntityAsync)
+        : await companion.getQueryContextProvider().runInTransactionAsync(getExistingEntityAsync);
     } else {
       throw e;
     }
