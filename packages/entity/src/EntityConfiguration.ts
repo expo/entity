@@ -205,13 +205,23 @@ export class EntityConfiguration<
       }
     }
 
-    // check for column named RESERVED_ENTITY_COUNT_QUERY_ALIAS which is used for count queries and would cause issues if used as a column name for an entity field
+    const columnNameToFieldName = new Map<string, keyof TFields>();
     for (const [fieldName, fieldDefinition] of schemaMap) {
       if (fieldDefinition.columnName === RESERVED_ENTITY_COUNT_QUERY_ALIAS) {
         throw new Error(
           `Entity field "${String(fieldName)}" has disallowed column name "${RESERVED_ENTITY_COUNT_QUERY_ALIAS}" which is reserved for count queries. Choose a different column name.`,
         );
       }
+
+      // Reject a column shared by two fields because dbToEntityFieldsKeyMapping would keep only the
+      // last field, leaving the other undefined on every loaded entity
+      const existingFieldName = columnNameToFieldName.get(fieldDefinition.columnName);
+      if (existingFieldName !== undefined) {
+        throw new Error(
+          `Entity fields "${String(existingFieldName)}" and "${String(fieldName)}" have the same column name "${fieldDefinition.columnName}", but a column can load into only one field. Choose a different column name for one of them.`,
+        );
+      }
+      columnNameToFieldName.set(fieldDefinition.columnName, fieldName);
     }
 
     return schemaMap;
