@@ -14,6 +14,7 @@ import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
 import { pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
+import { isSchemaOnlyFieldsObject } from './internal/EntityFieldTransformationUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { mapMapAsync } from './utils/collections/maps.ts';
 
@@ -68,9 +69,14 @@ export class EntityConstructionUtils<
   public constructEntity(fieldsObject: TFields): TEntity {
     const idField = this.entityConfiguration.idField;
     const id = nullthrows(fieldsObject[idField], 'must provide ID to create an entity');
-    const entitySelectedFields =
-      this.entitySelectedFields ?? Array.from(this.entityConfiguration.schema.keys());
-    const selectedFields = pick(fieldsObject, entitySelectedFields);
+    // Use a loaded fields object as is when it already has exactly the selected fields to avoid a copy
+    const selectedFields =
+      !this.entitySelectedFields && isSchemaOnlyFieldsObject(this.entityConfiguration, fieldsObject)
+        ? fieldsObject
+        : pick(
+            fieldsObject,
+            this.entitySelectedFields ?? Array.from(this.entityConfiguration.schema.keys()),
+          );
     return new this.entityClass({
       viewerContext: this.viewerContext,
       id,
@@ -88,9 +94,9 @@ export class EntityConstructionUtils<
   public async constructAndAuthorizeEntitiesAsync<K>(
     map: ReadonlyMap<K, readonly Readonly<TFields>[]>,
   ): Promise<ReadonlyMap<K, readonly Result<TEntity>[]>> {
-    return await mapMapAsync(map, async (fieldObjects) => {
-      return await this.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
-    });
+    return await mapMapAsync(map, (fieldObjects) =>
+      this.constructAndAuthorizeEntitiesArrayAsync(fieldObjects),
+    );
   }
 
   /**
@@ -102,6 +108,10 @@ export class EntityConstructionUtils<
   public async constructAndAuthorizeEntitiesArrayAsync(
     fieldObjects: readonly Readonly<TFields>[],
   ): Promise<readonly Result<TEntity>[]> {
+    if (fieldObjects.length === 1) {
+      return [await this.constructAndAuthorizeEntityAsync(fieldObjects[0]!)];
+    }
+
     const uncheckedEntityResults = this.tryConstructEntities(fieldObjects);
     return await Promise.all(
       uncheckedEntityResults.map((uncheckedEntityResult) =>
@@ -146,7 +156,7 @@ export class EntityConstructionUtils<
     fieldValues: readonly TFields[N][],
   ): void {
     const fieldDefinition = this.entityConfiguration.schema.get(fieldName);
-    invariant(fieldDefinition, `must have field definition for field = ${String(fieldName)}`);
+    invariant(fieldDefinition, 'must have field definition for field = %s', String(fieldName));
     for (const fieldValue of fieldValues) {
       const isInputValid = fieldDefinition.validateInputValue(fieldValue);
       if (!isInputValid) {

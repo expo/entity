@@ -6,6 +6,7 @@ import {
   failedResults,
   failedResultsFilterMap,
   partitionArray,
+  partitionErrors,
   pick,
   successfulResults,
   successfulResultsFilterMap,
@@ -105,6 +106,13 @@ describe(pick, () => {
       hasOwnProperty: false,
     };
     expect(pick(object, ['a'])).toEqual({ a: 1 });
+  });
+});
+
+describe(partitionErrors, () => {
+  it('separates values from errors', () => {
+    const error = new Error('hi');
+    expect(partitionErrors([1, error, 2])).toEqual([[1, 2], [error]]);
   });
 });
 

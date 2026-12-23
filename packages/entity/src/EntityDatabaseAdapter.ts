@@ -80,14 +80,20 @@ export abstract class EntityDatabaseAdapter<
 
     objects.forEach((object) => {
       const objectMapKeyForObject = key.getLoadValueForObject(object);
-      invariant(
-        objectMapKeyForObject !== null,
-        `One or more fields from the object is invalid for key ${key}; ${JSON.stringify(object)}. This may indicate a faulty database adapter implementation.`,
-      );
+      // Serialize the object only on failure since this runs for every row
+      if (objectMapKeyForObject === null) {
+        invariant(
+          false,
+          'One or more fields from the object is invalid for key %s; %s. This may indicate a faulty database adapter implementation.',
+          key,
+          JSON.stringify(object),
+        );
+      }
       const objectList = objectMap.get(objectMapKeyForObject);
       invariant(
         objectList !== undefined,
-        `Unexpected object field value during database result transformation: ${objectMapKeyForObject}. This should never happen.`,
+        'Unexpected object field value during database result transformation: %s. This should never happen.',
+        objectMapKeyForObject,
       );
       objectList.push(object);
     });
