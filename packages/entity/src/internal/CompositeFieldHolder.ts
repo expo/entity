@@ -92,7 +92,7 @@ export class CompositeFieldHolder<
   ): readonly string[] {
     const columnNames = this.compositeField.map((fieldName) => {
       const columnName = entityConfiguration.entityToDBFieldsKeyMapping.get(fieldName);
-      invariant(columnName, `database field mapping missing for ${String(fieldName)}`);
+      invariant(columnName, 'database field mapping missing for %s', String(fieldName));
       return columnName;
     });
     const compositeFieldValues = this.compositeField.map(

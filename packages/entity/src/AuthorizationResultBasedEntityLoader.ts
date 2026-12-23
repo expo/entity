@@ -131,7 +131,8 @@ export class AuthorizationResultBasedEntityLoader<
     const entityResultsForFieldValue = entityResults.get(fieldValue);
     invariant(
       entityResultsForFieldValue !== undefined,
-      `${fieldValue} should be guaranteed to be present in returned map of entities`,
+      '%s should be guaranteed to be present in returned map of entities',
+      fieldValue,
     );
     return entityResultsForFieldValue;
   }
@@ -187,7 +188,8 @@ export class AuthorizationResultBasedEntityLoader<
     const entityResultForCompositeFieldValue = entityResults.get(compositeFieldValue);
     invariant(
       entityResultForCompositeFieldValue !== undefined,
-      `${compositeFieldValue} should be guaranteed to be present in returned map of entities`,
+      '%s should be guaranteed to be present in returned map of entities',
+      compositeFieldValue,
     );
     return entityResultForCompositeFieldValue;
   }
@@ -204,9 +206,10 @@ export class AuthorizationResultBasedEntityLoader<
     const entityResults = await this.loadManyByFieldEqualingAsync(uniqueFieldName, fieldValue);
     invariant(
       entityResults.length <= 1,
-      `loadByFieldEqualing: Multiple entities of type ${this.entityClass.name} found for ${String(
-        uniqueFieldName,
-      )}=${fieldValue}`,
+      'loadByFieldEqualing: Multiple entities of type %s found for %s=%s',
+      this.entityClass.name,
+      String(uniqueFieldName),
+      fieldValue,
     );
     return entityResults[0] ?? null;
   }
@@ -225,10 +228,15 @@ export class AuthorizationResultBasedEntityLoader<
       compositeField,
       compositeFieldValue,
     );
-    invariant(
-      entityResults.length <= 1,
-      `loadByCompositeFieldEqualing: Multiple entities of type ${this.entityClass.name} found for composite field (${compositeField.join(',')})=${JSON.stringify(compositeFieldValue)}`,
-    );
+    if (entityResults.length > 1) {
+      invariant(
+        false,
+        'loadByCompositeFieldEqualing: Multiple entities of type %s found for composite field (%s)=%s',
+        this.entityClass.name,
+        compositeField,
+        JSON.stringify(compositeFieldValue),
+      );
+    }
     return entityResults[0] ?? null;
   }
 
@@ -340,7 +348,8 @@ export class AuthorizationResultBasedEntityLoader<
       );
     invariant(
       compositeFieldHolder,
-      `must have composite field definition for composite field = ${String(compositeField)}`,
+      'must have composite field definition for composite field = %s',
+      compositeField,
     );
 
     const cacheableCompositeFieldFieldsSet = compositeFieldHolder.getFieldSet();
@@ -353,7 +362,8 @@ export class AuthorizationResultBasedEntityLoader<
     for (const compositeFieldValueHolder of compositeFieldValueHolders) {
       invariant(
         areSetsEqual(cacheableCompositeFieldFieldsSet, compositeFieldValueHolder.getFieldSet()),
-        `composite field values must contain exactly the fields defined in the composite field definition: ${compositeField}`,
+        'composite field values must contain exactly the fields defined in the composite field definition: %s',
+        compositeField,
       );
       for (const field of compositeField) {
         const fieldValue = compositeFieldValueHolder.compositeFieldValue[field];

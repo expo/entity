@@ -1,4 +1,3 @@
-import nullthrows from '@expo/nullthrows';
 import invariant from 'invariant';
 
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
@@ -26,6 +25,26 @@ export interface FieldTransformer<T> {
 export type FieldTransformerMap = Map<string, FieldTransformer<any>>;
 
 /**
+ * Maps each fields object read from a database or cache to the configuration it was read for, unless
+ * the object has fields that the configuration's schema lacks.
+ */
+const configurationsBySchemaOnlyFieldsObject = new WeakMap<object, EntityConfiguration<any, any>>();
+
+/**
+ * Whether a fields object was read from a database or cache for this configuration and has only
+ * fields in its schema.
+ *
+ * @internal
+ */
+export const isSchemaOnlyFieldsObject = <
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  fieldsObject: Readonly<TFields>,
+): boolean => configurationsBySchemaOnlyFieldsObject.get(fieldsObject) === entityConfiguration;
+
+/**
  * @internal
  */
 export const getDatabaseFieldForEntityField = <
@@ -36,7 +55,7 @@ export const getDatabaseFieldForEntityField = <
   entityField: keyof TFields,
 ): string => {
   const databaseField = entityConfiguration.entityToDBFieldsKeyMapping.get(entityField);
-  invariant(databaseField, `database field mapping missing for ${String(entityField)}`);
+  invariant(databaseField, 'database field mapping missing for %s', String(entityField));
   return databaseField;
 };
 
@@ -52,18 +71,14 @@ export const transformDatabaseObjectToFields = <
   databaseObject: { [key: string]: any },
 ): Readonly<TFields> => {
   const fields: Partial<TFields> = {};
-  for (const k in databaseObject) {
-    const val = databaseObject[k];
-    const fieldsKey = entityConfiguration.dbToEntityFieldsKeyMapping.get(k);
-    if (fieldsKey) {
-      fields[fieldsKey] = maybeTransformDatabaseValueToFieldValue(
-        entityConfiguration,
-        fieldTransformerMap,
-        fieldsKey,
-        val,
-      );
+  for (const [columnName, fieldName] of entityConfiguration.dbToEntityFieldsKeyMapping) {
+    if (Object.hasOwn(databaseObject, columnName)) {
+      const val = databaseObject[columnName];
+      const read = getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldName)?.read;
+      fields[fieldName] = read ? read(val) : val;
     }
   }
+  configurationsBySchemaOnlyFieldsObject.set(fields, entityConfiguration);
   return fields as Readonly<TFields>;
 };
 
@@ -82,13 +97,9 @@ export const transformFieldsToDatabaseObject = <
   for (const k in fields) {
     const val = fields[k]!;
     const databaseKey = entityConfiguration.entityToDBFieldsKeyMapping.get(k);
-    invariant(databaseKey, `must be database key for field: ${k}`);
-    databaseObject[databaseKey] = maybeTransformFieldValueToDatabaseValue(
-      entityConfiguration,
-      fieldTransformerMap,
-      k,
-      val,
-    );
+    invariant(databaseKey, 'must be database key for field: %s', k);
+    const write = getFieldTransformer(entityConfiguration, fieldTransformerMap, k)?.write;
+    databaseObject[databaseKey] = write ? write(val) : val;
   }
   return databaseObject;
 };
@@ -105,15 +116,20 @@ export const transformCacheObjectToFields = <
   cacheObject: { [key: string]: any },
 ): Readonly<TFields> => {
   const fields: Partial<TFields> = {};
-  for (const fieldsKey in cacheObject) {
-    const val = cacheObject[fieldsKey]!;
-    fields[fieldsKey as keyof TFields] = maybeTransformCacheValueToFieldValue(
-      entityConfiguration,
-      fieldTransformerMap,
-      fieldsKey as keyof TFields,
-      val,
-    );
+  for (const fieldName of entityConfiguration.schema.keys()) {
+    if (Object.hasOwn(cacheObject, fieldName)) {
+      const val = cacheObject[fieldName as string];
+      const read = getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldName)?.read;
+      fields[fieldName] = read ? read(val) : val;
+    }
   }
+
+  // Keep fields that the schema lacks since another deployed version of it may have cached them
+  if (Object.keys(fields).length !== Object.keys(cacheObject).length) {
+    return { ...cacheObject, ...fields } as Readonly<TFields>;
+  }
+
+  configurationsBySchemaOnlyFieldsObject.set(fields, entityConfiguration);
   return fields as Readonly<TFields>;
 };
 
@@ -131,86 +147,17 @@ export const transformFieldsToCacheObject = <
   const cacheObject: { [key: string]: any } = {};
   for (const fieldsKey in fields) {
     const val = fields[fieldsKey]!;
-    cacheObject[fieldsKey] = maybeTransformFieldValueToCacheValue(
-      entityConfiguration,
-      fieldTransformerMap,
-      fieldsKey,
-      val,
-    );
+    const write = getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldsKey)?.write;
+    cacheObject[fieldsKey] = write ? write(val) : val;
   }
   return cacheObject;
 };
 
-const maybeTransformDatabaseValueToFieldValue = <
-  TFields extends Record<string, any>,
-  N extends keyof TFields,
-  TIDField extends keyof TFields,
->(
+const getFieldTransformer = <TFields extends Record<string, any>, TIDField extends keyof TFields>(
   entityConfiguration: EntityConfiguration<TFields, TIDField>,
   fieldTransformerMap: FieldTransformerMap,
-  fieldName: N,
-  value: any,
-): TFields[N] => {
-  // this will always be non-null due to the way the dbToEntityFieldsKeyMapping is computed and this
-  // function is called conditionally
-  const fieldDefinition = nullthrows(entityConfiguration.schema.get(fieldName));
-  const transformer = fieldTransformerMap.get(fieldDefinition.constructor.name);
-  const readTransformer = transformer?.read;
-  return readTransformer ? readTransformer(value) : value;
-};
-
-const maybeTransformFieldValueToDatabaseValue = <
-  TFields extends Record<string, any>,
-  N extends keyof TFields,
-  TIDField extends keyof TFields,
->(
-  entityConfiguration: EntityConfiguration<TFields, TIDField>,
-  fieldTransformerMap: FieldTransformerMap,
-  fieldName: N,
-  value: TFields[N],
-): any => {
-  const fieldDefinition = nullthrows(entityConfiguration.schema.get(fieldName));
-  const transformer = fieldTransformerMap.get(fieldDefinition.constructor.name);
-  const writeTransformer = transformer?.write;
-  return writeTransformer ? writeTransformer(value) : value;
-};
-
-const maybeTransformCacheValueToFieldValue = <
-  TFields extends Record<string, any>,
-  N extends keyof TFields,
-  TIDField extends keyof TFields,
->(
-  entityConfiguration: EntityConfiguration<TFields, TIDField>,
-  fieldTransformerMap: FieldTransformerMap,
-  fieldName: N,
-  value: any,
-): TFields[N] => {
-  const fieldDefinition = entityConfiguration.schema.get(fieldName);
-  if (!fieldDefinition) {
-    return value;
-  }
-
-  const transformer = fieldTransformerMap.get(fieldDefinition.constructor.name);
-  const readTransformer = transformer?.read;
-  return readTransformer ? readTransformer(value) : value;
-};
-
-const maybeTransformFieldValueToCacheValue = <
-  TFields extends Record<string, any>,
-  N extends keyof TFields,
-  TIDField extends keyof TFields,
->(
-  entityConfiguration: EntityConfiguration<TFields, TIDField>,
-  fieldTransformerMap: FieldTransformerMap,
-  fieldName: N,
-  value: TFields[N],
-): any => {
-  const fieldDefinition = entityConfiguration.schema.get(fieldName);
-  if (!fieldDefinition) {
-    return value;
-  }
-
-  const transformer = fieldTransformerMap.get(fieldDefinition.constructor.name);
-  const writeTransformer = transformer?.write;
-  return writeTransformer ? writeTransformer(value) : value;
+  fieldName: keyof TFields,
+): FieldTransformer<any> | undefined => {
+  const fieldTypeName = entityConfiguration.fieldTypeNames.get(fieldName);
+  return fieldTypeName !== undefined ? fieldTransformerMap.get(fieldTypeName) : undefined;
 };

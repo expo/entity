@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { setImmediate } from 'node:timers/promises';
 import {
   anyNumber,
   anything,
@@ -918,6 +919,59 @@ describe(EntityDataManager, () => {
     ).rejects.toThrow();
   });
 
+  it('rejects a multi-value load with any failure reason once all of its loads settle', async () => {
+    const earlierFetch = Promise.withResolvers<ReadonlyMap<any, any>>();
+    const databaseAdapterMock = mock<EntityDatabaseAdapter<TestFields, 'customIdField'>>();
+    when(databaseAdapterMock.fetchManyWhereAsync(anything(), anything(), anything()))
+      .thenReturn(earlierFetch.promise)
+      .thenCall(jest.fn<() => Promise<never>>().mockRejectedValue('not an Error'));
+    const entityDataManager = createEntityDataManagerWithoutCache(instance(databaseAdapterMock));
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+
+    const earlierLoad = entityDataManager.loadManyEqualingAsync(queryContext, key, [
+      new SingleFieldValueHolder('1'),
+    ]);
+    // Let the earlier fetch start so that the multi-value load waits for it but fetches '2' separately
+    await setImmediate();
+
+    const onSettled = jest.fn();
+    const multiValueLoad = entityDataManager
+      .loadManyEqualingAsync(queryContext, key, [
+        new SingleFieldValueHolder('1'),
+        new SingleFieldValueHolder('2'),
+      ])
+      .finally(onSettled);
+    // Let the fetch of '2' fail and everything that reacts to its failure run
+    await setImmediate();
+    verify(databaseAdapterMock.fetchManyWhereAsync(anything(), anything(), anything())).twice();
+    expect(onSettled).not.toHaveBeenCalled();
+
+    earlierFetch.resolve(new Map());
+    await earlierLoad;
+    await expect(multiValueLoad).rejects.toBe('not an Error');
+  });
+
+  it('fetches nothing for a multi-value load when a value cannot be serialized', async () => {
+    const databaseAdapterMock = mock<EntityDatabaseAdapter<TestFields, 'customIdField'>>();
+    const entityDataManager = createEntityDataManagerWithoutCache(instance(databaseAdapterMock));
+
+    await expect(
+      entityDataManager.loadManyEqualingAsync(
+        new StubQueryContextProvider().getQueryContext(),
+        new CompositeFieldHolder<TestFields, 'customIdField'>(['stringField', 'intField']),
+        [
+          new CompositeFieldValueHolder({ stringField: 'hello', intField: 1 }),
+          new CompositeFieldValueHolder({ stringField: 'hello', intField: 1n as any }),
+        ],
+      ),
+    ).rejects.toThrow('BigInt');
+    await setImmediate();
+    verify(databaseAdapterMock.fetchManyWhereAsync(anything(), anything(), anything())).never();
+  });
+
   describe('metrics', () => {
     it('records metrics appropriately outside of transactions', async () => {
       const metricsAdapterMock = mock<IEntityMetricsAdapter>();
@@ -1266,3 +1320,18 @@ describe(EntityDataManager, () => {
     );
   });
 });
+
+function createEntityDataManagerWithoutCache(
+  databaseAdapter: EntityDatabaseAdapter<TestFields, 'customIdField'>,
+): EntityDataManager<TestFields, 'customIdField'> {
+  return new EntityDataManager(
+    databaseAdapter,
+    new ReadThroughEntityCache(
+      testEntityConfiguration,
+      new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+    ),
+    new StubQueryContextProvider(),
+    new NoOpEntityMetricsAdapter(),
+    TestEntity.name,
+  );
+}

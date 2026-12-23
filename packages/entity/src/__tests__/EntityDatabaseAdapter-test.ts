@@ -152,6 +152,21 @@ describe(EntityDatabaseAdapter, () => {
       );
     });
 
+    it('returns objects that cannot be serialized to JSON', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const adapter = new TestEntityDatabaseAdapter({
+        fetchResults: [{ string_field: 'hello', number_field: 1n }],
+      });
+      const result = await adapter.fetchManyWhereAsync(
+        queryContext,
+        new SingleFieldHolder<TestFields, 'customIdField', 'stringField'>('stringField'),
+        [new SingleFieldValueHolder('hello')],
+      );
+      expect(result.get(new SingleFieldValueHolder('hello'))).toEqual([
+        { stringField: 'hello', intField: 1n },
+      ]);
+    });
+
     it('returns map with all keys even when no results are returned', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const adapter = new TestEntityDatabaseAdapter({});

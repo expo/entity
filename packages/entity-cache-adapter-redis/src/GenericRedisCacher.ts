@@ -249,9 +249,7 @@ export class GenericRedisCacher<
       ...keyAndValueParts,
     ];
     const delimiter = this.context.cacheKeyDelimiter;
-    return allParts
-      .map((part) => part.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`))
-      .join(delimiter);
+    return allParts.map((part) => escapeCacheKeyPart(part, delimiter)).join(delimiter);
   }
 
   public makeCacheKeyForStorage<
@@ -297,4 +295,12 @@ export class GenericRedisCacher<
       }
     }
   }
+}
+
+function escapeCacheKeyPart(part: string, delimiter: string): string {
+  // Skip the replacements when there is nothing to escape since they are far slower than the check
+  if (!part.includes('\\') && !part.includes(delimiter)) {
+    return part;
+  }
+  return part.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`);
 }
