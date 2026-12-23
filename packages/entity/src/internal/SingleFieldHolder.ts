@@ -63,7 +63,7 @@ export class SingleFieldHolder<
     value: SingleFieldValueHolder<TFields, N>,
   ): readonly string[] {
     const columnName = entityConfiguration.entityToDBFieldsKeyMapping.get(this.fieldName);
-    invariant(columnName, `database field mapping missing for ${String(this.fieldName)}`);
+    invariant(columnName, 'database field mapping missing for %s', String(this.fieldName));
     const fieldValue: unknown = value.fieldValue;
     if (typeof fieldValue === 'object' && fieldValue !== null) {
       return encodeSingleFieldObjectCacheKeyParts(columnName, fieldValue);

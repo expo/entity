@@ -2,7 +2,6 @@ import invariant from 'invariant';
 
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
-import { filterMap } from '../utils/collections/maps.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from './EntityLoadInterfaces.ts';
 
 /**
@@ -88,23 +87,20 @@ export class ReadThroughEntityCache<
 
     invariant(
       cacheLoadResults.size === values.length,
-      `${this.constructor.name} loadMany should return a result for each value`,
+      '%s loadMany should return a result for each value',
+      this.constructor.name,
     );
 
-    const valuesToFetchFromDB = Array.from(
-      filterMap(
-        cacheLoadResults,
-        (cacheLoadResult) => cacheLoadResult.status === CacheStatus.MISS,
-      ).keys(),
-    );
-
-    // put transformed cache hits in result map
+    // put transformed cache hits in result map and collect cache misses to fetch from DB
     const results = key.vendNewLoadValueMap<readonly Readonly<TFields>[]>();
-    cacheLoadResults.forEach((cacheLoadResult, value) => {
+    const valuesToFetchFromDB: TLoadValue[] = [];
+    for (const [value, cacheLoadResult] of cacheLoadResults) {
       if (cacheLoadResult.status === CacheStatus.HIT) {
         results.set(value, [cacheLoadResult.item]);
+      } else if (cacheLoadResult.status === CacheStatus.MISS) {
+        valuesToFetchFromDB.push(value);
       }
-    });
+    }
 
     // fetch any misses from DB, add DB objects to results, cache DB results, inform cache of any missing DB results
     if (valuesToFetchFromDB.length > 0) {

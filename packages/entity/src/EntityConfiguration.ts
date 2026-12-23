@@ -95,7 +95,8 @@ export class CompositeFieldInfo<
     );
     invariant(
       compositeFieldInfo,
-      `Composite field (${compositeField.join(',')}) not found in entity configuration`,
+      'Composite field (%s) not found in entity configuration',
+      compositeField,
     );
     return compositeFieldInfo.cache;
   }
@@ -119,6 +120,14 @@ export class EntityConfiguration<
   readonly schema: ReadonlyMap<keyof TFields, EntityFieldDefinition<any, any>>;
   readonly entityToDBFieldsKeyMapping: ReadonlyMap<keyof TFields, string>;
   readonly dbToEntityFieldsKeyMapping: ReadonlyMap<string, keyof TFields>;
+
+  /**
+   * Class name of each field's definition, by which field transformers are looked up. Computed once
+   * because reading a constructor's name for every field of every loaded entity is slow.
+   *
+   * @internal
+   */
+  readonly fieldTypeNames: ReadonlyMap<keyof TFields, string>;
 
   readonly databaseAdapterFlavor: DatabaseAdapterFlavor;
   readonly cacheAdapterFlavor: CacheAdapterFlavor;
@@ -192,6 +201,7 @@ export class EntityConfiguration<
       this.schema,
     );
     this.dbToEntityFieldsKeyMapping = invertMap(this.entityToDBFieldsKeyMapping);
+    this.fieldTypeNames = mapMap(this.schema, (v) => v.constructor.name);
   }
 
   private validateSchemaMap(

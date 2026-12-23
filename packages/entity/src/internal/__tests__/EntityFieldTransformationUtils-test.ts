@@ -4,6 +4,7 @@ import { EntityConfiguration } from '../../EntityConfiguration.ts';
 import { StringField, UUIDField } from '../../EntityFields.ts';
 import {
   getDatabaseFieldForEntityField,
+  isSchemaOnlyFieldsObject,
   transformCacheObjectToFields,
   transformDatabaseObjectToFields,
   transformFieldsToCacheObject,
@@ -44,6 +45,30 @@ const blahEntityConfiguration = new EntityConfiguration<BlahT, 'id'>({
   cacheAdapterFlavor: 'redis',
 });
 
+describe(isSchemaOnlyFieldsObject, () => {
+  it('accepts only objects read from a database or cache without fields that the schema lacks', () => {
+    const databaseFields = transformDatabaseObjectToFields(blahEntityConfiguration, new Map(), {
+      id: 'blah',
+      who: 'why',
+    });
+    const cacheFields = transformCacheObjectToFields(blahEntityConfiguration, new Map(), {
+      id: 'blah',
+    });
+    const cacheFieldsWithUnknownField = transformCacheObjectToFields(
+      blahEntityConfiguration,
+      new Map(),
+      { id: 'blah', unknownField: 'who' },
+    );
+
+    expect(isSchemaOnlyFieldsObject(blahEntityConfiguration, databaseFields)).toBe(true);
+    expect(isSchemaOnlyFieldsObject(blahEntityConfiguration, cacheFields)).toBe(true);
+    expect(isSchemaOnlyFieldsObject(blahEntityConfiguration, cacheFieldsWithUnknownField)).toBe(
+      false,
+    );
+    expect(isSchemaOnlyFieldsObject(blahEntityConfiguration, { ...databaseFields })).toBe(false);
+  });
+});
+
 describe(getDatabaseFieldForEntityField, () => {
   it('returns correct mapping', () => {
     expect(getDatabaseFieldForEntityField(blahEntityConfiguration, 'cacheable')).toEqual(
@@ -56,16 +81,20 @@ describe(getDatabaseFieldForEntityField, () => {
 });
 
 describe(transformDatabaseObjectToFields, () => {
-  it('leaves out unknown fields', () => {
+  it('leaves out unknown fields but keeps null and undefined values', () => {
     expect(
       transformDatabaseObjectToFields(blahEntityConfiguration, new Map(), {
         id: 'blah',
         unique_but_not_cacheable: 'wat',
+        cacheable: null,
+        transform_read: undefined,
         who: 'why',
       }),
-    ).toEqual({
+    ).toStrictEqual({
       id: 'blah',
       uniqueButNotCacheable: 'wat',
+      cacheable: null,
+      transformRead: undefined,
     });
   });
 
@@ -121,6 +150,14 @@ describe(transformFieldsToDatabaseObject, () => {
     ).toEqual({
       transform_write: 'wat-write-transformed',
     });
+  });
+
+  it('throws for fields that the schema lacks', () => {
+    expect(() =>
+      transformFieldsToDatabaseObject(blahEntityConfiguration, new Map(), {
+        unknownField: 'who',
+      } as any),
+    ).toThrow('must be database key for field: unknownField');
   });
 });
 

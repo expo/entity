@@ -41,9 +41,16 @@ describe(mapMap, () => {
 
 describe(mapMapAsync, () => {
   it('maps a map with async mapper', async () => {
-    const map = new Map<string, string>([['hello', 'world']]);
-    const map2 = await mapMapAsync(map, async () => await Promise.resolve(2));
-    expect(map2.get('hello')).toEqual(2);
+    const mapper = async (value: number, key: string): Promise<string> => `${key}${value}`;
+    const singleEntry: [string, number][] = [['a', 1]];
+    const twoEntries: [string, number][] = [...singleEntry, ['b', 2]];
+    expect(await mapMapAsync(new Map(singleEntry), mapper)).toEqual(new Map([['a', 'a1']]));
+    expect(await mapMapAsync(new Map(twoEntries), mapper)).toEqual(
+      new Map([
+        ['a', 'a1'],
+        ['b', 'b2'],
+      ]),
+    );
   });
 });
 
