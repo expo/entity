@@ -536,6 +536,33 @@ describe(StubPostgresDatabaseAdapter, () => {
       expect(results2).toHaveLength(2);
       expect(results2.map((e) => e.nullableField)).toEqual([null, 'a']);
     });
+
+    it('isolates unfiltered results from the table', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubPostgresDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        new Map(),
+      );
+      await databaseAdapter.insertAsync(queryContext, { intField: 2 });
+      await databaseAdapter.insertAsync(queryContext, { intField: 1 });
+
+      const sortedResults = await databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
+        queryContext,
+        [],
+        { orderBy: [{ fieldName: 'intField', order: OrderByOrdering.ASCENDING }] },
+      );
+      expect(sortedResults.map((fields) => fields.intField)).toEqual([1, 2]);
+
+      // Insert a row before the pending query resolves
+      const unsortedResultsPromise = databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
+        queryContext,
+        [],
+        {},
+      );
+      await databaseAdapter.insertAsync(queryContext, { intField: 3 });
+      const unsortedResults = await unsortedResultsPromise;
+      expect(unsortedResults.map((fields) => fields.intField)).toEqual([2, 1]);
+    });
   });
 
   describe('countByFieldEqualityConjunctionAsync', () => {

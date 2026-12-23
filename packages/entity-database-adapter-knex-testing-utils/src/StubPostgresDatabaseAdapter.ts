@@ -163,7 +163,8 @@ export class StubPostgresDatabaseAdapter<
     tableFieldMultiValueEqualityOperands: TableFieldMultiValueEqualityCondition[],
     querySelectionModifiers: TableQuerySelectionModifiers<TFields>,
   ): Promise<object[]> {
-    let filteredObjects = this.getObjectCollectionForTable(tableName);
+    // Copy the array to isolate the table from sorting and the results from later writes
+    let filteredObjects = [...this.getObjectCollectionForTable(tableName)];
     for (const { tableField, tableValue } of tableFieldSingleValueEqualityOperands) {
       filteredObjects = filteredObjects.filter((obj) => obj[tableField] === tableValue);
     }

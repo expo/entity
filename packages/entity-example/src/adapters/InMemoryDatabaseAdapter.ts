@@ -3,10 +3,14 @@ import type {
   FieldTransformerMap,
   IEntityDatabaseAdapterProvider,
 } from '@expo/entity';
-import { EntityDatabaseAdapter, getDatabaseFieldForEntityField } from '@expo/entity';
+import {
+  computeIfAbsent,
+  EntityDatabaseAdapter,
+  getDatabaseFieldForEntityField,
+} from '@expo/entity';
 import { v4 as uuidv4 } from 'uuid';
 
-const dbObjects: Readonly<{ [key: string]: any }>[] = [];
+const dbObjectsByTable = new Map<string, Readonly<{ [key: string]: any }>[]>();
 
 export class InMemoryDatabaseAdapterProvider implements IEntityDatabaseAdapterProvider {
   getDatabaseAdapter<TFields extends Record<string, any>, TIDField extends keyof TFields>(
@@ -24,19 +28,24 @@ class InMemoryDatabaseAdapter<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
 > extends EntityDatabaseAdapter<TFields, TIDField> {
+  private getObjectCollectionForTable(tableName: string): Readonly<{ [key: string]: any }>[] {
+    return computeIfAbsent(dbObjectsByTable, tableName, () => []);
+  }
+
   protected getFieldTransformerMap(): FieldTransformerMap {
     return new Map();
   }
 
   protected async fetchManyWhereInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableColumns: readonly string[],
     tableTuples: (readonly any[])[],
   ): Promise<object[]> {
+    const objectCollection = this.getObjectCollectionForTable(tableName);
     const results = tableTuples.reduce((acc, tableTuple) => {
       return acc.concat(
-        dbObjects.filter((obj) => {
+        objectCollection.filter((obj) => {
           return tableColumns.every((tableColumn, index) => {
             return obj[tableColumn] === tableTuple[index];
           });
@@ -63,7 +72,7 @@ class InMemoryDatabaseAdapter<
 
   protected async insertInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     object: object,
   ): Promise<object[]> {
     const configurationPrivate = this['entityConfiguration'];
@@ -75,13 +84,13 @@ class InMemoryDatabaseAdapter<
       [idField]: uuidv4(),
       ...object,
     };
-    dbObjects.push(objectToInsert);
+    this.getObjectCollectionForTable(tableName).push(objectToInsert);
     return [objectToInsert];
   }
 
   protected async updateInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableIdField: string,
     id: any,
     object: object,
@@ -91,7 +100,8 @@ class InMemoryDatabaseAdapter<
       throw new Error(`Empty update (${tableIdField} = ${id})`);
     }
 
-    const objectIndex = dbObjects.findIndex((obj) => {
+    const objectCollection = this.getObjectCollectionForTable(tableName);
+    const objectIndex = objectCollection.findIndex((obj) => {
       return obj[tableIdField] === id;
     });
 
@@ -101,8 +111,8 @@ class InMemoryDatabaseAdapter<
       return { updatedRowCount: 0 };
     }
 
-    dbObjects[objectIndex] = {
-      ...dbObjects[objectIndex],
+    objectCollection[objectIndex] = {
+      ...objectCollection[objectIndex],
       ...object,
     };
     return { updatedRowCount: 1 };
@@ -110,11 +120,12 @@ class InMemoryDatabaseAdapter<
 
   protected async deleteInternalAsync(
     _queryInterface: any,
-    _tableName: string,
+    tableName: string,
     tableIdField: string,
     id: any,
   ): Promise<number> {
-    const objectIndex = dbObjects.findIndex((obj) => {
+    const objectCollection = this.getObjectCollectionForTable(tableName);
+    const objectIndex = objectCollection.findIndex((obj) => {
       return obj[tableIdField] === id;
     });
 
@@ -124,7 +135,7 @@ class InMemoryDatabaseAdapter<
       return 0;
     }
 
-    dbObjects.splice(objectIndex, 1);
+    objectCollection.splice(objectIndex, 1);
     return 1;
   }
 }
