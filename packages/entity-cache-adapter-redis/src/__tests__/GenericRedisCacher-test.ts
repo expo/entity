@@ -227,7 +227,7 @@ describe(GenericRedisCacher, () => {
       verify(mockRedisClient.del(...cacheKeys)).once();
     });
 
-    it('does not collapse composite cache keys with delimiter-bearing parts', () => {
+    it('escapes delimiters and backslashes in cache key parts', () => {
       const genericCacher = new GenericRedisCacher(
         {
           redisClient: instance(mock<Redis>()),
@@ -241,6 +241,20 @@ describe(GenericRedisCacher, () => {
         },
         entityConfiguration,
       );
+
+      // Entries that are already cached can be read only under exactly these keys
+      const cacheKeys = ['plain', 'a:b', 'a\\b', 'a\\:b'].map((value) =>
+        genericCacher['makeCacheKeyForStorage'](
+          new SingleFieldHolder<BlahFields, 'id', 'fieldA'>('fieldA'),
+          new SingleFieldValueHolder(value),
+        ),
+      );
+      expect(cacheKeys).toEqual([
+        'hello-:single:blah:v4.2:field_a:plain',
+        'hello-:single:blah:v4.2:field_a:a\\:b',
+        'hello-:single:blah:v4.2:field_a:a\\\\b',
+        'hello-:single:blah:v4.2:field_a:a\\\\\\:b',
+      ]);
 
       const compositeFieldHolder = new CompositeFieldHolder<BlahFields, 'id'>(['fieldA', 'fieldB']);
       const cacheKey1 = genericCacher['makeCacheKeyForStorage'](

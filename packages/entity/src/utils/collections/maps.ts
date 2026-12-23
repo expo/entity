@@ -47,12 +47,17 @@ export const mapMapAsync = async function <K, V, M>(
   map: ReadonlyMap<K, V>,
   mapper: (value: V, key: K) => Promise<M>,
 ): Promise<Map<K, M>> {
+  // Skip Promise.all for a single entry, the usual case when loading one entity, to avoid its overhead
+  const [firstEntry] = map;
+  if (firstEntry && map.size === 1) {
+    const [k, v] = firstEntry;
+    return new Map([[k, await mapper(v, k)]]);
+  }
+
   const resultingMap = new Map<K, M>();
   await Promise.all(
-    Array.from(map.keys()).map(async (k) => {
-      const initialValue = map.get(k) as V;
-      const result = await mapper(initialValue, k);
-      resultingMap.set(k, result);
+    Array.from(map, async ([k, v]) => {
+      resultingMap.set(k, await mapper(v, k));
     }),
   );
   return resultingMap;

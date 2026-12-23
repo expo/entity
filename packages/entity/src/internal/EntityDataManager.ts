@@ -1,11 +1,9 @@
 import DataLoader from 'dataloader';
-import invariant from 'invariant';
 
 import type { EntityDatabaseAdapter } from '../EntityDatabaseAdapter.ts';
 import type { EntityQueryContext, EntityTransactionalQueryContext } from '../EntityQueryContext.ts';
 import { TransactionalDataLoaderMode } from '../EntityQueryContext.ts';
 import type { EntityQueryContextProvider } from '../EntityQueryContextProvider.ts';
-import { partitionErrors } from '../entityUtils.ts';
 import {
   timeAndLogLoadMapEventAsync,
   timeAndLogLoadOneEventAsync,
@@ -230,20 +228,30 @@ export class EntityDataManager<
     const dataLoader = queryContext.isInTransaction()
       ? this.getTransactionalDataLoaderForLoadKey(queryContext, key)
       : this.getDataLoaderForLoadKey(key);
-    const results = await dataLoader.loadMany(values.map((v) => key.serializeLoadValue(v)));
-    const [successfulValues, errors] = partitionErrors(results);
-    if (errors.length > 0) {
-      const error = errors[0]!;
-      throw error;
+
+    const mapToReturn = key.vendNewLoadValueMap<readonly Readonly<TFields>[]>();
+
+    // Skip Promise.allSettled and intermediate arrays when loading a single value, the common case
+    if (values.length === 1) {
+      const value = values[0]!;
+      mapToReturn.set(value, await dataLoader.load(key.serializeLoadValue(value)));
+      return mapToReturn;
     }
 
-    invariant(
-      values.length === successfulValues.length,
-      `length mismatch between values (${values.length}) and successful values (${successfulValues.length})`,
+    // Serialize all values before loading any so that a serialization error leaves no load unawaited
+    const serializedValues = values.map((value) => key.serializeLoadValue(value));
+
+    // Wait for all loads to settle, even when one fails, so that none is still in flight when this
+    // call rejects. They can settle at different times since an earlier call may have started some.
+    const loadResults = await Promise.allSettled(
+      serializedValues.map((serializedValue) => dataLoader.load(serializedValue)),
     );
-    const mapToReturn = key.vendNewLoadValueMap<readonly Readonly<TFields>[]>();
-    for (let i = 0; i < successfulValues.length; i++) {
-      mapToReturn.set(values[i]!, successfulValues[i]!);
+    for (let i = 0; i < values.length; i++) {
+      const loadResult = loadResults[i]!;
+      if (loadResult.status === 'rejected') {
+        throw loadResult.reason;
+      }
+      mapToReturn.set(values[i]!, loadResult.value);
     }
     return mapToReturn;
   }
