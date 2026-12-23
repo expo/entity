@@ -1,5 +1,5 @@
 import nullthrows from '@expo/nullthrows';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import invariant from 'invariant';
 
 import { ComposedSecondaryEntityCache } from '../ComposedSecondaryEntityCache.ts';
@@ -98,5 +98,22 @@ describe(ComposedSecondaryEntityCache, () => {
     );
 
     expect(results.get(lp1)).toEqual({ id: 'db-fetched-1' });
+  });
+
+  it('invalidates higher layers when a lower layer fails', async () => {
+    const loadParams = { lp: '1' };
+    const primaryResults = new Map([[loadParams, { id: 'primary-1' }]]);
+    const failingCache = new TestEntitySecondaryCache(new Map());
+    const error = new Error('lower layer failed');
+    jest.spyOn(failingCache, 'invalidateManyAsync').mockRejectedValue(error);
+    const composedSecondaryEntityCache = new ComposedSecondaryEntityCache([
+      new TestEntitySecondaryCache(primaryResults),
+      failingCache,
+    ]);
+
+    await expect(composedSecondaryEntityCache.invalidateManyAsync([loadParams])).rejects.toBe(
+      error,
+    );
+    expect(primaryResults.size).toBe(0);
   });
 });

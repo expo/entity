@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import { ComposedEntityCacheAdapter } from '../ComposedEntityCacheAdapter.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
@@ -433,6 +433,29 @@ describe(ComposedEntityCacheAdapter, () => {
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [] as readonly SingleFieldValueHolder<BlahFields, 'id'>[],
       );
+    });
+
+    it('invalidates every layer and rejects with the lowest failing layer error', async () => {
+      const { primaryCache, primaryCacheAdapter } = makeTestCacheAdapters();
+      const key = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      const value = new SingleFieldValueHolder<BlahFields, 'id'>('test-id-1');
+      await primaryCacheAdapter.cacheManyAsync(key, new Map([[value, { id: 'test-id-1' }]]));
+      expect(primaryCache.size).toBe(1);
+
+      const makeFailingCacheAdapter = (error: Error): IEntityCacheAdapter<BlahFields, 'id'> => {
+        const { cacheAdapter } = makeTestCacheAdapters();
+        jest.spyOn(cacheAdapter, 'invalidateManyAsync').mockRejectedValue(error);
+        return cacheAdapter;
+      };
+      const lowestLayerError = new Error('lowest layer failed');
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        primaryCacheAdapter,
+        makeFailingCacheAdapter(new Error('middle layer failed')),
+        makeFailingCacheAdapter(lowestLayerError),
+      ]);
+
+      await expect(cacheAdapter.invalidateManyAsync(key, [value])).rejects.toBe(lowestLayerError);
+      expect(primaryCache.size).toBe(0);
     });
   });
 });

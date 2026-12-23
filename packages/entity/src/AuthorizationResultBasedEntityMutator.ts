@@ -28,6 +28,7 @@ import type { EntityQueryContext, EntityTransactionalQueryContext } from './Enti
 import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
+import { settleAllOrRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
@@ -264,8 +265,10 @@ export abstract class AuthorizationResultBasedBaseMutator<
     if (!triggers) {
       return;
     }
-    await Promise.all(
-      triggers.map((trigger) => trigger.executeAsync(this.viewerContext, entity, mutationInfo)),
+    await settleAllOrRethrowFirstAsync(
+      triggers.map(async (trigger) => {
+        await trigger.executeAsync(this.viewerContext, entity, mutationInfo);
+      }),
     );
   }
 }
@@ -631,7 +634,7 @@ export class AuthorizationResultBasedUpdateMutator<
         this.originalEntity.getAllDatabaseFields(),
       );
       invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
-      await Promise.all([
+      await settleAllOrRethrowFirstAsync([
         invalidationUtils.invalidateFieldsAsync(this.originalEntity.getAllDatabaseFields()),
         invalidationUtils.invalidateFieldsAsync(this.fieldsForEntity),
       ]);

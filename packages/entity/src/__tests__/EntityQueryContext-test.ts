@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import assert from 'assert';
 import invariant from 'invariant';
+import { setImmediate } from 'node:timers/promises';
 
 import { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
 import type { TransactionConfig } from '../EntityQueryContext.ts';
@@ -14,6 +15,7 @@ import { ViewerContext } from '../ViewerContext.ts';
 import { NoOpEntityMetricsAdapter } from '../metrics/NoOpEntityMetricsAdapter.ts';
 import { InMemoryFullCacheStubCacheAdapterProvider } from '../utils/__testfixtures__/StubCacheAdapter.ts';
 import { StubDatabaseAdapterProvider } from '../utils/__testfixtures__/StubDatabaseAdapterProvider.ts';
+import { StubQueryContextProvider } from '../utils/__testfixtures__/StubQueryContextProvider.ts';
 import { createUnitTestEntityCompanionProvider } from '../utils/__testfixtures__/createUnitTestEntityCompanionProvider.ts';
 
 describe(EntityQueryContext, () => {
@@ -143,6 +145,128 @@ describe(EntityQueryContext, () => {
       expect(postCommitInvalidationCallback).toHaveBeenCalledTimes(1);
       expect(postCommitNestedInvalidationCallback).toHaveBeenCalledTimes(2);
       expect(postCommitNestedCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('tracks nested transactions until they end', async () => {
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        const firstNestedTransaction = queryContext.runInNestedTransactionAsync(async () => {});
+        await queryContext.runInNestedTransactionAsync(async (secondQueryContext) => {
+          expect(queryContext.childQueryContexts).toHaveLength(2);
+          await firstNestedTransaction;
+          expect(queryContext.childQueryContexts).toHaveLength(1);
+          expect(queryContext.childQueryContexts[0]).toBe(secondQueryContext);
+        });
+
+        await expect(
+          queryContext.runInNestedTransactionAsync(async () => {
+            throw new Error('rolled back');
+          }),
+        ).rejects.toThrow('rolled back');
+        expect(queryContext.childQueryContexts).toHaveLength(0);
+      });
+    });
+
+    it('runs pre-commit callbacks by order, including those scheduled by a pre-commit callback', async () => {
+      const calls: string[] = [];
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        const schedule = (name: string, order: number): void => {
+          queryContext.appendPreCommitCallback(async () => {
+            calls.push(name);
+          }, order);
+        };
+
+        schedule('order 3', 3);
+        schedule('order 2', 2);
+        queryContext.appendPreCommitCallback(async () => {
+          calls.push('order 1');
+          schedule('order 2, scheduled later', 2);
+          schedule('order 0, scheduled later', 0);
+        }, 1);
+      });
+
+      expect(calls).toEqual([
+        'order 1',
+        'order 0, scheduled later',
+        'order 2',
+        'order 2, scheduled later',
+        'order 3',
+      ]);
+    });
+
+    it('settles every post-commit callback before rejecting with the first error', async () => {
+      const firstError = new Error('invalidation failed');
+      const settled: string[] = [];
+
+      await expect(
+        new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+          queryContext.appendPostCommitInvalidationCallback(() => {
+            throw firstError;
+          });
+          queryContext.appendPostCommitInvalidationCallback(async () => {
+            await setImmediate();
+            settled.push('invalidation');
+          });
+          queryContext.appendPostCommitCallback(async () => {
+            throw new Error('post-commit callback failed');
+          });
+          queryContext.appendPostCommitCallback(async () => {
+            await setImmediate();
+            settled.push('post-commit');
+          });
+        }),
+      ).rejects.toBe(firstError);
+
+      expect(settled).toEqual(['invalidation', 'post-commit']);
+    });
+
+    it('runs callbacks scheduled by a post-commit callback, invalidation first', async () => {
+      const calls: string[] = [];
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        queryContext.appendPostCommitCallback(async () => {
+          calls.push('post-commit');
+          queryContext.appendPostCommitCallback(async () => {
+            calls.push('scheduled post-commit');
+          });
+          queryContext.appendPostCommitInvalidationCallback(async () => {
+            calls.push('scheduled invalidation');
+          });
+        });
+      });
+
+      expect(calls).toEqual(['post-commit', 'scheduled invalidation', 'scheduled post-commit']);
+    });
+
+    it('transfers nested callbacks to the parent transaction when a nested invalidation fails', async () => {
+      const calls: string[] = [];
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        await expect(
+          queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+            innerQueryContext.appendPostCommitCallback(async () => {
+              calls.push('post-commit');
+            });
+            innerQueryContext.appendPostCommitInvalidationCallback(async () => {
+              calls.push('invalidation');
+              if (calls.length === 1) {
+                innerQueryContext.appendPostCommitCallback(async () => {
+                  calls.push('post-commit scheduled by invalidation');
+                });
+                throw new Error('invalidation failed');
+              }
+            });
+          }),
+        ).rejects.toThrow('invalidation failed');
+        expect(calls).toEqual(['invalidation']);
+      });
+
+      expect(calls).toEqual([
+        'invalidation',
+        'invalidation',
+        'post-commit',
+        'post-commit scheduled by invalidation',
+      ]);
     });
   });
 

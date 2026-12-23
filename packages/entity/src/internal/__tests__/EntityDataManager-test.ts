@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { setImmediate } from 'node:timers/promises';
 import {
   anyNumber,
   anything,
@@ -1264,5 +1265,89 @@ describe(EntityDataManager, () => {
     ).rejects.toThrow(
       'Invalid load: TestEntity (nullableField,testIndexedField = CompositeFieldValue(nullableField=undefined,testIndexedField=unique1))',
     );
+  });
+
+  it('does not create DataLoaders when invalidating', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      new StubDatabaseAdapter<TestFields, 'customIdField'>(testEntityConfiguration, new Map()),
+      new ReadThroughEntityCache(
+        testEntityConfiguration,
+        new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+      ),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const pairs = [
+      [
+        new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>('customIdField'),
+        new SingleFieldValueHolder<TestFields, 'customIdField'>('1'),
+      ],
+    ] as const;
+
+    await entityDataManager.invalidateKeyValuePairsAsync(pairs);
+    expect(entityDataManager['dataLoaders'].size).toBe(0);
+
+    await queryContextProvider.runInTransactionAsync(async (queryContext) => {
+      await queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+        entityDataManager.invalidateKeyValuePairsForTransaction(innerQueryContext, pairs);
+        expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
+      });
+    });
+  });
+
+  it('settles every invalidation and clears its DataLoader entry when the cache fails', async () => {
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, getObjects()),
+    );
+    const entityCache = new ReadThroughEntityCache(
+      testEntityConfiguration,
+      new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+    );
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      entityCache,
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const queryContext = queryContextProvider.getQueryContext();
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const values = [
+      new SingleFieldValueHolder<TestFields, 'customIdField'>('1'),
+      new SingleFieldValueHolder<TestFields, 'customIdField'>('2'),
+    ];
+    const loadStringFieldsAsync = async (): Promise<unknown[]> => {
+      const objects = await entityDataManager.loadManyEqualingAsync(queryContext, key, values);
+      return values.map((value) => objects.get(value)?.[0]?.stringField);
+    };
+
+    expect(await loadStringFieldsAsync()).toEqual(['hello', 'hello']);
+    for (const id of ['1', '2']) {
+      await databaseAdapter.updateAsync(queryContext, 'customIdField', id, {
+        stringField: 'updated',
+      });
+    }
+
+    const cacheError = new Error('cache unavailable');
+    let isSecondInvalidationSettled = false;
+    jest
+      .spyOn(entityCache, 'invalidateManyAsync')
+      .mockRejectedValueOnce(cacheError)
+      .mockImplementationOnce(async () => {
+        await setImmediate();
+        isSecondInvalidationSettled = true;
+      });
+
+    await expect(
+      entityDataManager.invalidateKeyValuePairsAsync(values.map((value) => [key, value])),
+    ).rejects.toBe(cacheError);
+    expect(isSecondInvalidationSettled).toBe(true);
+    expect(await loadStringFieldsAsync()).toEqual(['updated', 'updated']);
   });
 });
