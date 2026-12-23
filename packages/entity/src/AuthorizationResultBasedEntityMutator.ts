@@ -28,10 +28,11 @@ import type { EntityQueryContext, EntityTransactionalQueryContext } from './Enti
 import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
+import type { InboundEdge } from './internal/EntityEdgeUtils.ts';
+import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
-import { mapMapAsync } from './utils/collections/maps.ts';
 
 /**
  * Base class for entity mutators. Mutators are builder-like class instances that are
@@ -694,6 +695,68 @@ export class AuthorizationResultBasedUpdateMutator<
 }
 
 /**
+ * Planned deletion of one entity in a cascade.
+ */
+interface CascadeDeletion {
+  readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
+
+  readonly inboundReferences: InboundReference[];
+
+  /**
+   * False when only CASCADE_DELETE_INVALIDATE_CACHE_ONLY edges lead to the entity, in which case the
+   * database deletes the row.
+   */
+  deletesDatabaseRow: boolean;
+}
+
+interface InboundReference {
+  readonly edge: InboundEdge;
+  readonly referencingEntity: Entity<any, any, any, any>;
+  readonly referencingEntityIdentifier: string;
+}
+
+/**
+ * Move deletions of entities ahead of the deletions of the entities that they reference through edges
+ * with the specified behaviors. In a cycle, one entity stays behind an entity that it references.
+ */
+function orderReferencingEntitiesFirst(
+  deletions: ReadonlyMap<string, CascadeDeletion>,
+  edgeDeletionBehaviors: readonly EntityEdgeDeletionBehavior[],
+): ReadonlyMap<string, CascadeDeletion> {
+  const orderedDeletions = new Map<string, CascadeDeletion>();
+  const visitedIdentifiers = new Set<string>();
+  // Traverse with an explicit stack so that a long chain of references can't overflow the call stack
+  const stack: {
+    identifier: string;
+    deletion: CascadeDeletion;
+    remainingReferences: Iterator<InboundReference>;
+  }[] = [];
+  const visit = (identifier: string): void => {
+    const deletion = deletions.get(identifier);
+    if (deletion && !visitedIdentifiers.has(identifier)) {
+      visitedIdentifiers.add(identifier);
+      const remainingReferences = deletion.inboundReferences.values();
+      stack.push({ identifier, deletion, remainingReferences });
+    }
+  };
+
+  for (const firstIdentifier of deletions.keys()) {
+    visit(firstIdentifier);
+    while (stack.length > 0) {
+      const { identifier, deletion, remainingReferences } = stack[stack.length - 1]!;
+      const next = remainingReferences.next();
+      if (next.done) {
+        orderedDeletions.set(identifier, deletion);
+        stack.pop();
+      } else if (edgeDeletionBehaviors.includes(next.value.edge.association.edgeDeletionBehavior)) {
+        visit(next.value.referencingEntityIdentifier);
+      }
+    }
+  }
+  return orderedDeletions;
+}
+
+/**
  * Mutator for deleting an existing entity.
  */
 export class AuthorizationResultBasedDeleteMutator<
@@ -783,34 +846,91 @@ export class AuthorizationResultBasedDeleteMutator<
       EntityMetricsMutationType.DELETE,
       this.entityClass.name,
       this.queryContext,
-    )(this.deleteInTransactionAsync(new Set(), false));
-  }
-
-  private async deleteInTransactionAsync(
-    processedEntityIdentifiersFromTransitiveDeletions: Set<string>,
-    skipDatabaseDeletion: boolean,
-  ): Promise<Result<void>> {
-    return await this.queryContext.runInTransactionIfNotInTransactionAsync((innerQueryContext) =>
-      this.deleteInternalAsync(
-        innerQueryContext,
-        processedEntityIdentifiersFromTransitiveDeletions,
-        skipDatabaseDeletion,
+    )(
+      this.queryContext.runInTransactionIfNotInTransactionAsync((innerQueryContext) =>
+        this.deleteInternalAsync(innerQueryContext),
       ),
     );
   }
 
+  /**
+   * Delete the entity and process the edges that reference it, recursively, according to their
+   * EntityEdgeDeletionBehavior.
+   *
+   * @remarks
+   * The cascade is planned before it writes anything, so its outcome doesn't depend on which of its
+   * branches runs first:
+   * 1. Authorize every deletion in the cascade and load the entities that reference each entity.
+   * 2. Nullify references through SET_NULL edges.
+   * 3. Delete each entity after the entities that reference it. If cascading edges form a cycle,
+   *    an entity in the cycle can be deleted while another still references it.
+   */
   private async deleteInternalAsync(
     queryContext: EntityTransactionalQueryContext,
-    processedEntityIdentifiersFromTransitiveDeletions: Set<string>,
-    skipDatabaseDeletion: boolean,
   ): Promise<Result<void>> {
-    // prevent infinite reference cycles AND avoid re-running deletion side effects
-    // (authorization, validators, triggers, DB delete, invalidation) for an entity that
-    // is already being deleted higher up the cascade stack
-    if (processedEntityIdentifiersFromTransitiveDeletions.has(this.entity.getUniqueIdentifier())) {
+    const plannedDeletions = new Map<string, CascadeDeletion>();
+    const planResult = await this.planDeletionAsync(queryContext, plannedDeletions, true);
+    if (!planResult.ok) {
+      return planResult;
+    }
+
+    // Order by SET_NULL and cascading edges so that few references need to be nullified, then by
+    // cascading edges so that triggers run for referencing entities first, then by CASCADE_DELETE
+    // edges because the database can reject deleting a row that they reference. Each pass takes
+    // precedence over the ones before it.
+    let deletions: ReadonlyMap<string, CascadeDeletion> = plannedDeletions;
+    for (const edgeDeletionBehaviors of [
+      [
+        EntityEdgeDeletionBehavior.SET_NULL,
+        EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY,
+        EntityEdgeDeletionBehavior.CASCADE_DELETE,
+      ],
+      [
+        EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY,
+        EntityEdgeDeletionBehavior.CASCADE_DELETE,
+      ],
+      [EntityEdgeDeletionBehavior.CASCADE_DELETE],
+    ]) {
+      deletions = orderReferencingEntitiesFirst(deletions, edgeDeletionBehaviors);
+    }
+
+    await this.nullifyReferencesAsync(queryContext, deletions);
+
+    const startedDeletions = new Map<string, Promise<void>>();
+    for (const [identifier, deletion] of deletions) {
+      // Wait only for deletions earlier in the order so that waits can't form a cycle
+      const earlierReferencingDeletions = deletion.inboundReferences.flatMap(
+        (reference) => startedDeletions.get(reference.referencingEntityIdentifier) ?? [],
+      );
+      startedDeletions.set(
+        identifier,
+        Promise.all(earlierReferencingDeletions).then(() =>
+          deletion.mutator.executeDeletionAsync(queryContext, deletion.deletesDatabaseRow),
+        ),
+      );
+    }
+    await Promise.all(startedDeletions.values());
+
+    return result();
+  }
+
+  /**
+   * Authorize the deletion of this mutator's entity, load the references to the entity, and
+   * recursively plan the deletions that it cascades to.
+   */
+  private async planDeletionAsync(
+    queryContext: EntityTransactionalQueryContext,
+    plannedDeletions: Map<string, CascadeDeletion>,
+    deletesDatabaseRow: boolean,
+  ): Promise<Result<void>> {
+    const entityIdentifier = this.entity.getUniqueIdentifier();
+    const existingDeletion = plannedDeletions.get(entityIdentifier);
+    if (existingDeletion) {
+      existingDeletion.deletesDatabaseRow ||= deletesDatabaseRow;
       return result();
     }
-    processedEntityIdentifiersFromTransitiveDeletions.add(this.entity.getUniqueIdentifier());
+    const deletion: CascadeDeletion = { mutator: this, inboundReferences: [], deletesDatabaseRow };
+    plannedDeletions.set(entityIdentifier, deletion);
 
     const authorizeDeleteResult = await asyncResult(
       this.privacyPolicy.authorizeDeleteAsync(
@@ -825,12 +945,144 @@ export class AuthorizationResultBasedDeleteMutator<
       return authorizeDeleteResult;
     }
 
-    await this.processEntityDeletionForInboundEdgesAsync(
-      this.entity,
-      queryContext,
-      processedEntityIdentifiersFromTransitiveDeletions,
+    const newCascadingDeleteCause = {
+      entity: this.entity,
+      cascadingDeleteCause: this.cascadingDeleteCause,
+    };
+
+    await Promise.all(
+      getInboundEdges(this.companionProvider, this.entityClass, this.entity).map(async (edge) => {
+        const companion = this.viewerContext.getViewerScopedEntityCompanionForClass(
+          edge.entityClass,
+        );
+        const mutatorFactory = companion.getMutatorFactory();
+        const referencingEntities = await enforceResultsAsync(
+          companion
+            .getLoaderFactory()
+            .forLoad(queryContext, {
+              previousValue: null,
+              cascadingDeleteCause: newCascadingDeleteCause,
+            })
+            .loadManyByFieldEqualingAsync(edge.fieldName, edge.fieldValue),
+        );
+
+        for (const referencingEntity of referencingEntities) {
+          deletion.inboundReferences.push({
+            edge,
+            referencingEntity,
+            referencingEntityIdentifier: referencingEntity.getUniqueIdentifier(),
+          });
+        }
+
+        const { edgeDeletionBehavior } = edge.association;
+        if (
+          edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE ||
+          edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY
+        ) {
+          await Promise.all(
+            referencingEntities.map((referencingEntity) =>
+              enforceAsyncResult(
+                mutatorFactory
+                  .forDelete(referencingEntity, queryContext, newCascadingDeleteCause)
+                  .planDeletionAsync(
+                    queryContext,
+                    plannedDeletions,
+                    edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE,
+                  ),
+              ),
+            ),
+          );
+        }
+      }),
     );
 
+    return result();
+  }
+
+  /**
+   * Nullify references through SET_NULL edges, except for references from rows that are deleted
+   * before the row that they reference.
+   */
+  private async nullifyReferencesAsync(
+    queryContext: EntityTransactionalQueryContext,
+    deletions: ReadonlyMap<string, CascadeDeletion>,
+  ): Promise<void> {
+    const nullifications: Promise<void>[] = [];
+    const precedingIdentifiers = new Set<string>();
+    for (const [identifier, deletion] of deletions) {
+      precedingIdentifiers.add(identifier);
+      for (const reference of deletion.inboundReferences) {
+        const referencingDeletion = deletions.get(reference.referencingEntityIdentifier);
+        if (!referencingDeletion) {
+          nullifications.push(
+            deletion.mutator.updateReferencingEntityAsync(queryContext, reference),
+          );
+        } else if (
+          reference.edge.association.edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL &&
+          !(
+            referencingDeletion.deletesDatabaseRow &&
+            precedingIdentifiers.has(reference.referencingEntityIdentifier)
+          )
+        ) {
+          nullifications.push(
+            referencingDeletion.mutator.clearFieldBeforeDeletionAsync(
+              queryContext,
+              reference.edge.fieldName,
+            ),
+          );
+        }
+      }
+    }
+    await Promise.all(nullifications);
+  }
+
+  /**
+   * Update an entity that the cascade doesn't delete to nullify its reference to this mutator's
+   * entity.
+   */
+  private async updateReferencingEntityAsync(
+    queryContext: EntityTransactionalQueryContext,
+    { edge, referencingEntity }: InboundReference,
+  ): Promise<void> {
+    const updater = this.viewerContext
+      .getViewerScopedEntityCompanionForClass(edge.entityClass)
+      .getMutatorFactory()
+      .forUpdate(referencingEntity, queryContext, {
+        entity: this.entity,
+        cascadingDeleteCause: this.cascadingDeleteCause,
+      })
+      .setField(edge.fieldName, null);
+    const skipDatabaseUpdate =
+      edge.association.edgeDeletionBehavior ===
+      EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY;
+    await enforceAsyncResult(updater['updateInTransactionAsync'](skipDatabaseUpdate));
+  }
+
+  /**
+   * Set a field of this mutator's entity to null in the database. The entity's deletion is already
+   * authorized and covers this write, so update privacy rules, validators, and triggers don't run.
+   */
+  private async clearFieldBeforeDeletionAsync(
+    queryContext: EntityTransactionalQueryContext,
+    fieldName: keyof TFields,
+  ): Promise<void> {
+    const updatedFields: Partial<TFields> = {};
+    updatedFields[fieldName] = null as TFields[keyof TFields];
+    await this.databaseAdapter.updateAsync(
+      queryContext,
+      this.entityConfiguration.idField,
+      this.entity.getID(),
+      updatedFields,
+    );
+    this.entityLoaderFactory
+      .invalidationUtils()
+      .invalidateEntityForTransaction(queryContext, this.entity);
+  }
+
+  private async executeDeletionAsync(
+    queryContext: EntityTransactionalQueryContext,
+    deletesDatabaseRow: boolean,
+  ): Promise<void> {
     await this.executeMutationValidatorsAsync(
       this.mutationValidators.beforeDelete,
       queryContext,
@@ -859,7 +1111,7 @@ export class AuthorizationResultBasedDeleteMutator<
       },
     );
 
-    if (!skipDatabaseDeletion) {
+    if (deletesDatabaseRow) {
       await this.databaseAdapter.deleteAsync(
         queryContext,
         this.entityConfiguration.idField,
@@ -912,151 +1164,6 @@ export class AuthorizationResultBasedDeleteMutator<
           cascadingDeleteCause: this.cascadingDeleteCause,
         },
       ),
-    );
-
-    return result();
-  }
-
-  /**
-   * Finds all entities referencing the specified entity and either deletes them, nullifies
-   * their references to the specified entity, or invalidates the cache depending on the
-   * OnDeleteBehavior of the field referencing the specified entity.
-   *
-   * @remarks
-   * This works by doing reverse fan-out queries:
-   * 1. Load all entity configurations of entity types that reference this type of entity
-   * 2. For each entity configuration, find all fields that contain edges to this type of entity
-   * 3. For each edge field, load all entities with an edge from target entity to this entity via that field
-   * 4. Perform desired OnDeleteBehavior for entities
-   *
-   * @param entity - entity to find all references to
-   */
-  private async processEntityDeletionForInboundEdgesAsync(
-    entity: TEntity,
-    queryContext: EntityTransactionalQueryContext,
-    processedEntityIdentifiers: Set<string>,
-  ): Promise<void> {
-    const companionDefinition = this.companionProvider.getCompanionForEntity(
-      entity.constructor as IEntityClass<
-        TFields,
-        TIDField,
-        TViewerContext,
-        TEntity,
-        TPrivacyPolicy,
-        TSelectedFields
-      >,
-    ).entityCompanionDefinition;
-    const entityConfiguration = companionDefinition.entityConfiguration;
-    const inboundEdges = entityConfiguration.inboundEdges;
-
-    const newCascadingDeleteCause = {
-      entity,
-      cascadingDeleteCause: this.cascadingDeleteCause,
-    };
-
-    await Promise.all(
-      inboundEdges.map(async (entityClass) => {
-        const loaderFactory = entity
-          .getViewerContext()
-          .getViewerScopedEntityCompanionForClass(entityClass)
-          .getLoaderFactory();
-        const mutatorFactory = entity
-          .getViewerContext()
-          .getViewerScopedEntityCompanionForClass(entityClass)
-          .getMutatorFactory();
-
-        return await mapMapAsync(
-          this.companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition
-            .entityConfiguration.schema,
-          async (fieldDefinition, fieldName) => {
-            const association = fieldDefinition.association;
-            if (!association) {
-              return;
-            }
-
-            const associatedConfiguration = this.companionProvider.getCompanionForEntity(
-              association.associatedEntityClass,
-            ).entityCompanionDefinition.entityConfiguration;
-            if (associatedConfiguration !== entityConfiguration) {
-              return;
-            }
-
-            const inboundReferenceEntities = await enforceResultsAsync(
-              loaderFactory
-                .forLoad(queryContext, {
-                  previousValue: null,
-                  cascadingDeleteCause: newCascadingDeleteCause,
-                })
-                .loadManyByFieldEqualingAsync(
-                  fieldName,
-                  association.associatedEntityLookupByField
-                    ? entity.getField(association.associatedEntityLookupByField)
-                    : entity.getID(),
-                ),
-            );
-
-            switch (association.edgeDeletionBehavior) {
-              case EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .deleteInTransactionAsync(
-                          processedEntityIdentifiers,
-                          /* skipDatabaseDeletion */ true, // deletion is handled by DB
-                        ),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .setField(fieldName, null)
-                        // eslint-disable-next-line no-unexpected-multiline
-                        ['updateInTransactionAsync'](/* skipDatabaseUpdate */ true),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.SET_NULL: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .setField(fieldName, null)
-                        // eslint-disable-next-line no-unexpected-multiline
-                        ['updateInTransactionAsync'](/* skipDatabaseUpdate */ false),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.CASCADE_DELETE: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .deleteInTransactionAsync(
-                          processedEntityIdentifiers,
-                          /* skipDatabaseDeletion */ false,
-                        ),
-                    ),
-                  ),
-                );
-              }
-            }
-          },
-        );
-      }),
     );
   }
 }

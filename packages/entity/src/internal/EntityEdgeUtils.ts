@@ -1,0 +1,79 @@
+import type { IEntityClass } from '../Entity.ts';
+import type { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
+import type { EntityAssociationDefinition } from '../EntityFieldDefinition.ts';
+import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
+
+/**
+ * A field through which other entities can reference a specific entity.
+ *
+ * @internal
+ */
+export interface InboundEdge {
+  /**
+   * Class of the referencing entities.
+   */
+  readonly entityClass: IEntityClass<any, any, any, any, any, any>;
+
+  /**
+   * Field of the referencing entities that holds the reference.
+   */
+  readonly fieldName: string;
+
+  /**
+   * Value of that field in entities that reference the specific entity.
+   */
+  readonly fieldValue: unknown;
+
+  readonly association: EntityAssociationDefinition<any, any, any, any, any, any>;
+}
+
+/**
+ * Find the edges through which other entities can reference an entity. Edges that look up the
+ * entity by a field that is null are omitted since nothing can reference the entity through them.
+ *
+ * @internal
+ */
+export function getInboundEdges(
+  companionProvider: EntityCompanionProvider,
+  entityClass: IEntityClass<any, any, any, any, any, any>,
+  entity: ReadonlyEntity<any, any, any, any>,
+): readonly InboundEdge[] {
+  const { entityConfiguration } =
+    companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition;
+
+  const inboundEdges: InboundEdge[] = [];
+  for (const inboundEntityClass of entityConfiguration.inboundEdges) {
+    const { schema } =
+      companionProvider.getCompanionForEntity(inboundEntityClass).entityCompanionDefinition
+        .entityConfiguration;
+
+    for (const [fieldName, { association }] of schema) {
+      if (!association) {
+        continue;
+      }
+
+      const associatedConfiguration = companionProvider.getCompanionForEntity(
+        association.associatedEntityClass,
+      ).entityCompanionDefinition.entityConfiguration;
+      if (associatedConfiguration !== entityConfiguration) {
+        continue;
+      }
+
+      // Read the database fields since the entity's class might not select the lookup field
+      const fieldValue = association.associatedEntityLookupByField
+        ? entity.getAllDatabaseFields()[association.associatedEntityLookupByField]
+        : entity.getID();
+      if (fieldValue === null || fieldValue === undefined) {
+        continue;
+      }
+
+      inboundEdges.push({
+        entityClass: inboundEntityClass,
+        fieldName: String(fieldName),
+        fieldValue,
+        association,
+      });
+    }
+  }
+  return inboundEdges;
+}
