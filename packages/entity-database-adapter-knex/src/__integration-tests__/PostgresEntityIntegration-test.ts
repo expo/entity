@@ -712,6 +712,42 @@ describe('postgres entity integration', () => {
       expect(entity.getField('jsonArrayField')).toEqual(['hello', 'world']);
     });
 
+    it('stores a null JSON array as SQL NULL', async () => {
+      const vc1 = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
+
+      const entity = await enforceAsyncResult(
+        PostgresTestEntity.creatorWithAuthorizationResults(vc1)
+          .setField('jsonArrayField', null)
+          .setField('maybeJsonArrayField', null)
+          .createAsync(),
+      );
+
+      const entitiesWithSQLNull = await PostgresTestEntity.knexLoader(
+        vc1,
+      ).loadManyByFieldEqualityConjunctionAsync([
+        { fieldName: 'jsonArrayField', fieldValue: null },
+        { fieldName: 'maybeJsonArrayField', fieldValue: null },
+      ]);
+      expect(entitiesWithSQLNull.map((e) => e.getID())).toEqual([entity.getID()]);
+    });
+
+    it('extracts values at deep paths whose keys are special in Postgres array literals', async () => {
+      const vc1 = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
+      const path = ['null', 'NULL', '', ' ', 'a,b', '{c}', '"d"', 'e\\f'];
+      const nestedObject = path.reduceRight<any>((value, key) => ({ [key]: value }), 'found');
+
+      const entity = await enforceAsyncResult(
+        PostgresTestEntity.creatorWithAuthorizationResults(vc1)
+          .setField('jsonObjectField', nestedObject)
+          .createAsync(),
+      );
+
+      const entities = await PostgresTestEntity.knexLoader(vc1)
+        .loadManyBySQL(SQLExpression.jsonDeepPathText('jsonObjectField', path).eq('found'))
+        .executeAsync();
+      expect(entities.map((e) => e.getID())).toEqual([entity.getID()]);
+    });
+
     it('supports object field', async () => {
       const vc1 = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
 
@@ -2705,7 +2741,7 @@ describe('postgres entity integration', () => {
               orderBy: [],
             },
           }),
-        ).rejects.toThrow("Cursor is missing required 'id' field.");
+        ).rejects.toThrow('Cursor does not contain an entity ID');
 
         // Try with valid base64-encoded JSON that decodes to a non-object primitive
         const primitiveCursor = Buffer.from(JSON.stringify(12345)).toString('base64url');
@@ -2718,7 +2754,7 @@ describe('postgres entity integration', () => {
               orderBy: [],
             },
           }),
-        ).rejects.toThrow("Cursor is missing required 'id' field.");
+        ).rejects.toThrow('Cursor does not contain an entity ID');
 
         // Try with valid base64-encoded JSON string primitive
         const stringPrimitiveCursor = Buffer.from(JSON.stringify('hello')).toString('base64url');
@@ -2731,7 +2767,7 @@ describe('postgres entity integration', () => {
               orderBy: [],
             },
           }),
-        ).rejects.toThrow("Cursor is missing required 'id' field.");
+        ).rejects.toThrow('Cursor does not contain an entity ID');
       });
 
       it('performs pagination with both loader types', async () => {

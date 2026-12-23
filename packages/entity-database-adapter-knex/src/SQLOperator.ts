@@ -502,14 +502,16 @@ export class SQLChainableFragment<
    * Generates an `IN (...)` condition. Each array element becomes a separate
    * bound parameter (`IN (?, ?, ?)`).
    * Returns `FALSE` when the values array is empty.
+   * Throws when a value is `null` or `undefined`. To also match NULL rows, OR with {@link isNull}.
    *
-   * @param values - The values to check membership against
+   * @param values - The non-null values to check membership against
    * @returns A {@link SQLFragment} representing the IN condition
    */
-  inArray(values: readonly TValue[]): SQLFragment<TFields> {
+  inArray(values: readonly NonNullSQLValue<TValue>[]): SQLFragment<TFields> {
     if (values.length === 0) {
       return sql`FALSE`;
     }
+    assertNoNullishValues(values, 'inArray', 'which SQL IN never matches');
     return sql`${this} IN ${values}`;
   }
 
@@ -517,14 +519,17 @@ export class SQLChainableFragment<
    * Generates a `NOT IN (...)` condition. Each array element becomes a separate
    * bound parameter.
    * Returns `TRUE` when the values array is empty.
+   * Throws when a value is `null` or `undefined`. `NOT IN` already excludes NULL rows; to also match
+   * them, OR with {@link isNull}.
    *
-   * @param values - The values to check non-membership against
+   * @param values - The non-null values to check non-membership against
    * @returns A {@link SQLFragment} representing the NOT IN condition
    */
-  notInArray(values: readonly TValue[]): SQLFragment<TFields> {
+  notInArray(values: readonly NonNullSQLValue<TValue>[]): SQLFragment<TFields> {
     if (values.length === 0) {
       return sql`TRUE`;
     }
+    assertNoNullishValues(values, 'notInArray', 'which makes SQL NOT IN match no rows');
     return sql`${this} NOT IN ${values}`;
   }
 
@@ -532,14 +537,16 @@ export class SQLChainableFragment<
    * Generates an `= ANY(?)` condition. Unlike {@link inArray}, the array is bound
    * as a single parameter, producing a consistent query shape for query metrics.
    * Returns `FALSE` when the values array is empty.
+   * Throws when a value is `null` or `undefined`. To also match NULL rows, OR with {@link isNull}.
    *
-   * @param values - The values to check membership against
+   * @param values - The non-null values to check membership against
    * @returns A {@link SQLFragment} representing the = ANY condition
    */
-  anyArray(values: readonly TValue[]): SQLFragment<TFields> {
+  anyArray(values: readonly NonNullSQLValue<TValue>[]): SQLFragment<TFields> {
     if (values.length === 0) {
       return sql`FALSE`;
     }
+    assertNoNullishValues(values, 'anyArray', 'which SQL = ANY never matches');
     return sql`${this} = ANY(${arrayValue(values)})`;
   }
 
@@ -656,19 +663,23 @@ export type FragmentValue<TFragment> =
   TFragment extends SQLChainableFragment<any, infer TValue> ? TValue : SupportedSQLValue;
 
 /**
+ * Removes `null` and `undefined` from a SQL value type. A field's type is `any` when its entity's
+ * fields cannot be inferred, and `NonNullable<any>` is still `any`, so `any` becomes
+ * `NonNullable<unknown>`, which accepts everything except `null` and `undefined`.
+ */
+export type NonNullSQLValue<T> = 0 extends 1 & T ? NonNullable<unknown> : NonNullable<T>;
+
+/**
  * The array-of-values type accepted by an expression overload for the given fragment type.
  */
-export type FragmentValueArray<TFragment> =
-  TFragment extends SQLChainableFragment<any, infer TValue>
-    ? readonly TValue[]
-    : readonly SupportedSQLValue[];
+export type FragmentValueArray<TFragment> = readonly NonNullSQLValue<FragmentValue<TFragment>>[];
 
 /**
  * Generates an `IN (...)` condition from a fragment and array of values.
  * Each array element becomes a separate bound parameter. Returns `FALSE` for empty arrays.
  *
  * @param fragment - A SQLFragment or SQLChainableFragment to check
- * @param values - The values to check membership against
+ * @param values - The non-null values to check membership against
  */
 function inArrayHelper<TFragment extends SQLFragment<any>>(
   fragment: TFragment,
@@ -679,15 +690,15 @@ function inArrayHelper<TFragment extends SQLFragment<any>>(
  * Each array element becomes a separate bound parameter. Returns `FALSE` for empty arrays.
  *
  * @param fieldName - The entity field name to check
- * @param values - The values to check membership against
+ * @param values - The non-null values to check membership against
  */
 function inArrayHelper<
   TFields extends Record<string, any>,
   N extends PickSupportedSQLValueKeys<TFields>,
->(fieldName: N, values: readonly TFields[N][]): SQLFragment<TFields>;
+>(fieldName: N, values: readonly NonNullSQLValue<TFields[N]>[]): SQLFragment<TFields>;
 function inArrayHelper<TFields extends Record<string, any>>(
   expressionOrFieldName: SQLFragment<TFields> | keyof TFields,
-  values: readonly SupportedSQLValue[],
+  values: readonly NonNullable<SupportedSQLValue>[],
 ): SQLFragment<TFields> {
   return resolveInnerExpr(expressionOrFieldName).inArray(values);
 }
@@ -697,7 +708,7 @@ function inArrayHelper<TFields extends Record<string, any>>(
  * The array is bound as a single parameter for consistent query shape. Returns `FALSE` for empty arrays.
  *
  * @param fragment - A SQLFragment or SQLChainableFragment to check
- * @param values - The values to check membership against
+ * @param values - The non-null values to check membership against
  */
 function anyArrayHelper<TFragment extends SQLFragment<any>>(
   fragment: TFragment,
@@ -708,15 +719,15 @@ function anyArrayHelper<TFragment extends SQLFragment<any>>(
  * The array is bound as a single parameter for consistent query shape. Returns `FALSE` for empty arrays.
  *
  * @param fieldName - The entity field name to check
- * @param values - The values to check membership against
+ * @param values - The non-null values to check membership against
  */
 function anyArrayHelper<
   TFields extends Record<string, any>,
   N extends PickSupportedSQLValueKeys<TFields>,
->(fieldName: N, values: readonly TFields[N][]): SQLFragment<TFields>;
+>(fieldName: N, values: readonly NonNullSQLValue<TFields[N]>[]): SQLFragment<TFields>;
 function anyArrayHelper<TFields extends Record<string, any>>(
   expressionOrFieldName: SQLFragment<TFields> | keyof TFields,
-  values: readonly SupportedSQLValue[],
+  values: readonly NonNullable<SupportedSQLValue>[],
 ): SQLFragment<TFields> {
   return resolveInnerExpr(expressionOrFieldName).anyArray(values);
 }
@@ -726,7 +737,7 @@ function anyArrayHelper<TFields extends Record<string, any>>(
  * Each array element becomes a separate bound parameter. Returns `TRUE` for empty arrays.
  *
  * @param fragment - A SQLFragment or SQLChainableFragment to check
- * @param values - The values to check non-membership against
+ * @param values - The non-null values to check non-membership against
  */
 function notInArrayHelper<TFragment extends SQLFragment<any>>(
   fragment: TFragment,
@@ -737,15 +748,15 @@ function notInArrayHelper<TFragment extends SQLFragment<any>>(
  * Each array element becomes a separate bound parameter. Returns `TRUE` for empty arrays.
  *
  * @param fieldName - The entity field name to check
- * @param values - The values to check non-membership against
+ * @param values - The non-null values to check non-membership against
  */
 function notInArrayHelper<
   TFields extends Record<string, any>,
   N extends PickSupportedSQLValueKeys<TFields>,
->(fieldName: N, values: readonly TFields[N][]): SQLFragment<TFields>;
+>(fieldName: N, values: readonly NonNullSQLValue<TFields[N]>[]): SQLFragment<TFields>;
 function notInArrayHelper<TFields extends Record<string, any>>(
   expressionOrFieldName: SQLFragment<TFields> | keyof TFields,
-  values: readonly SupportedSQLValue[],
+  values: readonly NonNullable<SupportedSQLValue>[],
 ): SQLFragment<TFields> {
   return resolveInnerExpr(expressionOrFieldName).notInArray(values);
 }
@@ -1288,9 +1299,8 @@ function jsonDeepPathHelper<TFields extends Record<string, any>>(
   expressionOrFieldName: SQLFragment<TFields> | keyof TFields,
   path: readonly string[],
 ): SQLChainableFragment<TFields, SupportedSQLValue> {
-  const pathLiteral = `{${path.map(quotePostgresArrayElement).join(',')}}`;
   const inner = resolveInner(expressionOrFieldName);
-  const wrapped = sql`${inner} #> ${pathLiteral}`;
+  const wrapped = sql`${inner} #> ${arrayValue(path)}`;
   return new SQLChainableFragment(wrapped.sql, wrapped.bindings);
 }
 
@@ -1320,9 +1330,8 @@ function jsonDeepPathTextHelper<TFields extends Record<string, any>>(
   expressionOrFieldName: SQLFragment<TFields> | keyof TFields,
   path: readonly string[],
 ): SQLChainableFragment<TFields, SupportedSQLValue> {
-  const pathLiteral = `{${path.map(quotePostgresArrayElement).join(',')}}`;
   const inner = resolveInner(expressionOrFieldName);
-  const wrapped = sql`${inner} #>> ${pathLiteral}`;
+  const wrapped = sql`${inner} #>> ${arrayValue(path)}`;
   return new SQLChainableFragment(wrapped.sql, wrapped.bindings);
 }
 
@@ -1624,8 +1633,15 @@ export const SQLExpression = {
    * Returns an SQLChainableFragment so that fluent comparison methods can be chained.
    */
   coalesce<TFields extends Record<string, any>>(
-    ...args: readonly (SQLFragment<TFields> | SupportedSQLValue)[]
+    ...args: readonly [
+      SQLFragment<TFields> | SupportedSQLValue,
+      ...(readonly (SQLFragment<TFields> | SupportedSQLValue)[]),
+    ]
   ): SQLChainableFragment<TFields, SupportedSQLValue> {
+    assert(
+      args.length > 0,
+      'coalesce received no arguments, and COALESCE() is invalid SQL. Pass at least one fragment or value.',
+    );
     const fragments = args.map((arg) => {
       if (arg instanceof SQLFragment) {
         return arg;
@@ -1715,12 +1731,16 @@ function joinSQLFragments<TFields extends Record<string, any>>(
   );
 }
 
-// Internal helper to properly quote elements for PostgreSQL array literals.
-// Elements containing special characters (commas, braces, quotes, backslashes, whitespace)
-// or empty strings must be double-quoted with internal escaping.
-function quotePostgresArrayElement(element: string): string {
-  if (element === '' || /[,{}"\\\s]/.test(element)) {
-    return `"${element.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+// Internal helper to reject null and undefined, since a comparison with SQL NULL is never true
+function assertNoNullishValues(
+  values: readonly unknown[],
+  operatorName: string,
+  consequence: string,
+): asserts values is readonly NonNullable<SupportedSQLValue>[] {
+  // Search with includes() because it also finds the holes of a sparse array
+  if (values.includes(null) || values.includes(undefined)) {
+    assert.fail(
+      `${operatorName} received a null or undefined value, ${consequence}. Remove it, and OR the condition with isNull() to also match NULL rows.`,
+    );
   }
-  return element;
 }

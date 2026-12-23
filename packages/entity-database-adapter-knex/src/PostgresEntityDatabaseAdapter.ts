@@ -33,28 +33,15 @@ export class PostgresEntityDatabaseAdapter<
   }
 
   protected getFieldTransformerMap(): FieldTransformerMap {
-    return new Map<string, FieldTransformer<any>>([
-      [
-        JSONArrayField.name,
-        {
-          /**
-           * JSON array fields must be stringified before insertion using Knex.
-           * http://knexjs.org/#Schema-json
-           */
-          write: (val: any[]) => JSON.stringify(val),
-        },
-      ],
-      [
-        MaybeJSONArrayField.name,
-        {
-          /**
-           * JSON array fields must be stringified before insertion using Knex.
-           * For this field it is only an array some of the time.
-           * http://knexjs.org/#Schema-json
-           */
-          write: (val: any[] | any) => (Array.isArray(val) ? JSON.stringify(val) : val),
-        },
-      ],
+    // Stringify JSON arrays because node-postgres encodes a JS array as a Postgres array literal.
+    // Other values pass through unchanged, so null is stored as SQL NULL instead of JSON null.
+    // http://knexjs.org/#Schema-json
+    const jsonArrayTransformer: FieldTransformer<any> = {
+      write: (val) => (Array.isArray(val) ? JSON.stringify(val) : val),
+    };
+    return new Map([
+      [JSONArrayField.name, jsonArrayTransformer],
+      [MaybeJSONArrayField.name, jsonArrayTransformer],
     ]);
   }
 
@@ -190,24 +177,9 @@ export class PostgresEntityDatabaseAdapter<
   ): Knex.QueryBuilder {
     let result = query;
 
-    if (tableFieldSingleValueEqualityOperands.length > 0) {
-      const whereObject: { [key: string]: any } = {};
-      const nonNullTableFieldSingleValueEqualityOperands =
-        tableFieldSingleValueEqualityOperands.filter(({ tableValue }) => tableValue !== null);
-      const nullTableFieldSingleValueEqualityOperands =
-        tableFieldSingleValueEqualityOperands.filter(({ tableValue }) => tableValue === null);
-
-      if (nonNullTableFieldSingleValueEqualityOperands.length > 0) {
-        for (const { tableField, tableValue } of nonNullTableFieldSingleValueEqualityOperands) {
-          whereObject[tableField] = tableValue;
-        }
-        result = result.where(whereObject);
-      }
-      if (nullTableFieldSingleValueEqualityOperands.length > 0) {
-        for (const { tableField } of nullTableFieldSingleValueEqualityOperands) {
-          result = result.whereNull(tableField);
-        }
-      }
+    for (const { tableField, tableValue } of tableFieldSingleValueEqualityOperands) {
+      result =
+        tableValue === null ? result.whereNull(tableField) : result.where(tableField, tableValue);
     }
 
     if (tableFieldMultiValueEqualityOperands.length > 0) {
