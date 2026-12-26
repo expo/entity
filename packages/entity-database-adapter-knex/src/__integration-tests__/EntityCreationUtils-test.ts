@@ -216,4 +216,42 @@ describe(createWithUniqueConstraintRecoveryAsync, () => {
       );
     });
   });
+
+  it('recovers while a sibling nested transaction fails', async () => {
+    const viewerContext = new ViewerContext(
+      createKnexIntegrationTestEntityCompanionProvider(knexInstance),
+    );
+    const args = { name: 'unique' };
+    const existingEntity = await PostgresUniqueTestEntity.createWithNameAsync(viewerContext, args);
+
+    const recoveredEntities = await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const createWithRecoveryAsync = async (): Promise<PostgresUniqueTestEntity> =>
+          await createWithUniqueConstraintRecoveryAsync(
+            viewerContext,
+            PostgresUniqueTestEntity,
+            async (vc, getArgs: { name: string }, nestedQueryContext) => {
+              // Query twice so that the second query is sent after the sibling's failing insert
+              await PostgresUniqueTestEntity.getByNameAsync(
+                vc,
+                { name: 'other' },
+                nestedQueryContext,
+              );
+              return await PostgresUniqueTestEntity.getByNameAsync(vc, getArgs, nestedQueryContext);
+            },
+            args,
+            PostgresUniqueTestEntity.createWithNameAsync,
+            args,
+            queryContext,
+          );
+        return await Promise.all([createWithRecoveryAsync(), createWithRecoveryAsync()]);
+      },
+    );
+
+    expect(recoveredEntities.map((entity) => entity.getID())).toEqual([
+      existingEntity.getID(),
+      existingEntity.getID(),
+    ]);
+  });
 });
