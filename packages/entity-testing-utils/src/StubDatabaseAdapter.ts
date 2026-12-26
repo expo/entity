@@ -2,6 +2,7 @@ import type { EntityConfiguration, FieldTransformerMap } from '@expo/entity';
 import {
   EntityDatabaseAdapter,
   IntField,
+  SingleFieldValueHolder,
   StringField,
   computeIfAbsent,
   getDatabaseFieldForEntityField,
@@ -70,7 +71,7 @@ export class StubDatabaseAdapter<
         return acc.concat(
           objectCollection.filter((obj) => {
             return tableColumns.every((tableColumn, index) => {
-              return obj[tableColumn] === tableTuple[index];
+              return SingleFieldValueHolder.areValuesEqual(obj[tableColumn], tableTuple[index]);
             });
           }),
         );
@@ -146,7 +147,7 @@ export class StubDatabaseAdapter<
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
-      return obj[tableIdField] === id;
+      return SingleFieldValueHolder.areValuesEqual(obj[tableIdField], id);
     });
 
     // SQL updates to a nonexistent row succeed but affect 0 rows,
@@ -171,7 +172,7 @@ export class StubDatabaseAdapter<
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
-      return obj[tableIdField] === id;
+      return SingleFieldValueHolder.areValuesEqual(obj[tableIdField], id);
     });
 
     // SQL deletes to a nonexistent row succeed and affect 0 rows,

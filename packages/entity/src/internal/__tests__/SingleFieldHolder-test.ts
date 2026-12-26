@@ -1,0 +1,109 @@
+import { describe, expect, it } from '@jest/globals';
+
+import { EntityConfiguration } from '../../EntityConfiguration.ts';
+import { BufferField, DateField, IntField, StringField } from '../../EntityFields.ts';
+import { SingleFieldHolder, SingleFieldValueHolder } from '../SingleFieldHolder.ts';
+
+type TestFields = {
+  id: string;
+  count: number;
+  createdAt: Date;
+  token: Buffer;
+};
+
+const configuration = new EntityConfiguration<TestFields, 'id'>({
+  idField: 'id',
+  tableName: 'single_field_holder_test',
+  schema: {
+    id: new StringField({ columnName: 'id', cache: true }),
+    count: new IntField({ columnName: 'count', cache: true }),
+    createdAt: new DateField({ columnName: 'created_at', cache: true }),
+    token: new BufferField({ columnName: 'token', cache: true }),
+  },
+  databaseAdapterFlavor: 'postgres',
+  cacheAdapterFlavor: 'redis',
+});
+
+function createCacheKeyParts<N extends keyof TestFields>(
+  fieldName: N,
+  fieldValue: TestFields[N],
+): readonly string[] {
+  return new SingleFieldHolder<TestFields, 'id', N>(fieldName).createCacheKeyPartsForLoadValue(
+    configuration,
+    new SingleFieldValueHolder<TestFields, N>(fieldValue),
+  );
+}
+
+describe(SingleFieldHolder, () => {
+  it('uses the plain value of strings and numbers in cache keys', () => {
+    expect(createCacheKeyParts('id', 'plain')).toEqual(['id', 'plain']);
+    expect(createCacheKeyParts('count', 42)).toEqual(['count', '42']);
+  });
+
+  it('gives equal Date and Buffer values the same cache key and different values different ones', () => {
+    const date = new Date('2025-01-01T00:00:00.001Z');
+    expect(createCacheKeyParts('createdAt', new Date(date))).toEqual(
+      createCacheKeyParts('createdAt', date),
+    );
+    expect(createCacheKeyParts('createdAt', new Date('2025-01-01T00:00:00.002Z'))).not.toEqual(
+      createCacheKeyParts('createdAt', date),
+    );
+
+    // Neither byte is valid UTF-8, so decoding them as text would make them equal
+    expect(createCacheKeyParts('token', Buffer.from([0xfe]))).toEqual(
+      createCacheKeyParts('token', Buffer.from([0xfe])),
+    );
+    expect(createCacheKeyParts('token', Buffer.from([0xfe]))).not.toEqual(
+      createCacheKeyParts('token', Buffer.from([0xff])),
+    );
+  });
+});
+
+describe(SingleFieldValueHolder, () => {
+  it.each(['', 'plain', 0, 42, NaN, Infinity, true, false, 1n])(
+    'serializes %p to itself',
+    (value) => {
+      const serialized = new SingleFieldValueHolder<Record<string, any>, string>(value).serialize();
+      expect(serialized).toBe(value);
+      expect(SingleFieldValueHolder.deserialize(serialized).fieldValue).toBe(value);
+    },
+  );
+
+  it.each([
+    new Date('2025-01-01T00:00:00.123Z'),
+    new Date(0),
+    new Date(-1),
+    new Date(NaN),
+    Buffer.alloc(0),
+    Buffer.from([0x00, 0xfe, 0xff]),
+  ])('serializes %j by value and restores its type', (value) => {
+    const copy = value instanceof Date ? new Date(value) : Buffer.from(value);
+    const serialized = new SingleFieldValueHolder<Record<string, any>, string>(value).serialize();
+    expect(new SingleFieldValueHolder<Record<string, any>, string>(copy).serialize()).toBe(
+      serialized,
+    );
+
+    const restoredValue = SingleFieldValueHolder.deserialize(serialized).fieldValue;
+    expect(restoredValue).toBeInstanceOf(value.constructor);
+    expect(restoredValue.valueOf()).toEqual(value.valueOf());
+  });
+
+  it('keeps strings that look like serialized values distinct from them', () => {
+    for (const lookalike of ['\0', '\0s:plain', '\0d:0', '\0b:AQID']) {
+      const serialized = new SingleFieldValueHolder(lookalike).serialize();
+      expect(serialized).not.toBe(lookalike);
+      expect(SingleFieldValueHolder.deserialize(serialized).fieldValue).toBe(lookalike);
+    }
+
+    for (const invalidTag of ['\0x:foo', '\0sX']) {
+      expect(() => SingleFieldValueHolder.deserialize(invalidTag as any)).toThrow('tag is unknown');
+    }
+  });
+
+  it('treats NaN and equal Date or Buffer instances as equal', () => {
+    expect(SingleFieldValueHolder.areValuesEqual(NaN, NaN)).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(NaN, 0)).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(1), new Date(1))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(Buffer.from([1]), Buffer.from([1]))).toBe(true);
+  });
+});
