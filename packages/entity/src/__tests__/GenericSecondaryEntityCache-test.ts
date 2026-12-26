@@ -1,5 +1,5 @@
 import nullthrows from '@expo/nullthrows';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import type { AuthorizationResultBasedEntityLoader } from '../AuthorizationResultBasedEntityLoader.ts';
 import type { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
@@ -203,5 +203,60 @@ describe(GenericSecondaryEntityCache, () => {
     expect(results2.size).toBe(1);
     expect(results2.get(loadParams)).toBe(null);
     expect(secondaryCacheLoader.databaseLoadCount).toEqual(1);
+  });
+
+  it('returns and caches everything the fetcher provides in one write when supported', async () => {
+    class CombinedWriteCacher extends TestGenericCacher {
+      public readonly supportsCombinedCacheWrites = true;
+      public readonly cacheManyAndDBMissesAsync = jest.fn<
+        NonNullable<IEntityGenericCacher<TestFields, 'customIdField'>['cacheManyAndDBMissesAsync']>
+      >(async () => {});
+    }
+    const cacher = new CombinedWriteCacher();
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(cacher, (params) => `intValue.${params.intValue}`);
+
+    const makeFields = (intField: number): TestFields => ({
+      customIdField: `id-${intField}`,
+      testIndexedField: `unique-${intField}`,
+      stringField: 'hello',
+      intField,
+      dateField: new Date(),
+      nullableField: null,
+    });
+    const foundParams = { intValue: 1 };
+    const missingParams = { intValue: 2 };
+    const unrequestedParams = { intValue: 3 };
+    const foundFields = makeFields(1);
+    const unrequestedFields = makeFields(3);
+
+    const results = await secondaryEntityCache.loadManyThroughAsync(
+      [foundParams, missingParams],
+      async () =>
+        new Map<Readonly<TestLoadParams>, Readonly<TestFields> | null>([
+          [foundParams, foundFields],
+          [missingParams, null],
+          [unrequestedParams, unrequestedFields],
+        ]),
+    );
+
+    expect(results).toEqual(
+      new Map<TestLoadParams, TestFields | null>([
+        [foundParams, foundFields],
+        [missingParams, null],
+        [unrequestedParams, unrequestedFields],
+      ]),
+    );
+    expect(cacher.cacheManyAndDBMissesAsync).toHaveBeenCalledTimes(1);
+    expect(cacher.cacheManyAndDBMissesAsync).toHaveBeenCalledWith(
+      new Map([
+        ['intValue.1', foundFields],
+        ['intValue.3', unrequestedFields],
+      ]),
+      ['intValue.2'],
+    );
   });
 });

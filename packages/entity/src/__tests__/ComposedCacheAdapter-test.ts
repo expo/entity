@@ -6,7 +6,7 @@ import { UUIDField } from '../EntityFields.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from '../internal/ReadThroughEntityCache.ts';
-import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
+import { CacheStatus, ReadThroughEntityCache } from '../internal/ReadThroughEntityCache.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from '../internal/SingleFieldHolder.ts';
 
 type BlahFields = {
@@ -142,6 +142,32 @@ function makeTestCacheAdapters(): {
     fallbackCache,
     fallbackCacheAdapter,
     cacheAdapter,
+  };
+}
+
+/**
+ * Makes an adapter that has every method, whichever ones it opts in to, and records the calls that it receives.
+ */
+function makeRecordingCacheAdapter(
+  name: string,
+  calls: string[],
+  overrides: Partial<IEntityCacheAdapter<BlahFields, 'id'>> = {},
+): IEntityCacheAdapter<BlahFields, 'id'> {
+  const record = (method: string) => async (): Promise<void> => {
+    calls.push(`${name} ${method}`);
+  };
+  return {
+    loadManyAsync: async (key, values) => {
+      const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+      values.forEach((value) => results.set(value, { status: CacheStatus.MISS }));
+      return results;
+    },
+    cacheManyAsync: record('cacheMany'),
+    cacheDBMissesAsync: record('cacheDBMisses'),
+    cacheManyAndDBMissesAsync: record('cacheManyAndDBMisses'),
+    invalidateManyAsync: record('invalidateMany'),
+    invalidateKeyValuePairsAsync: record('invalidateKeyValuePairs'),
+    ...overrides,
   };
 }
 
@@ -433,6 +459,179 @@ describe(ComposedEntityCacheAdapter, () => {
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [] as readonly SingleFieldValueHolder<BlahFields, 'id'>[],
       );
+    });
+  });
+
+  describe('batching', () => {
+    const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+    const valueA = new SingleFieldValueHolder<BlahFields, 'id'>('a');
+    const valueB = new SingleFieldValueHolder<BlahFields, 'id'>('b');
+
+    it('combines writes in each layer that supports it, writing to lower layers first', async () => {
+      const calls: string[] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls, { supportsCombinedCacheWrites: true }),
+        makeRecordingCacheAdapter('fallback', calls),
+      ]);
+
+      await cacheAdapter.cacheManyAndDBMissesAsync(idKey, new Map([[valueA, { id: 'a' }]]), [
+        valueB,
+      ]);
+
+      expect(calls).toEqual([
+        'fallback cacheMany',
+        'fallback cacheDBMisses',
+        'primary cacheManyAndDBMisses',
+      ]);
+    });
+
+    it('combines writes when it populates a layer with both hits and misses, and skips empty writes otherwise', async () => {
+      const calls: string[] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls, { supportsCombinedCacheWrites: true }),
+        makeRecordingCacheAdapter('fallback', calls, {
+          loadManyAsync: async (key, [hit, negative]) => {
+            const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+            results.set(hit!, { status: CacheStatus.HIT, item: { id: 'a' } });
+            results.set(negative!, { status: CacheStatus.NEGATIVE });
+            return results;
+          },
+        }),
+      ]);
+
+      await cacheAdapter.loadManyAsync(idKey, [valueA, valueB]);
+      expect(calls).toEqual(['primary cacheManyAndDBMisses']);
+
+      // Unbatched layers receive only the non-empty write when populating hits or misses alone
+      calls.length = 0;
+      const hitsOnlyAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('fallback', calls, {
+          loadManyAsync: async (key, [hit]) => {
+            const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+            results.set(hit!, { status: CacheStatus.HIT, item: { id: 'a' } });
+            return results;
+          },
+        }),
+      ]);
+      await hitsOnlyAdapter.loadManyAsync(idKey, [valueA]);
+      expect(calls).toEqual(['primary cacheMany']);
+
+      calls.length = 0;
+      const negativesOnlyAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('fallback', calls, {
+          loadManyAsync: async (key, [negative]) => {
+            const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+            results.set(negative!, { status: CacheStatus.NEGATIVE });
+            return results;
+          },
+        }),
+      ]);
+      await negativesOnlyAdapter.loadManyAsync(idKey, [valueB]);
+      expect(calls).toEqual(['primary cacheDBMisses']);
+    });
+
+    it('batches invalidations when every layer supports it, deleting from lower layers first and continuing past failures', async () => {
+      const calls: string[] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls, { supportsBatchedInvalidation: true }),
+        makeRecordingCacheAdapter('fallback', calls, { supportsBatchedInvalidation: true }),
+      ]);
+      const entityCache = new ReadThroughEntityCache(entityConfiguration, cacheAdapter);
+
+      await entityCache.invalidateKeyValuePairsAsync([
+        [idKey, valueA],
+        [idKey, valueB],
+      ]);
+
+      expect(calls).toEqual([
+        'fallback invalidateKeyValuePairs',
+        'primary invalidateKeyValuePairs',
+      ]);
+
+      calls.length = 0;
+      const lowestLayerError = new Error('lowest layer failed');
+      const failingCacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls, { supportsBatchedInvalidation: true }),
+        makeRecordingCacheAdapter('middle', calls, {
+          supportsBatchedInvalidation: true,
+          invalidateKeyValuePairsAsync: async () => {
+            calls.push('middle invalidateKeyValuePairs');
+            throw new Error('middle layer failed');
+          },
+        }),
+        makeRecordingCacheAdapter('lowest', calls, {
+          supportsBatchedInvalidation: true,
+          invalidateKeyValuePairsAsync: async () => {
+            calls.push('lowest invalidateKeyValuePairs');
+            throw lowestLayerError;
+          },
+        }),
+      ]);
+      const failingEntityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        failingCacheAdapter,
+      );
+
+      await expect(failingEntityCache.invalidateKeyValuePairsAsync([[idKey, valueA]])).rejects.toBe(
+        lowestLayerError,
+      );
+      expect(calls).toEqual([
+        'lowest invalidateKeyValuePairs',
+        'middle invalidateKeyValuePairs',
+        'primary invalidateKeyValuePairs',
+      ]);
+    });
+
+    it('invalidates higher layers even when a lower unbatched layer fails, and batches the layers that support it', async () => {
+      const calls: string[] = [];
+      const fallbackError = new Error('fallback failed');
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls, {
+          supportsBatchedInvalidation: true,
+          invalidateKeyValuePairsAsync: async (pairs) => {
+            calls.push(
+              `primary invalidateKeyValuePairs ${pairs.map(([, v]) => v.serialize()).join(',')}`,
+            );
+          },
+        }),
+        makeRecordingCacheAdapter('fallback', calls, {
+          invalidateManyAsync: async (_key, [value]) => {
+            calls.push(`fallback invalidateMany ${String(value!.serialize())}`);
+            if (value!.serialize() === 'b') {
+              throw fallbackError;
+            }
+          },
+        }),
+      ]);
+      const entityCache = new ReadThroughEntityCache(entityConfiguration, cacheAdapter);
+
+      await expect(
+        entityCache.invalidateKeyValuePairsAsync([
+          [idKey, valueA],
+          [idKey, valueB],
+        ]),
+      ).rejects.toBe(fallbackError);
+
+      expect(calls).toEqual([
+        'fallback invalidateMany a',
+        'fallback invalidateMany b',
+        'primary invalidateKeyValuePairs a,b',
+      ]);
+
+      // Direct invalidateManyAsync calls also continue past lower-layer failures
+      calls.length = 0;
+      await expect(cacheAdapter.invalidateManyAsync(idKey, [valueB])).rejects.toBe(fallbackError);
+      expect(calls).toEqual(['fallback invalidateMany b', 'primary invalidateMany']);
+    });
+
+    it('is off for subclasses, whose overrides it would bypass', () => {
+      class SubclassedCacheAdapter extends ComposedEntityCacheAdapter<BlahFields, 'id'> {}
+      const cacheAdapter = new SubclassedCacheAdapter([]);
+
+      expect(cacheAdapter.supportsCombinedCacheWrites).toBeUndefined();
+      expect(cacheAdapter.supportsBatchedInvalidation).toBeUndefined();
     });
   });
 });

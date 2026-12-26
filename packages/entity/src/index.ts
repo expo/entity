@@ -57,6 +57,7 @@ export * from './errors/EntityNotAuthorizedError.ts';
 export * from './errors/EntityNotFoundError.ts';
 export * from './internal/CompositeFieldHolder.ts';
 export * from './internal/CompositeFieldValueMap.ts';
+export * from './internal/EntityCacheWriteUtils.ts';
 export * from './internal/EntityDataManager.ts';
 export * from './internal/EntityFieldTransformationUtils.ts';
 export * from './internal/EntityLoadInterfaces.ts';

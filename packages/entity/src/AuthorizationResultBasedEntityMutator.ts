@@ -631,9 +631,9 @@ export class AuthorizationResultBasedUpdateMutator<
         this.originalEntity.getAllDatabaseFields(),
       );
       invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
-      await Promise.all([
-        invalidationUtils.invalidateFieldsAsync(this.originalEntity.getAllDatabaseFields()),
-        invalidationUtils.invalidateFieldsAsync(this.fieldsForEntity),
+      await invalidationUtils.invalidateFieldsListAsync([
+        this.originalEntity.getAllDatabaseFields(),
+        this.fieldsForEntity,
       ]);
     });
 

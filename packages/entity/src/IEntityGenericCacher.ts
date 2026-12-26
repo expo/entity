@@ -35,6 +35,25 @@ export interface IEntityGenericCacher<
   cacheDBMissesAsync(keys: readonly string[]): Promise<void>;
 
   /**
+   * Set to `true` to receive {@link cacheManyAndDBMissesAsync} calls in place of paired {@link cacheManyAsync} and
+   * {@link cacheDBMissesAsync} calls. The method's presence alone does not opt in, since a proxy-based mock appears to
+   * have every method.
+   */
+  readonly supportsCombinedCacheWrites?: true;
+
+  /**
+   * Cache objects and negatively cache database misses in one operation. Either collection may be empty.
+   * A key in both ends up negatively cached.
+   *
+   * @param objectMap - map from cache key to object to cache for key
+   * @param missKeys - keys to negatively cache
+   */
+  cacheManyAndDBMissesAsync?(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void>;
+
+  /**
    * Invalidate specified keys in cache. Subsequent loads for these keys may return a cache miss.
    *
    * @param keys - keys to invalidate

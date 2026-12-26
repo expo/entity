@@ -3,7 +3,11 @@ import invariant from 'invariant';
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
 import { filterMap } from '../utils/collections/maps.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from './EntityLoadInterfaces.ts';
+import {
+  cacheManyAndDBMissesInAdapterAsync,
+  invalidateKeyValuePairsInAdapterAsync,
+} from './EntityCacheWriteUtils.ts';
+import type { IEntityLoadKey, IEntityLoadValue, LoadPair } from './EntityLoadInterfaces.ts';
 
 /**
  * @internal
@@ -135,10 +139,12 @@ export class ReadThroughEntityCache<
         }
       }
 
-      await Promise.all([
-        this.entityCacheAdapter.cacheManyAsync(key, objectsToCache),
-        this.entityCacheAdapter.cacheDBMissesAsync(key, valueDBMisses),
-      ]);
+      await cacheManyAndDBMissesInAdapterAsync(
+        this.entityCacheAdapter,
+        key,
+        objectsToCache,
+        valueDBMisses,
+      );
     }
 
     return results;
@@ -161,5 +167,17 @@ export class ReadThroughEntityCache<
     }
 
     await this.entityCacheAdapter.invalidateManyAsync(key, values);
+  }
+
+  /**
+   * Invalidate the cache for objects cached by each (key, value) pair, together when the cache adapter supports it.
+   *
+   * @param pairs - key-value pairs to be invalidated
+   */
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
+  ): Promise<void> {
+    const cacheablePairs = pairs.filter(([key]) => this.isLoadKeyCacheable(key));
+    await invalidateKeyValuePairsInAdapterAsync(this.entityCacheAdapter, cacheablePairs);
   }
 }

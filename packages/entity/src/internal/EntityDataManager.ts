@@ -276,23 +276,18 @@ export class EntityDataManager<
     )(this.databaseAdapter.fetchOneWhereAsync(queryContext, key, value));
   }
 
-  private async invalidateOneAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, value: TLoadValue): Promise<void> {
-    await this.entityCache.invalidateManyAsync(key, [value]);
-    this.getDataLoaderForLoadKey(key).clear(key.serializeLoadValue(value));
-  }
-
-  private invalidateOneForTransaction<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(queryContext: EntityTransactionalQueryContext, key: TLoadKey, value: TLoadValue): void {
-    this.getTransactionalDataLoaderForLoadKey(queryContext, key).clear(
-      key.serializeLoadValue(value),
-    );
+  private clearDataLoaders(
+    dataLoaders: DataLoaderMap<TFields>,
+    pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
+  ): void {
+    if (dataLoaders.size === 0) {
+      return;
+    }
+    for (const [key, value] of pairs) {
+      dataLoaders
+        .get(key.getLoadMethodType() + key.getDataManagerDataLoaderKey())
+        ?.clear(key.serializeLoadValue(value));
+    }
   }
 
   /**
@@ -302,7 +297,11 @@ export class EntityDataManager<
   public async invalidateKeyValuePairsAsync(
     pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
   ): Promise<void> {
-    await Promise.all(pairs.map(([key, value]) => this.invalidateOneAsync(key, value)));
+    try {
+      await this.entityCache.invalidateKeyValuePairsAsync(pairs);
+    } finally {
+      this.clearDataLoaders(this.dataLoaders, pairs);
+    }
   }
 
   /**
@@ -327,8 +326,9 @@ export class EntityDataManager<
       ),
     ];
     for (const currentQueryContext of allQueryContextsToInvalidate) {
-      for (const [key, value] of pairs) {
-        this.invalidateOneForTransaction(currentQueryContext, key, value);
+      const dataLoaders = this.transactionalDataLoaders.get(currentQueryContext.transactionId);
+      if (dataLoaders) {
+        this.clearDataLoaders(dataLoaders, pairs);
       }
     }
   }

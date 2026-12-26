@@ -1265,4 +1265,36 @@ describe(EntityDataManager, () => {
       'Invalid load: TestEntity (nullableField,testIndexedField = CompositeFieldValue(nullableField=undefined,testIndexedField=unique1))',
     );
   });
+
+  it('reloads invalidated objects even when cache invalidation fails', async () => {
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, getObjects()),
+    );
+    const cacheAdapter = new NoCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter),
+      new StubQueryContextProvider(),
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const value = new SingleFieldValueHolder<TestFields, 'customIdField'>('1');
+    const databaseSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+    jest.spyOn(cacheAdapter, 'invalidateManyAsync').mockRejectedValue(new Error('cache failed'));
+
+    await entityDataManager.loadManyEqualingAsync(queryContext, key, [value]);
+    await expect(entityDataManager.invalidateKeyValuePairsAsync([[key, value]])).rejects.toThrow(
+      'cache failed',
+    );
+    await entityDataManager.loadManyEqualingAsync(queryContext, key, [value]);
+
+    expect(databaseSpy).toHaveBeenCalledTimes(2);
+  });
 });

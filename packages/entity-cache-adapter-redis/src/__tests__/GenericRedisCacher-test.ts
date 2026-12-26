@@ -12,6 +12,7 @@ import { describe, expect, it } from '@jest/globals';
 import type { Pipeline, Redis } from 'ioredis';
 import { anything, instance, mock, verify, when } from 'ts-mockito';
 
+import type { GenericRedisCacheContext, IRedis } from '../GenericRedisCacher.ts';
 import { GenericRedisCacher, RedisCacheInvalidationStrategy } from '../GenericRedisCacher.ts';
 
 type BlahFields = {
@@ -195,6 +196,73 @@ describe(GenericRedisCacher, () => {
         code: 'EX',
         ttl: 2,
       });
+    });
+  });
+
+  describe('cacheManyAndDBMissesAsync', () => {
+    const makeContext = (redisClient: IRedis): GenericRedisCacheContext => ({
+      redisClient,
+      cacheKeyDelimiter: ':',
+      cacheKeyPrefix: 'hello-',
+      ttlSecondsPositive: 60,
+      ttlSecondsNegative: 10,
+      invalidationConfig: {
+        invalidationStrategy: RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION,
+      },
+    });
+
+    it('sends objects and misses in one transaction, and nothing when there are neither', async () => {
+      const mockPipeline = mock<Pipeline>();
+      const pipeline = instance(mockPipeline);
+      when(mockPipeline.set(anything(), anything(), anything(), anything())).thenReturn(pipeline);
+      when(mockPipeline.exec()).thenResolve([]);
+      const mockRedisClient = mock<Redis>();
+      when(mockRedisClient.multi()).thenReturn(pipeline);
+      const genericCacher = new GenericRedisCacher(
+        makeContext(instance(mockRedisClient)),
+        entityConfiguration,
+      );
+
+      await genericCacher.cacheManyAndDBMissesAsync(new Map(), []);
+      verify(mockRedisClient.multi()).never();
+
+      const object = { id: '1', fieldA: 'a', fieldB: 'b' };
+      await genericCacher.cacheManyAndDBMissesAsync(new Map([['found', object]]), ['missing']);
+      verify(mockRedisClient.multi()).once();
+      verify(mockPipeline.set(anything(), anything(), anything(), anything())).twice();
+      verify(mockPipeline.set('found', JSON.stringify(object), 'EX', 60)).once();
+      verify(mockPipeline.set('missing', '', 'EX', 10)).once();
+      verify(mockPipeline.exec()).once();
+    });
+
+    it('is off for subclasses, whose overrides it would bypass, without recursing on delegation', async () => {
+      const mockPipeline = mock<Pipeline>();
+      const pipeline = instance(mockPipeline);
+      when(mockPipeline.set(anything(), anything(), anything(), anything())).thenReturn(pipeline);
+      when(mockPipeline.exec()).thenResolve([]);
+      const mockRedisClient = mock<Redis>();
+      when(mockRedisClient.multi()).thenReturn(pipeline);
+
+      class SubclassedCacher extends GenericRedisCacher<BlahFields, 'id'> {
+        public override async cacheManyAndDBMissesAsync(
+          objectMap: ReadonlyMap<string, Readonly<BlahFields>>,
+          missKeys: readonly string[],
+        ): Promise<void> {
+          await this.cacheManyAsync(objectMap);
+          await this.cacheDBMissesAsync(missKeys);
+        }
+      }
+      const genericCacher = new SubclassedCacher(
+        makeContext(instance(mockRedisClient)),
+        entityConfiguration,
+      );
+
+      expect(genericCacher.supportsCombinedCacheWrites).toBeUndefined();
+      await genericCacher.cacheManyAndDBMissesAsync(
+        new Map([['found', { id: '1', fieldA: 'a', fieldB: 'b' }]]),
+        ['missing'],
+      );
+      verify(mockPipeline.exec()).twice();
     });
   });
 

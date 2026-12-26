@@ -145,11 +145,18 @@ export class GenericRedisCacher<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
 > implements IEntityGenericCacher<TFields, TIDField> {
+  public readonly supportsCombinedCacheWrites?: true;
+
   constructor(
     private readonly context: GenericRedisCacheContext,
     private readonly entityConfiguration: EntityConfiguration<TFields, TIDField>,
   ) {
     validateGenericRedisCacheContext(context);
+    // Enable combined writes only for this exact class, since they would bypass the separate write
+    // methods that a subclass overrides
+    if (new.target === GenericRedisCacher) {
+      this.supportsCombinedCacheWrites = true;
+    }
   }
 
   public async loadManyAsync(
@@ -191,7 +198,25 @@ export class GenericRedisCacher<
   }
 
   public async cacheManyAsync(objectMap: ReadonlyMap<string, Readonly<TFields>>): Promise<void> {
-    if (objectMap.size === 0) {
+    await this.executeCacheWritesAsync(objectMap, []);
+  }
+
+  public async cacheDBMissesAsync(keys: readonly string[]): Promise<void> {
+    await this.executeCacheWritesAsync(new Map(), keys);
+  }
+
+  public async cacheManyAndDBMissesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void> {
+    await this.executeCacheWritesAsync(objectMap, missKeys);
+  }
+
+  private async executeCacheWritesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void> {
+    if (objectMap.size === 0 && missKeys.length === 0) {
       return;
     }
 
@@ -206,16 +231,7 @@ export class GenericRedisCacher<
         this.context.ttlSecondsPositive,
       );
     });
-    await wrapNativeRedisCallAsync(() => redisTransaction.exec());
-  }
-
-  public async cacheDBMissesAsync(keys: readonly string[]): Promise<void> {
-    if (keys.length === 0) {
-      return;
-    }
-
-    let redisTransaction = this.context.redisClient.multi();
-    keys.forEach((key) => {
+    missKeys.forEach((key) => {
       redisTransaction = redisTransaction.set(
         key,
         DOES_NOT_EXIST_REDIS,

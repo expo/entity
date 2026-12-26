@@ -1,6 +1,10 @@
 /* c8 ignore start - interface only */
 
-import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
+import type {
+  IEntityLoadKey,
+  IEntityLoadValue,
+  LoadPair,
+} from './internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
 
 /**
@@ -56,6 +60,29 @@ export interface IEntityCacheAdapter<
   ): Promise<void>;
 
   /**
+   * Set to `true` to receive {@link cacheManyAndDBMissesAsync} calls in place of paired {@link cacheManyAsync} and
+   * {@link cacheDBMissesAsync} calls. The method's presence alone does not opt in, since a proxy-based mock appears to
+   * have every method.
+   */
+  readonly supportsCombinedCacheWrites?: true;
+
+  /**
+   * Cache objects and negatively cache database misses in one operation. Either collection may be empty.
+   * @param key - load key to cache
+   * @param objectMap - map from load value to object to cache for the key
+   * @param missValues - load values to negatively cache for the key
+   */
+  cacheManyAndDBMissesAsync?<
+    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
+    TSerializedLoadValue,
+    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
+  >(
+    key: TLoadKey,
+    objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    missValues: readonly TLoadValue[],
+  ): Promise<void>;
+
+  /**
    * Invalidate the cache for objects cached by (key, value).
    * @param key - load key to invalidate
    * @param values - load values to be invalidated for the key
@@ -67,6 +94,21 @@ export interface IEntityCacheAdapter<
   >(
     key: TLoadKey,
     values: readonly TLoadValue[],
+  ): Promise<void>;
+
+  /**
+   * Set to `true` to receive one {@link invalidateKeyValuePairsAsync} call in place of an {@link invalidateManyAsync}
+   * call for each pair. The method's presence alone does not opt in, since a proxy-based mock appears to have every
+   * method.
+   */
+  readonly supportsBatchedInvalidation?: true;
+
+  /**
+   * Invalidate the cache for objects cached by each (key, value) pair in one operation.
+   * @param pairs - key-value pairs to invalidate
+   */
+  invalidateKeyValuePairsAsync?(
+    pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
   ): Promise<void>;
 }
 
