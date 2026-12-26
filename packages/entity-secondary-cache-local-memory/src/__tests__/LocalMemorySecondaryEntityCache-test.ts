@@ -25,7 +25,7 @@ import { LocalMemoryCacheAdapterProvider } from '@expo/entity-cache-adapter-loca
 import { StubDatabaseAdapterProvider, StubQueryContextProvider } from '@expo/entity-testing-utils';
 import nullthrows from '@expo/nullthrows';
 import { TTLCache } from '@isaacs/ttlcache';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import { LocalMemorySecondaryEntityCache } from '../LocalMemorySecondaryEntityCache.ts';
 
@@ -275,4 +275,90 @@ describe(LocalMemorySecondaryEntityCache, () => {
     expect(results.size).toBe(1);
     expect(results.get(loadParams)).toBe(null);
   });
+
+  it('shares a cache entry between load params that differ only in property order', async () => {
+    const cache = createSecondaryEntityCache();
+    const fetcher = createFetcher();
+    const manyEntries = Array.from({ length: 100 }, (_, i) => [`key${i}`, i] as const);
+    const loadParams = [
+      { a: 1, b: 2 },
+      { a: 1, b: 2, c: 3, d: 4 },
+      { nested: { a: 1, b: 2 }, z: 1 },
+      { list: [{ a: 1, b: 2 }] },
+      Object.fromEntries(manyEntries),
+    ];
+    const reorderedLoadParams = [
+      { b: 2, a: 1 },
+      { d: 4, b: 2, a: 1, c: 3 },
+      { z: 1, nested: Object.assign(Object.create(null), { b: 2, a: 1 }) },
+      { list: [{ b: 2, a: 1 }] },
+      Object.fromEntries([...manyEntries].reverse()),
+    ];
+
+    // Loading both orders in one call fetches each entry once
+    const results = await cache.loadManyThroughAsync(
+      [...loadParams, ...reorderedLoadParams],
+      fetcher,
+    );
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]![0]).toHaveLength(loadParams.length);
+    const fields = loadParams.map((params) => nullthrows(results.get(params)));
+    expect(new Set(fields).size).toBe(loadParams.length);
+    expect(reorderedLoadParams.map((params) => results.get(params))).toEqual(fields);
+
+    // Invalidating one order evicts the entry for the other
+    await cache.invalidateManyAsync(reorderedLoadParams);
+    await cache.loadManyThroughAsync(loadParams, fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1]![0]).toHaveLength(loadParams.length);
+
+    // Loading one order hits the entry cached for the other
+    await cache.loadManyThroughAsync(reorderedLoadParams, fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps separate cache entries for load params that serialize differently', async () => {
+    const loadParams = [
+      {},
+      JSON.parse('{"__proto__":{"a":1}}'),
+      JSON.parse('{"__proto__":{"a":2}}'),
+      { at: new Date(0) },
+      { at: new Date(1) },
+      { boxed: Object(1) },
+      { boxed: Object(2) },
+      { list: Object.assign(['a'], { toJSON: () => 'first' }) },
+      { list: Object.assign(['a'], { toJSON: () => 'second' }) },
+    ];
+    const results = await createSecondaryEntityCache().loadManyThroughAsync(
+      loadParams,
+      createFetcher(),
+    );
+    const fields = loadParams.map((params) => nullthrows(results.get(params)));
+    expect(new Set(fields).size).toBe(loadParams.length);
+  });
+
+  it('calls toJSON on the original load params object', async () => {
+    const toJSON = jest.fn(() => 'serialized');
+    const loadParams = { b: 2, a: 1, toJSON };
+    await createSecondaryEntityCache().loadManyThroughAsync([loadParams], createFetcher());
+    expect(toJSON).toHaveBeenCalled();
+    expect(toJSON.mock.contexts.every((context) => context === loadParams)).toBe(true);
+  });
 });
+
+function createSecondaryEntityCache(): LocalMemorySecondaryEntityCache<
+  LocalMemoryTestEntityFields,
+  'id',
+  object
+> {
+  return new LocalMemorySecondaryEntityCache(localMemoryTestEntityConfiguration, createTTLCache());
+}
+
+function createFetcher(): jest.Mock<
+  (loadParamsArray: readonly object[]) => Promise<ReadonlyMap<object, LocalMemoryTestEntityFields>>
+> {
+  return jest.fn(
+    async (loadParamsArray) =>
+      new Map(loadParamsArray.map((params, i) => [params, { id: `${i}`, name: 'test' }])),
+  );
+}

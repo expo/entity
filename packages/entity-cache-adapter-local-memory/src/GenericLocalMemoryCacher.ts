@@ -11,6 +11,8 @@ import { CacheStatus } from '@expo/entity';
 // The sentinel value is distinct from any (positively) cached value.
 export const DOES_NOT_EXIST_LOCAL_MEMORY_CACHE = Symbol('doesNotExist');
 
+const CACHE_KEY_DELIMITER = ':';
+
 /**
  * Type of value stored in the local memory cache. This is either the cached fields, or the
  * DOES_NOT_EXIST_LOCAL_MEMORY_CACHE sentinel value.
@@ -49,10 +51,20 @@ export class GenericLocalMemoryCacher<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
 > implements IEntityGenericCacher<TFields, TIDField> {
+  private readonly cacheKeyPrefix: string;
+
   constructor(
     private readonly entityConfiguration: EntityConfiguration<TFields, TIDField>,
     private readonly localMemoryCache: ILocalMemoryCache<TFields>,
-  ) {}
+  ) {
+    this.cacheKeyPrefix = [
+      entityConfiguration.databaseAdapterFlavor,
+      entityConfiguration.tableName,
+      `${entityConfiguration.cacheKeyVersion}`,
+    ]
+      .map(escapeCacheKeyPart)
+      .join(CACHE_KEY_DELIMITER);
+  }
 
   static createNoOpCache<TFields extends Record<string, any>>(): ILocalMemoryCache<TFields> {
     return {
@@ -111,20 +123,11 @@ export class GenericLocalMemoryCacher<
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey, value: TLoadValue): string {
-    const cacheKeyType = key.getLoadMethodType();
-    const keyAndValueParts = key.createCacheKeyPartsForLoadValue(this.entityConfiguration, value);
-    const parts = [
-      this.entityConfiguration.tableName,
-      cacheKeyType,
-      `${this.entityConfiguration.cacheKeyVersion}`,
-      ...keyAndValueParts,
-    ];
-
-    const delimiter = ':';
-    const escapedParts = parts.map((part) =>
-      part.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`),
-    );
-    return escapedParts.join(delimiter);
+    let cacheKey = this.cacheKeyPrefix + CACHE_KEY_DELIMITER + key.getLoadMethodType();
+    for (const part of key.createCacheKeyPartsForLoadValue(this.entityConfiguration, value)) {
+      cacheKey += CACHE_KEY_DELIMITER + escapeCacheKeyPart(part);
+    }
+    return cacheKey;
   }
 
   public makeCacheKeysForInvalidation<
@@ -136,4 +139,12 @@ export class GenericLocalMemoryCacher<
     // since they are not persisted across deploys
     return [this.makeCacheKeyForStorage(key, value)];
   }
+}
+
+function escapeCacheKeyPart(part: string): string {
+  // Skip replaceAll when there is nothing to escape because it is most of the cost of making a key
+  if (!part.includes('\\') && !part.includes(CACHE_KEY_DELIMITER)) {
+    return part;
+  }
+  return part.replaceAll('\\', '\\\\').replaceAll(CACHE_KEY_DELIMITER, `\\${CACHE_KEY_DELIMITER}`);
 }
