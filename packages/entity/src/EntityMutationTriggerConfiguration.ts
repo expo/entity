@@ -88,7 +88,8 @@ export interface EntityMutationTriggerConfiguration<
 
   /**
    * Trigger set that runs after committing the mutation transaction. If the call to the mutation is wrapped in a transaction, these
-   * will be run after the wrapping transaction is completed.
+   * will be run after the wrapping transaction is completed. These also run when invalidating the cache fails, in which case
+   * loads in these triggers can return stale entities.
    */
   afterCommit?: EntityNonTransactionalMutationTrigger<
     TFields,

@@ -59,10 +59,21 @@ export class ComposedSecondaryEntityCache<
   }
 
   async invalidateManyAsync(loadParamsArray: readonly Readonly<TLoadParams>[]): Promise<void> {
-    // invalidate lower layers first
+    // Invalidate lower layers first, continuing to higher layers when one fails
+    let hasError = false;
+    let firstError: unknown;
     for (let i = this.secondaryEntityCaches.length - 1; i >= 0; i--) {
-      const secondaryEntityCache = nullthrows(this.secondaryEntityCaches[i]);
-      await secondaryEntityCache.invalidateManyAsync(loadParamsArray);
+      try {
+        await nullthrows(this.secondaryEntityCaches[i]).invalidateManyAsync(loadParamsArray);
+      } catch (e) {
+        if (!hasError) {
+          hasError = true;
+          firstError = e;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
     }
   }
 }

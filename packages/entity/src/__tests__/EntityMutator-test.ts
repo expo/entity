@@ -1,5 +1,6 @@
 import { enforceAsyncResult } from '@expo/results';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
+import { setImmediate } from 'node:timers/promises';
 import {
   anyOfClass,
   anything,
@@ -300,6 +301,7 @@ const createEntityMutatorFactory = (
   existingObjects: TestFields[],
 ): {
   privacyPolicy: TestEntityPrivacyPolicy;
+  entityCache: ReadThroughEntityCache<TestFields, 'customIdField'>;
   entityLoaderFactory: EntityLoaderFactory<
     TestFields,
     'customIdField',
@@ -427,6 +429,7 @@ const createEntityMutatorFactory = (
   );
   return {
     privacyPolicy: companionProvider.getCompanionForEntity(TestEntity).privacyPolicy,
+    entityCache,
     entityLoaderFactory,
     entityMutatorFactory,
     metricsAdapter,
@@ -1426,6 +1429,71 @@ describe(EntityMutatorFactory, () => {
         }),
     );
     expect(entitiesLoadedByComposite2).toHaveLength(2);
+  });
+
+  it('settles every invalidation and then every afterCommit trigger when some fail', async () => {
+    const viewerContext = mock<ViewerContext>();
+    const privacyPolicyEvaluationContext =
+      instance(
+        mock<
+          EntityPrivacyPolicyEvaluationContext<
+            TestFields,
+            'customIdField',
+            ViewerContext,
+            TestEntity,
+            keyof TestFields
+          >
+        >(),
+      );
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const id = uuidv4();
+    const { entityCache, entityLoaderFactory, entityMutatorFactory, mutationTriggers } =
+      createEntityMutatorFactory([
+        {
+          customIdField: id,
+          stringField: 'before',
+          testIndexedField: '3',
+          intField: 3,
+          dateField: new Date(),
+          nullableField: null,
+        },
+      ]);
+    const entity = await enforceAsyncResult(
+      entityLoaderFactory
+        .forLoad(viewerContext, queryContext, privacyPolicyEvaluationContext)
+        .loadByIDAsync(id),
+    );
+
+    const events: string[] = [];
+    const invalidationError = new Error('cache unavailable');
+    jest.spyOn(entityCache, 'invalidateManyAsync').mockImplementation(async (_key, [value]) => {
+      const serializedValue = value?.serialize();
+      if (serializedValue === 'before') {
+        throw invalidationError;
+      } else if (serializedValue === 'after') {
+        await setImmediate();
+        events.push('invalidation settled');
+      }
+    });
+    const failingTrigger = new TestNonTransactionalMutationTrigger();
+    jest.spyOn(failingTrigger, 'executeAsync').mockImplementation(() => {
+      events.push('trigger failed');
+      throw new Error('trigger failed');
+    });
+    const slowTrigger = new TestNonTransactionalMutationTrigger();
+    jest.spyOn(slowTrigger, 'executeAsync').mockImplementation(async () => {
+      await setImmediate();
+      events.push('trigger settled');
+    });
+    mutationTriggers.afterCommit = [failingTrigger, slowTrigger];
+
+    await expect(
+      entityMutatorFactory
+        .forUpdate(entity, queryContext, /* cascadingDeleteCause */ null)
+        .setField('stringField', 'after')
+        .updateAsync(),
+    ).rejects.toBe(invalidationError);
+    expect(events).toEqual(['invalidation settled', 'trigger failed', 'trigger settled']);
   });
 
   it('throws error when field not valid', async () => {
