@@ -2,6 +2,8 @@ import { describe, expect, it } from '@jest/globals';
 import { anyNumber, deepEqual, instance, mock, verify, when } from 'ts-mockito';
 
 import type { EntityQueryContext } from '../../EntityQueryContext.ts';
+import type { ISerializable } from '../../utils/collections/SerializableKeyMap.ts';
+import { SerializableKeyMap } from '../../utils/collections/SerializableKeyMap.ts';
 import {
   timeAndLogCountEventAsync,
   timeAndLogLoadEventAsync,
@@ -49,8 +51,14 @@ describe(timeAndLogLoadEventAsync, () => {
   });
 });
 
+class NonDeserializableKeyMap<V> extends SerializableKeyMap<string, ISerializable<string>, V> {
+  protected override deserializeKey(): never {
+    throw new Error('Counting loaded rows should not deserialize map keys');
+  }
+}
+
 describe(timeAndLogLoadMapEventAsync, () => {
-  it('returns the result from the wrapped promise and logs with count summed across map values', async () => {
+  it('returns the result from the wrapped promise and logs the summed row count without deserializing map keys', async () => {
     const metricsAdapterMock = mock<IEntityMetricsAdapter>();
     const metricsAdapter = instance(metricsAdapterMock);
 
@@ -60,7 +68,7 @@ describe(timeAndLogLoadMapEventAsync, () => {
 
     const key1 = { serialize: () => 'key1' };
     const key2 = { serialize: () => 'key2' };
-    const expectedResult = new Map([
+    const expectedResult = new NonDeserializableKeyMap([
       [key1, [{ id: 1 }, { id: 2 }]],
       [key2, [{ id: 3 }]],
     ]);

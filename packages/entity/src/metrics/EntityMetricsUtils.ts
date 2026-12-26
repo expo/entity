@@ -1,6 +1,5 @@
 import type { EntityQueryContext } from '../EntityQueryContext.ts';
 import type { IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
-import { reduceMap } from '../utils/collections/maps.ts';
 import type {
   EntityMetricsCountType,
   EntityMetricsLoadType,
@@ -72,7 +71,11 @@ export const timeAndLogLoadMapEventAsync =
     const result = await promise;
     const endTime = Date.now();
 
-    const count = reduceMap(result, (acc, v) => acc + v.length, 0);
+    // Iterate values instead of entries so that a SerializableKeyMap does not deserialize every key
+    let count = 0;
+    for (const values of result.values()) {
+      count += values.length;
+    }
 
     metricsAdapter.logDataManagerLoadEvent({
       type: loadType,

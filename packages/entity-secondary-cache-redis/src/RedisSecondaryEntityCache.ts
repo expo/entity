@@ -17,18 +17,30 @@ export class RedisSecondaryEntityCache<
     cacheKeyNamespace: string,
     constructRedisKeyParts: (params: Readonly<TLoadParams>) => readonly string[],
   ) {
+    const cacher = new GenericRedisCacher(genericRedisCacheContext, entityConfiguration);
+    const delimiter = genericRedisCacheContext.cacheKeyDelimiter;
+    const escapedKeyPrefix = [
+      genericRedisCacheContext.cacheKeyPrefix,
+      'secondary',
+      cacheKeyNamespace,
+    ]
+      .map((part) => escapeCacheKeyPart(part, delimiter))
+      .join(delimiter);
     const constructRedisKey = (params: Readonly<TLoadParams>): string => {
-      const cacheKeyParts = [
-        genericRedisCacheContext.cacheKeyPrefix,
-        'secondary',
-        cacheKeyNamespace,
-        ...constructRedisKeyParts(params),
-      ];
-      const delimiter = genericRedisCacheContext.cacheKeyDelimiter;
-      const escape = (s: string): string =>
-        s.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`);
-      return cacheKeyParts.map(escape).join(delimiter);
+      let key = escapedKeyPrefix;
+      for (const part of constructRedisKeyParts(params)) {
+        key += delimiter + escapeCacheKeyPart(part, delimiter);
+      }
+      return key;
     };
-    super(new GenericRedisCacher(genericRedisCacheContext, entityConfiguration), constructRedisKey);
+    super(cacher, constructRedisKey);
   }
+}
+
+function escapeCacheKeyPart(part: string, delimiter: string): string {
+  // Return parts that need no escaping as they are since replaceAll is slow even when nothing matches
+  if (!part.includes('\\') && !part.includes(delimiter)) {
+    return part;
+  }
+  return part.replaceAll('\\', '\\\\').replaceAll(delimiter, `\\${delimiter}`);
 }

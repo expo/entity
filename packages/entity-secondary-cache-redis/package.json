@@ -22,6 +22,7 @@
     "clean": "yarn build --clean",
     "lint": "yarn run --top-level oxlint --type-aware src",
     "lint-fix": "yarn run lint --fix",
+    "test": "yarn test:all --rootDir $(pwd)",
     "integration": "yarn integration:all --rootDir $(pwd)"
   },
   "dependencies": {
