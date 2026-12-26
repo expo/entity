@@ -24,31 +24,53 @@ export class EntityInvalidationUtils<
     protected readonly metricsAdapter: IEntityMetricsAdapter,
   ) {}
 
-  private getKeyValuePairsFromObjectFields(
-    objectFields: Readonly<TFields>,
+  /**
+   * Get the key-value pairs that load any of the entity data objects, leaving out each pair whose
+   * field values match an earlier or excluded object by `Object.is`. Equal values that are separate
+   * objects, such as `Date` instances, are invalidated again.
+   */
+  private getKeyValuePairsFromObjectFieldsList(
+    objectFieldsList: readonly Readonly<TFields>[],
+    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
   ): readonly LoadPair<TFields, TIDField, any, any, any>[] {
-    const keys = Object.keys(objectFields) as (keyof TFields)[];
-    const singleFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const fieldName of keys) {
-      const value = objectFields[fieldName];
-      if (value !== undefined && value !== null) {
-        singleFieldKeyValues.push([
-          new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
-          new SingleFieldValueHolder(value),
-        ]);
+    const compositeFieldHolders =
+      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+    const keyValuePairs: LoadPair<TFields, TIDField, any, any, any>[] = [];
+    const seenObjectFieldsList = [...excludedObjectFieldsList];
+    for (const objectFields of objectFieldsList) {
+      for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
+        const value = objectFields[fieldName];
+        if (
+          value !== undefined &&
+          value !== null &&
+          !seenObjectFieldsList.some((seen) => Object.is(seen[fieldName], value))
+        ) {
+          keyValuePairs.push([
+            new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
+            new SingleFieldValueHolder(value),
+          ]);
+        }
       }
-    }
 
-    const compositeFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const compositeFieldHolder of this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders()) {
-      const compositeFieldValueHolder =
-        compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
-      if (compositeFieldValueHolder) {
-        compositeFieldKeyValues.push([compositeFieldHolder, compositeFieldValueHolder]);
+      for (const compositeFieldHolder of compositeFieldHolders) {
+        const isSeen = seenObjectFieldsList.some((seen) =>
+          compositeFieldHolder.compositeField.every((fieldName) =>
+            Object.is(seen[fieldName], objectFields[fieldName]),
+          ),
+        );
+        if (isSeen) {
+          continue;
+        }
+        const compositeFieldValueHolder =
+          compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
+        if (compositeFieldValueHolder) {
+          keyValuePairs.push([compositeFieldHolder, compositeFieldValueHolder]);
+        }
       }
-    }
 
-    return [...singleFieldKeyValues, ...compositeFieldKeyValues];
+      seenObjectFieldsList.push(objectFields);
+    }
+    return keyValuePairs;
   }
 
   /**
@@ -56,8 +78,22 @@ export class EntityInvalidationUtils<
    * @param objectFields - entity data object to be invalidated
    */
   public async invalidateFieldsAsync(objectFields: Readonly<TFields>): Promise<void> {
+    await this.invalidateFieldsListAsync([objectFields]);
+  }
+
+  /**
+   * Invalidate all caches and local dataloaders for several versions of an entity's fields. Field
+   * values are compared with `Object.is`, so values shared across versions are invalidated once
+   * unless they are separate objects, such as `Date` instances.
+   * @param objectFieldsList - entity data objects to be invalidated
+   *
+   * @internal
+   */
+  public async invalidateFieldsListAsync(
+    objectFieldsList: readonly Readonly<TFields>[],
+  ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      this.getKeyValuePairsFromObjectFieldsList(objectFieldsList),
     );
   }
 
@@ -69,9 +105,25 @@ export class EntityInvalidationUtils<
     queryContext: EntityTransactionalQueryContext,
     objectFields: Readonly<TFields>,
   ): void {
+    this.invalidateFieldsListForTransaction(queryContext, [objectFields]);
+  }
+
+  /**
+   * Invalidate all local dataloaders specific to a transaction for several versions of an entity's fields.
+   * @param objectFieldsList - entity data objects to be invalidated
+   * @param excludedObjectFieldsList - entity data objects whose keys are left out, such as those already
+   *                                   invalidated, so that entities loaded since then stay in the dataloaders
+   *
+   * @internal
+   */
+  public invalidateFieldsListForTransaction(
+    queryContext: EntityTransactionalQueryContext,
+    objectFieldsList: readonly Readonly<TFields>[],
+    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
+  ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      this.getKeyValuePairsFromObjectFieldsList(objectFieldsList, excludedObjectFieldsList),
     );
   }
 
