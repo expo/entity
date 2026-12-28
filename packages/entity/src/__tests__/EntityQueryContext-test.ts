@@ -145,33 +145,111 @@ describe(EntityQueryContext, () => {
       expect(postCommitNestedCallback).toHaveBeenCalledTimes(1);
     });
 
-    it('waits for all post-commit invalidations to settle before reporting a failure and skips post-commit callbacks', async () => {
+    it('runs regular post-commit callbacks after all invalidations settle, even when an invalidation fails, and selects the first error in registration order', async () => {
       const companionProvider = createUnitTestEntityCompanionProvider();
       const viewerContext = new ViewerContext(companionProvider);
-      let completedPendingInvalidation = false;
-      const postCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      const slowFirstError = new Error('slow first invalidation failed');
+      const fastSecondError = new Error('fast second invalidation failed');
+      const events: string[] = [];
+      let releaseInv1!: () => void;
+      let releaseInv3!: () => void;
+      const inv1Started = new Promise<void>((resolve) => {
+        releaseInv1 = resolve;
+      });
+      const inv3Started = new Promise<void>((resolve) => {
+        releaseInv3 = resolve;
+      });
+
+      const txPromise = viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          queryContext.appendPostCommitInvalidationCallback(async () => {
+            await inv1Started;
+            events.push('inv1-reject');
+            throw slowFirstError;
+          });
+          queryContext.appendPostCommitInvalidationCallback(async () => {
+            events.push('inv2-reject');
+            throw fastSecondError;
+          });
+          queryContext.appendPostCommitInvalidationCallback(async () => {
+            await inv3Started;
+            events.push('inv3-done');
+          });
+          queryContext.appendPostCommitCallback(async () => {
+            events.push('post1-done');
+          });
+        },
+      );
+
+      // Let inv2 reject immediately while inv1 and inv3 remain pending
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(events).toEqual(['inv2-reject']);
+
+      releaseInv1();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(events).toEqual(['inv2-reject', 'inv1-reject']);
+
+      // Regular post-commit callbacks still have not started while inv3 is pending
+      releaseInv3();
+      await expect(txPromise).rejects.toBe(slowFirstError);
+      expect(events).toEqual(['inv2-reject', 'inv1-reject', 'inv3-done', 'post1-done']);
+    });
+
+    it('preserves the invalidation error when both invalidation and post-commit callbacks fail, and settles all sibling callbacks', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const invalidationError = new Error('invalidation failed');
+      const postCommitError = new Error('post-commit failed');
+      const events: string[] = [];
 
       await expect(
         viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
           'postgres',
           async (queryContext) => {
-            queryContext.appendPostCommitCallback(postCommitCallback);
-            queryContext.appendPostCommitInvalidationCallback(async () => {
-              await new Promise((resolve) => setImmediate(resolve));
-              completedPendingInvalidation = true;
-            });
-            queryContext.appendPostCommitInvalidationCallback(async () => {
-              throw new Error('async invalidation failed');
-            });
             queryContext.appendPostCommitInvalidationCallback(() => {
-              throw new Error('sync invalidation failed');
+              throw invalidationError;
+            });
+            queryContext.appendPostCommitCallback(async () => {
+              events.push('post1');
+              throw postCommitError;
+            });
+            queryContext.appendPostCommitCallback(async () => {
+              await new Promise((resolve) => setImmediate(resolve));
+              events.push('post2');
             });
           },
         ),
-      ).rejects.toThrow('async invalidation failed');
+      ).rejects.toBe(invalidationError);
 
-      expect(completedPendingInvalidation).toBe(true);
-      expect(postCommitCallback).not.toHaveBeenCalled();
+      expect(events).toEqual(['post1', 'post2']);
+    });
+
+    it('settles all regular post-commit callbacks before rejecting when invalidation succeeds', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const postCommitError = new Error('post-commit failed');
+      let siblingFinished = false;
+
+      await expect(
+        viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            queryContext.appendPostCommitCallback(() => {
+              throw postCommitError;
+            });
+            queryContext.appendPostCommitCallback(async () => {
+              await new Promise((resolve) => setImmediate(resolve));
+              siblingFinished = true;
+            });
+          },
+        ),
+      ).rejects.toBe(postCommitError);
+
+      expect(siblingFinished).toBe(true);
     });
   });
 
