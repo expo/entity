@@ -9,12 +9,12 @@ export interface FieldTransformer<T> {
   /**
    * Transformation to apply when a value is read from an adapter.
    */
-  read?: (value: any) => T | null;
+  readonly read?: (value: any) => T | null;
 
   /**
    * Transformation to apply when a value is written to an adapter.
    */
-  write?: (value: T | null) => any;
+  readonly write?: (value: T | null) => any;
 }
 
 /**
@@ -22,7 +22,7 @@ export interface FieldTransformer<T> {
  *
  * @internal
  */
-export type FieldTransformerMap = Map<string, FieldTransformer<any>>;
+export type FieldTransformerMap = ReadonlyMap<string, FieldTransformer<any>>;
 
 /**
  * Maps each fields object read from a database or cache to the configuration it was read for, unless

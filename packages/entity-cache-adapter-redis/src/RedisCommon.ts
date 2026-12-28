@@ -1,6 +1,19 @@
 import { BufferField, DateField } from '@expo/entity';
 
-export const redisTransformerMap = new Map([
+export type RedisFieldTransformer =
+  | {
+      readonly write: (val: Date) => string;
+      readonly read: (val: any) => any;
+    }
+  | {
+      readonly write: (val: Buffer) => string | null;
+      readonly read: (val: any) => any;
+    };
+
+export const redisTransformerMap: ReadonlyMap<string, RedisFieldTransformer> = new Map<
+  string,
+  RedisFieldTransformer
+>([
   [
     DateField.name,
     {
@@ -18,8 +31,8 @@ export const redisTransformerMap = new Map([
        *                 behavior is to convert ISO strings back into Date
        *                 objects and pass through null.
        */
-      write: (val: Date) => val?.toISOString() ?? null,
-      read: (val: any) => (val ? new Date(val) : val),
+      write: (val: Date): string => val?.toISOString() ?? null,
+      read: (val: any): any => (val ? new Date(val) : val),
     },
   ],
   [
@@ -39,8 +52,8 @@ export const redisTransformerMap = new Map([
        *                 behavior is to convert base64 strings back into Buffer
        *                 objects and pass through null.
        */
-      write: (val: Buffer) => (val ? val.toString('base64') : null),
-      read: (val: any) => (typeof val === 'string' ? Buffer.from(val, 'base64') : val),
+      write: (val: Buffer): string | null => (val ? val.toString('base64') : null),
+      read: (val: any): any => (typeof val === 'string' ? Buffer.from(val, 'base64') : val),
     },
   ],
 ]);

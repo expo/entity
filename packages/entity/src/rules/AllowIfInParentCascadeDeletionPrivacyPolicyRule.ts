@@ -37,7 +37,7 @@ export interface AllowIfInParentCascadeDeletionDirective<
    * within the entity being authorized. Pass an array when multiple sibling classes backed by the
    * same table can be the deletion source.
    */
-  parentEntityClass:
+  readonly parentEntityClass:
     | IEntityClass<
         TParentFields,
         TParentIDField,
@@ -58,13 +58,13 @@ export interface AllowIfInParentCascadeDeletionDirective<
   /**
    * Field of the current entity with references the deleting instace of parentEntityClass.
    */
-  fieldIdentifyingParentEntity: keyof Pick<TFields, TSelectedFields>;
+  readonly fieldIdentifyingParentEntity: keyof Pick<TFields, TSelectedFields>;
 
   /**
    * Field in parentEntityClass referenced by the value of fieldIdentifyingParentEntity.
    * If not provided, ID is assumed.
    */
-  parentEntityLookupByField?: keyof Pick<TParentFields, TParentSelectedFields>;
+  readonly parentEntityLookupByField?: keyof Pick<TParentFields, TParentSelectedFields>;
 }
 
 /**

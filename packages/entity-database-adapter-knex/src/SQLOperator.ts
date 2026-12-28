@@ -20,9 +20,9 @@ export type SupportedSQLValue =
  * Types of bindings that can be used in SQL queries.
  */
 export type SQLBinding<TFields extends Record<string, any>> =
-  | { type: 'value'; value: SupportedSQLValue }
-  | { type: 'identifier'; name: string }
-  | { type: 'entityField'; fieldName: keyof TFields };
+  | { readonly type: 'value'; readonly value: SupportedSQLValue }
+  | { readonly type: 'identifier'; readonly name: string }
+  | { readonly type: 'entityField'; readonly fieldName: keyof TFields };
 
 /**
  * SQL Fragment class that safely handles parameterized queries.

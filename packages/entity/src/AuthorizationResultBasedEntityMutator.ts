@@ -195,7 +195,13 @@ export abstract class AuthorizationResultBasedBaseMutator<
 
   protected async executeMutationValidatorsAsync(
     validators:
-      | EntityMutationValidator<TFields, TIDField, TViewerContext, TEntity, TSelectedFields>[]
+      | readonly EntityMutationValidator<
+          TFields,
+          TIDField,
+          TViewerContext,
+          TEntity,
+          TSelectedFields
+        >[]
       | undefined,
     queryContext: EntityTransactionalQueryContext,
     entity: TEntity,
@@ -220,7 +226,13 @@ export abstract class AuthorizationResultBasedBaseMutator<
 
   protected async executeMutationTriggersAsync(
     triggers:
-      | EntityMutationTrigger<TFields, TIDField, TViewerContext, TEntity, TSelectedFields>[]
+      | readonly EntityMutationTrigger<
+          TFields,
+          TIDField,
+          TViewerContext,
+          TEntity,
+          TSelectedFields
+        >[]
       | undefined,
     queryContext: EntityTransactionalQueryContext,
     entity: TEntity,
@@ -253,7 +265,7 @@ export abstract class AuthorizationResultBasedBaseMutator<
 
   protected async executeNonTransactionalMutationTriggersAsync(
     triggers:
-      | EntityNonTransactionalMutationTrigger<
+      | readonly EntityNonTransactionalMutationTrigger<
           TFields,
           TIDField,
           TViewerContext,

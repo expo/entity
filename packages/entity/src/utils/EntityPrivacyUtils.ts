@@ -17,12 +17,12 @@ import { failedResults, partitionArray } from '../entityUtils.ts';
 import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts';
 
 export type EntityPrivacyEvaluationResultSuccess = {
-  allowed: true;
+  readonly allowed: true;
 };
 
 export type EntityPrivacyEvaluationResultFailure = {
-  allowed: false;
-  authorizationErrors: EntityNotAuthorizedError<any, any, any, any, any>[];
+  readonly allowed: false;
+  readonly authorizationErrors: readonly EntityNotAuthorizedError<any, any, any, any, any>[];
 };
 
 export type EntityPrivacyEvaluationResult =

@@ -106,26 +106,26 @@ type LoadPageArgs<TFields extends Record<string, any>> =
  * Edge in a connection
  */
 export interface Edge<TNode> {
-  cursor: string;
-  node: TNode;
+  readonly cursor: string;
+  readonly node: TNode;
 }
 
 /**
  * Page information for pagination
  */
 export interface PageInfo {
-  hasNextPage: boolean;
-  hasPreviousPage: boolean;
-  startCursor: string | null;
-  endCursor: string | null;
+  readonly hasNextPage: boolean;
+  readonly hasPreviousPage: boolean;
+  readonly startCursor: string | null;
+  readonly endCursor: string | null;
 }
 
 /**
  * Relay-style Connection type
  */
 export interface Connection<TNode> {
-  edges: readonly Edge<TNode>[];
-  pageInfo: PageInfo;
+  readonly edges: readonly Edge<TNode>[];
+  readonly pageInfo: PageInfo;
 }
 
 enum PaginationDirection {

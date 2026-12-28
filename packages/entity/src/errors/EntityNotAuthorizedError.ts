@@ -10,17 +10,17 @@ export type EntityNotAuthorizedRuleInfo = {
   /**
    * Index of the rule within the ruleset for the action.
    */
-  ruleIndex: number;
+  readonly ruleIndex: number;
 
   /**
    * Class name of the rule.
    */
-  ruleName: string;
+  readonly ruleName: string;
 
   /**
    * Reason codes the rule attached to its SKIP or DENY result. Empty when the rule returned a bare result.
    */
-  reasons: readonly string[];
+  readonly reasons: readonly string[];
 };
 
 /**
@@ -43,19 +43,19 @@ export enum EntityNotAuthorizedDenialType {
  */
 export type EntityNotAuthorizedDenialReason =
   | {
-      type: EntityNotAuthorizedDenialType.RULE_DENIED;
+      readonly type: EntityNotAuthorizedDenialType.RULE_DENIED;
       /**
        * The rule that returned DENY. Rules after it were not evaluated.
        */
-      rule: EntityNotAuthorizedRuleInfo;
+      readonly rule: EntityNotAuthorizedRuleInfo;
       /**
        * Rules evaluated before the denying rule, all of which returned SKIP.
        */
-      skippedRules: readonly EntityNotAuthorizedRuleInfo[];
+      readonly skippedRules: readonly EntityNotAuthorizedRuleInfo[];
     }
   | {
-      type: EntityNotAuthorizedDenialType.ALL_RULES_SKIPPED;
-      skippedRules: readonly EntityNotAuthorizedRuleInfo[];
+      readonly type: EntityNotAuthorizedDenialType.ALL_RULES_SKIPPED;
+      readonly skippedRules: readonly EntityNotAuthorizedRuleInfo[];
     };
 
 /**
@@ -66,12 +66,12 @@ export type EntityNotAuthorizedUserFacingReason = {
    * Machine-readable code, stable across message wording changes. Suitable for localization keys
    * and for mapping to transport-level errors.
    */
-  code: string;
+  readonly code: string;
 
   /**
    * Human-readable message suitable for display to the end user.
    */
-  message: string;
+  readonly message: string;
 };
 
 /**

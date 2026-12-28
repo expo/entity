@@ -21,7 +21,7 @@ export type EntityCompositeFieldDefinition<TFields extends Record<string, any>> 
   /**
    * The composite field.
    */
-  compositeField: EntityCompositeField<TFields>;
+  readonly compositeField: EntityCompositeField<TFields>;
 
   /**
    * Whether or not to cache loaded instances of the entity by this composite field. The column names in
@@ -29,7 +29,7 @@ export type EntityCompositeFieldDefinition<TFields extends Record<string, any>> 
    * must be able uniquely identify the entity and the database must have a unique constraint on the
    * set of columns.
    */
-  cache: boolean;
+  readonly cache: boolean;
 };
 
 /**
@@ -50,12 +50,12 @@ export class CompositeFieldInfo<
   private readonly compositeFieldInfoMap: ReadonlyMap<
     SerializedCompositeFieldHolder,
     {
-      compositeFieldHolder: CompositeFieldHolder<TFields, TIDField>;
-      cache: boolean;
+      readonly compositeFieldHolder: CompositeFieldHolder<TFields, TIDField>;
+      readonly cache: boolean;
     }
   >;
 
-  constructor(compositeFieldsDefinitions: EntityCompositeFieldDefinition<TFields>[]) {
+  constructor(compositeFieldsDefinitions: readonly EntityCompositeFieldDefinition<TFields>[]) {
     this.compositeFieldInfoMap = new Map(
       compositeFieldsDefinitions.map((keyDefinition) => {
         invariant(
@@ -116,7 +116,7 @@ export class EntityConfiguration<
   readonly compositeFieldInfo: CompositeFieldInfo<TFields, TIDField>;
   readonly cacheKeyVersion: number;
 
-  readonly inboundEdges: IEntityClass<any, any, any, any, any, any>[];
+  readonly inboundEdges: readonly IEntityClass<any, any, any, any, any, any>[];
   readonly schema: ReadonlyMap<keyof TFields, EntityFieldDefinition<any, any>>;
   readonly entityToDBFieldsKeyMapping: ReadonlyMap<keyof TFields, string>;
   readonly dbToEntityFieldsKeyMapping: ReadonlyMap<string, keyof TFields>;
@@ -161,7 +161,7 @@ export class EntityConfiguration<
     /**
      * List of other entity types that reference this type in EntityFieldDefinition associations.
      */
-    inboundEdges?: IEntityClass<any, any, any, any, any, any>[];
+    inboundEdges?: readonly IEntityClass<any, any, any, any, any, any>[];
 
     /**
      * Cache key version for this entity type. Should be bumped when a field is added to, removed from, or changed
@@ -172,7 +172,7 @@ export class EntityConfiguration<
     /**
      * Composite field definitions for this entity.
      */
-    compositeFieldDefinitions?: EntityCompositeFieldDefinition<TFields>[];
+    compositeFieldDefinitions?: readonly EntityCompositeFieldDefinition<TFields>[];
 
     /**
      * Backing database and transaction type for this entity.

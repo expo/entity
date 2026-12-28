@@ -55,7 +55,7 @@ export class EntityConstructionUtils<
       TPrivacyPolicy,
       TSelectedFields
     >,
-    private readonly entitySelectedFields: TSelectedFields[] | undefined,
+    private readonly entitySelectedFields: readonly TSelectedFields[] | undefined,
     private readonly privacyPolicy: TPrivacyPolicy,
     protected readonly metricsAdapter: IEntityMetricsAdapter,
   ) {}
