@@ -194,8 +194,9 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   }
 
   /**
-   * Schedule a post-commit callback. These will be run after the transaction has
-   * been committed.
+   * Schedule a post-commit callback. These run after the outermost transaction commits, even if an
+   * outermost post-commit cache invalidation callback fails (in which case a cache read inside the
+   * callback may observe stale data).
    * @param callback - callback to schedule
    */
   public appendPostCommitCallback(callback: PostCommitCallback): void {
@@ -246,13 +247,29 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   public async runPostCommitCallbacksAsync(): Promise<void> {
     const invalidationCallbacks = [...this.postCommitInvalidationCallbacks];
     this.postCommitInvalidationCallbacks.length = 0;
-    // Wait for every invalidation callback to settle before rejecting so no sibling invalidation
-    // or DataLoader cleanup is still in flight when transaction cleanup runs or the caller continues
-    await settleAllThenRethrowFirstAsync(invalidationCallbacks);
 
+    let firstFailure: { error: unknown } | undefined;
+    try {
+      // Wait for every invalidation callback to settle before running post-commit callbacks or
+      // rejecting so no sibling invalidation or DataLoader cleanup stays in flight
+      await settleAllThenRethrowFirstAsync(invalidationCallbacks);
+    } catch (e) {
+      firstFailure = { error: e };
+    }
+
+    // Run regular post-commit callbacks even when cache invalidation fails, since the database
+    // transaction has already committed and side effects like afterCommit triggers still apply
     const callbacks = [...this.postCommitCallbacks];
     this.postCommitCallbacks.length = 0;
-    await Promise.all(callbacks.map((callback) => callback()));
+    try {
+      await settleAllThenRethrowFirstAsync(callbacks);
+    } catch (e) {
+      firstFailure ??= { error: e };
+    }
+
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
   }
 
   override isInTransaction(): this is EntityTransactionalQueryContext {
