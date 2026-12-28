@@ -204,4 +204,82 @@ describe(GenericSecondaryEntityCache, () => {
     expect(results2.get(loadParams)).toBe(null);
     expect(secondaryCacheLoader.databaseLoadCount).toEqual(1);
   });
+
+  it('keeps results matched when the caller mutates loadParamsArray while loading', async () => {
+    const makeFields = (intField: number): TestFields => ({
+      customIdField: `id-${intField}`,
+      testIndexedField: `unique-${intField}`,
+      stringField: 'hello',
+      intField,
+      dateField: new Date(),
+      nullableField: null,
+    });
+    const fieldsA = makeFields(1);
+    const fieldsB = makeFields(2);
+    const paramsA = { intValue: 1 };
+    const paramsB = { intValue: 2 };
+    const params = [paramsA, paramsB];
+
+    let resolveLoad!: (value: ReadonlyMap<string, CacheLoadResult<TestFields>>) => void;
+    class DeferredCacher extends TestGenericCacher {
+      public override loadManyAsync(): Promise<ReadonlyMap<string, CacheLoadResult<TestFields>>> {
+        return new Promise((resolve) => {
+          resolveLoad = resolve;
+        });
+      }
+    }
+
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(new DeferredCacher(), (p) => `intValue.${p.intValue}`);
+
+    const resultPromise = secondaryEntityCache.loadManyThroughAsync(params, async () => new Map());
+    params.reverse();
+    resolveLoad(
+      new Map([
+        ['intValue.1', { status: CacheStatus.HIT, item: fieldsA }],
+        ['intValue.2', { status: CacheStatus.HIT, item: fieldsB }],
+      ]),
+    );
+
+    const results = await resultPromise;
+    expect(results.get(paramsA)).toBe(fieldsA);
+    expect(results.get(paramsB)).toBe(fieldsB);
+  });
+
+  it('rejects an unexpected cache key even when cacheLoadResults matches the requested count', async () => {
+    const fieldsA: TestFields = {
+      customIdField: 'id-1',
+      testIndexedField: 'unique-1',
+      stringField: 'hello',
+      intField: 1,
+      dateField: new Date(),
+      nullableField: null,
+    };
+    class ExtraKeyCacher extends TestGenericCacher {
+      public override async loadManyAsync(): Promise<
+        ReadonlyMap<string, CacheLoadResult<TestFields>>
+      > {
+        return new Map([
+          ['intValue.1', { status: CacheStatus.HIT, item: fieldsA }],
+          ['unexpected', { status: CacheStatus.HIT, item: fieldsA }],
+        ]);
+      }
+    }
+
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(new ExtraKeyCacher(), (p) => `intValue.${p.intValue}`);
+
+    await expect(
+      secondaryEntityCache.loadManyThroughAsync(
+        [{ intValue: 1 }, { intValue: 1 }],
+        async () => new Map(),
+      ),
+    ).rejects.toThrow('load params should be in cache key map');
+  });
 });
