@@ -1,6 +1,7 @@
 import assert from 'assert';
 
 import type { EntityQueryContextProvider } from './EntityQueryContextProvider.ts';
+import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 
 export type PostCommitCallback = (...args: any) => Promise<any>;
 export type PreCommitCallback = (
@@ -245,7 +246,9 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   public async runPostCommitCallbacksAsync(): Promise<void> {
     const invalidationCallbacks = [...this.postCommitInvalidationCallbacks];
     this.postCommitInvalidationCallbacks.length = 0;
-    await Promise.all(invalidationCallbacks.map((callback) => callback()));
+    // Wait for every invalidation callback to settle before rejecting so no sibling invalidation
+    // or DataLoader cleanup is still in flight when transaction cleanup runs or the caller continues
+    await settleAllThenRethrowFirstAsync(invalidationCallbacks);
 
     const callbacks = [...this.postCommitCallbacks];
     this.postCommitCallbacks.length = 0;

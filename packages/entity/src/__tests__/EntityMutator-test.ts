@@ -1,5 +1,5 @@
 import { enforceAsyncResult } from '@expo/results';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import {
   anyOfClass,
   anything,
@@ -1776,5 +1776,49 @@ describe(EntityMutatorFactory, () => {
       ),
     ).once();
     verify(spiedMetricsAdapter.logMutatorMutationEvent(anything())).thrice();
+  });
+
+  it('preserves cache invalidation errors and surfaces transactional cleanup errors in invalidateOnCommit', async () => {
+    const viewerContext = mock<ViewerContext>();
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const { entityMutatorFactory, entityLoaderFactory } = createEntityMutatorFactory([]);
+    const invalidationUtils = entityLoaderFactory.invalidationUtils();
+    jest.spyOn(entityLoaderFactory, 'invalidationUtils').mockReturnValue(invalidationUtils);
+
+    const cacheError = new Error('cache invalidation failed');
+    const txCleanupError = new Error('transactional cleanup failed');
+
+    const cacheSpy = jest
+      .spyOn(invalidationUtils, 'invalidateFieldsAsync')
+      .mockImplementationOnce(async () => {
+        throw cacheError;
+      });
+    let txCalls = 0;
+    const txSpy = jest
+      .spyOn(invalidationUtils, 'invalidateFieldsForTransaction')
+      .mockImplementation(() => {
+        txCalls += 1;
+        if (txCalls === 2) {
+          throw txCleanupError;
+        }
+      });
+
+    await expect(
+      entityMutatorFactory
+        .forCreate(viewerContext, queryContext)
+        .setField('stringField', 'a')
+        .createAsync(),
+    ).rejects.toBe(cacheError);
+    expect(txSpy).toHaveBeenCalledTimes(2);
+
+    cacheSpy.mockImplementationOnce(async () => {});
+    txCalls = 0;
+    await expect(
+      entityMutatorFactory
+        .forCreate(viewerContext, queryContext)
+        .setField('stringField', 'b')
+        .createAsync(),
+    ).rejects.toBe(txCleanupError);
+    expect(txSpy).toHaveBeenCalledTimes(4);
   });
 });

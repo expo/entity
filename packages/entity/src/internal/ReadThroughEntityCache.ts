@@ -2,7 +2,11 @@ import invariant from 'invariant';
 
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from './EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from './EntityLoadInterfaces.ts';
 
 /**
  * @internal
@@ -141,21 +145,33 @@ export class ReadThroughEntityCache<
   }
 
   /**
-   * Invalidate the cache for objects cached by (key, value).
+   * Invalidate the cache for objects cached by each cacheable `(key, value)` pair.
    *
-   * @param key - load key to be invalidated
-   * @param values - load values to be invalidated for key
+   * @param pairs - key-value pairs to be invalidated
    */
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    // no-op when cache by key not supported
-    if (!this.isLoadKeyCacheable(key)) {
-      return;
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {
+    const cacheablePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
+    let firstFailure: { error: unknown } | undefined;
+    for (const pair of pairs) {
+      try {
+        if (this.isLoadKeyCacheable(pair[0])) {
+          cacheablePairs.push(pair);
+        }
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
     }
-
-    await this.entityCacheAdapter.invalidateManyAsync(key, values);
+    if (cacheablePairs.length > 0) {
+      try {
+        await this.entityCacheAdapter.invalidateKeyValuePairsAsync(cacheablePairs);
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
+    }
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
   }
 }

@@ -49,6 +49,15 @@ describe(NoCacheStubCacheAdapter, () => {
       );
     });
   });
+
+  describe('invalidateKeyValuePairsAsync', () => {
+    it('is a no-op', async () => {
+      const adapter = new NoCacheStubCacheAdapter<TestFields, 'customIdField'>();
+      await adapter.invalidateKeyValuePairsAsync([
+        [new SingleFieldHolder('stringField'), new SingleFieldValueHolder('huh')],
+      ]);
+    });
+  });
 });
 
 describe(InMemoryFullCacheStubCacheAdapter, () => {
@@ -97,8 +106,8 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.invalidateManyAsync(new SingleFieldHolder('stringField'), [
-      new SingleFieldValueHolder('huh'),
+    await adapter.invalidateKeyValuePairsAsync([
+      [new SingleFieldHolder('stringField'), new SingleFieldValueHolder('huh')],
     ]);
     const result4 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
@@ -121,8 +130,8 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.invalidateManyAsync(new SingleFieldHolder('stringField'), [
-      new SingleFieldValueHolder('huh'),
+    await adapter.invalidateKeyValuePairsAsync([
+      [new SingleFieldHolder('stringField'), new SingleFieldValueHolder('huh')],
     ]);
     const result6 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),

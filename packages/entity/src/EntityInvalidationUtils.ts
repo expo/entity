@@ -3,7 +3,7 @@ import type { EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
 import type { EntityDataManager } from './internal/EntityDataManager.ts';
-import type { LoadPair } from './internal/EntityLoadInterfaces.ts';
+import type { EntityLoadKeyValuePair } from './internal/EntityLoadInterfaces.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 
@@ -26,52 +26,61 @@ export class EntityInvalidationUtils<
 
   private getKeyValuePairsFromObjectFields(
     objectFields: Readonly<TFields>,
-  ): readonly LoadPair<TFields, TIDField, any, any, any>[] {
-    const keys = Object.keys(objectFields) as (keyof TFields)[];
-    const singleFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const fieldName of keys) {
+  ): readonly EntityLoadKeyValuePair<TFields, TIDField>[] {
+    const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
+    for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
       const value = objectFields[fieldName];
       if (value !== undefined && value !== null) {
-        singleFieldKeyValues.push([
+        keyValuePairs.push([
           new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
           new SingleFieldValueHolder(value),
         ]);
       }
     }
 
-    const compositeFieldKeyValues: LoadPair<TFields, TIDField, any, any, any>[] = [];
-    for (const compositeFieldHolder of this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders()) {
+    const compositeFieldHolders =
+      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+    for (const compositeFieldHolder of compositeFieldHolders) {
       const compositeFieldValueHolder =
         compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
       if (compositeFieldValueHolder) {
-        compositeFieldKeyValues.push([compositeFieldHolder, compositeFieldValueHolder]);
+        keyValuePairs.push([compositeFieldHolder, compositeFieldValueHolder]);
       }
     }
 
-    return [...singleFieldKeyValues, ...compositeFieldKeyValues];
+    return keyValuePairs;
   }
 
   /**
-   * Invalidate all caches and local dataloaders for an entity's fields. Exposed primarily for internal use by EntityMutator.
-   * @param objectFields - entity data object to be invalidated
+   * Invalidate all caches and local dataloaders for one or more versions of an entity's fields,
+   * such as those from before and after an update. Exposed primarily for internal use by EntityMutator.
+   * @param objectFieldsVersions - entity data objects to be invalidated
    */
-  public async invalidateFieldsAsync(objectFields: Readonly<TFields>): Promise<void> {
+  public async invalidateFieldsAsync(
+    ...objectFieldsVersions: readonly Readonly<TFields>[]
+  ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      objectFieldsVersions.flatMap((objectFields) =>
+        this.getKeyValuePairsFromObjectFields(objectFields),
+      ),
     );
   }
 
   /**
-   * Invalidate all local dataloaders specific to a transaction for an entity's fields. Exposed primarily for internal use by EntityMutator.
-   * @param objectFields - entity data object to be invalidated
+   * Invalidate all local dataloaders specific to a transaction for one or more versions of an
+   * entity's fields. Exposed primarily for internal use by EntityMutator.
+   * @param queryContext - transactional query context whose tree of dataloaders should be cleared
+   * @param objectFieldsVersions - entity data objects to be invalidated
    */
   public invalidateFieldsForTransaction(
     queryContext: EntityTransactionalQueryContext,
-    objectFields: Readonly<TFields>,
+    ...objectFieldsVersions: readonly Readonly<TFields>[]
   ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
-      this.getKeyValuePairsFromObjectFields(objectFields),
+      objectFieldsVersions.flatMap((objectFields) =>
+        this.getKeyValuePairsFromObjectFields(objectFields),
+      ),
     );
   }
 

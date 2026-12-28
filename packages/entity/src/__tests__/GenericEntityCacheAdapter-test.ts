@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { anything, deepEqual, instance, mock, verify, when } from 'ts-mockito';
 
 import { GenericEntityCacheAdapter } from '../GenericEntityCacheAdapter.ts';
@@ -142,44 +142,77 @@ describe(GenericEntityCacheAdapter, () => {
     });
   });
 
-  describe('invalidateManyAsync', () => {
-    it('invalidates correctly', async () => {
-      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
-      when(
-        mockGenericCacher.makeCacheKeysForInvalidation(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          anything(),
-        ),
-      ).thenCall((fieldHolder, fieldValueHolder) => {
-        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
-      });
+  describe('invalidateKeyValuePairsAsync', () => {
+    const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
 
-      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
-      await cacheAdapter.invalidateManyAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
-        new SingleFieldValueHolder('wat'),
+    function makeGenericCacher(
+      overrides: Partial<IEntityGenericCacher<BlahFields, 'id'>> = {},
+    ): IEntityGenericCacher<BlahFields, 'id'> {
+      return {
+        loadManyAsync: async () => new Map(),
+        cacheManyAsync: jest.fn(async () => {}),
+        cacheDBMissesAsync: jest.fn(async () => {}),
+        invalidateManyAsync: jest.fn(async () => {}),
+        makeCacheKeyForStorage: (_key, value) => `id.${String(value.serialize())}`,
+        makeCacheKeysForInvalidation: (_key, value) => [
+          `v1.id.${String(value.serialize())}`,
+          `v2.id.${String(value.serialize())}`,
+        ],
+        ...overrides,
+      };
+    }
+
+    it('invalidates the deduplicated keys of every pair in one call', async () => {
+      const genericCacher = makeGenericCacher();
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+
+      await cacheAdapter.invalidateKeyValuePairsAsync([
+        [idKey, new SingleFieldValueHolder('wat')],
+        [idKey, new SingleFieldValueHolder('who')],
+        [idKey, new SingleFieldValueHolder('wat')],
       ]);
 
-      verify(mockGenericCacher.invalidateManyAsync(deepEqual(['id.wat']))).once();
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledTimes(1);
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledWith([
+        'v1.id.wat',
+        'v2.id.wat',
+        'v1.id.who',
+        'v2.id.who',
+      ]);
     });
 
-    it('returns when passed empty array of fieldValues', async () => {
-      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
-      when(
-        mockGenericCacher.makeCacheKeysForInvalidation(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          anything(),
-        ),
-      ).thenCall((fieldHolder, fieldValueHolder) => {
-        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
+    it('skips invalidateManyAsync when passed an empty pair list', async () => {
+      const genericCacher = makeGenericCacher();
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+
+      await cacheAdapter.invalidateKeyValuePairsAsync([]);
+
+      expect(genericCacher.invalidateManyAsync).not.toHaveBeenCalled();
+    });
+
+    it('still invalidates valid keys when key generation fails for one pair and preserves the first error', async () => {
+      const genericCacher = makeGenericCacher({
+        makeCacheKeysForInvalidation: (_key, value) => {
+          if (value.serialize() === 'bad') {
+            throw new Error('bad key');
+          }
+          return [`v1.id.${String(value.serialize())}`];
+        },
+        invalidateManyAsync: jest.fn(async () => {
+          throw new Error('cacher failed');
+        }),
       });
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
 
-      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
-      await cacheAdapter.invalidateManyAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        [] as SingleFieldValueHolder<BlahFields, 'id'>[],
-      );
+      await expect(
+        cacheAdapter.invalidateKeyValuePairsAsync([
+          [idKey, new SingleFieldValueHolder('bad')],
+          [idKey, new SingleFieldValueHolder('good')],
+        ]),
+      ).rejects.toThrow('bad key');
 
-      verify(mockGenericCacher.invalidateManyAsync(deepEqual([]))).once();
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledTimes(1);
+      expect(genericCacher.invalidateManyAsync).toHaveBeenCalledWith(['v1.id.good']);
     });
   });
 });

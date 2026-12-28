@@ -61,6 +61,7 @@ export * from './internal/EntityDataManager.ts';
 export * from './internal/EntityFieldTransformationUtils.ts';
 export * from './internal/EntityLoadInterfaces.ts';
 export * from './internal/EntityTableDataCoordinator.ts';
+export * from './internal/promiseUtils.ts';
 export * from './internal/ReadThroughEntityCache.ts';
 export * from './internal/SingleFieldHolder.ts';
 export * from './metrics/EntityMetricsUtils.ts';

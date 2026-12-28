@@ -268,6 +268,34 @@ export abstract class AuthorizationResultBasedBaseMutator<
       triggers.map((trigger) => trigger.executeAsync(this.viewerContext, entity, mutationInfo)),
     );
   }
+
+  /**
+   * Immediately clear transactional DataLoaders for the given entity field versions and schedule
+   * post-commit cache and DataLoader invalidation for when the transaction commits.
+   */
+  protected invalidateOnCommit(
+    queryContext: EntityTransactionalQueryContext,
+    ...objectFieldsVersions: readonly Readonly<TFields>[]
+  ): void {
+    const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
+    queryContext.appendPostCommitInvalidationCallback(async () => {
+      let firstFailure: { error: unknown } | undefined;
+      try {
+        await invalidationUtils.invalidateFieldsAsync(...objectFieldsVersions);
+      } catch (e) {
+        firstFailure = { error: e };
+      }
+      try {
+        invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
+      if (firstFailure) {
+        throw firstFailure.error;
+      }
+    });
+    invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
+  }
 }
 
 /**
@@ -335,7 +363,6 @@ export class AuthorizationResultBasedCreateMutator<
       previousValue: null,
       cascadingDeleteCause: null,
     });
-    const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     const constructionUtils = this.entityLoaderFactory.constructionUtils(
       this.viewerContext,
       queryContext,
@@ -386,12 +413,7 @@ export class AuthorizationResultBasedCreateMutator<
 
     // Invalidate all caches for the new entity so that any previously-negatively-cached loads
     // are removed from the caches.
-    queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(queryContext, insertResult);
-      await invalidationUtils.invalidateFieldsAsync(insertResult);
-    });
-
-    invalidationUtils.invalidateFieldsForTransaction(queryContext, insertResult);
+    this.invalidateOnCommit(queryContext, insertResult);
 
     const unauthorizedEntityAfterInsert = constructionUtils.constructEntity(insertResult);
     const newEntity = await enforceAsyncResult(
@@ -552,7 +574,6 @@ export class AuthorizationResultBasedUpdateMutator<
       previousValue: this.originalEntity,
       cascadingDeleteCause: this.cascadingDeleteCause,
     });
-    const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     const constructionUtils = this.entityLoaderFactory.constructionUtils(
       this.viewerContext,
       queryContext,
@@ -625,23 +646,11 @@ export class AuthorizationResultBasedUpdateMutator<
     // To do this we simply invalidate all of the entity's caches for both the previous version of the entity and the upcoming
     // version of the entity.
 
-    queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(
-        queryContext,
-        this.originalEntity.getAllDatabaseFields(),
-      );
-      invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
-      await Promise.all([
-        invalidationUtils.invalidateFieldsAsync(this.originalEntity.getAllDatabaseFields()),
-        invalidationUtils.invalidateFieldsAsync(this.fieldsForEntity),
-      ]);
-    });
-
-    invalidationUtils.invalidateFieldsForTransaction(
+    this.invalidateOnCommit(
       queryContext,
       this.originalEntity.getAllDatabaseFields(),
+      this.fieldsForEntity,
     );
-    invalidationUtils.invalidateFieldsForTransaction(queryContext, this.fieldsForEntity);
 
     const updatedEntity = await enforceAsyncResult(
       entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
@@ -867,21 +876,9 @@ export class AuthorizationResultBasedDeleteMutator<
       );
     }
 
-    const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
-
     // Invalidate all caches for the entity so that any previously-cached loads
     // are removed from the caches.
-    queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(
-        queryContext,
-        this.entity.getAllDatabaseFields(),
-      );
-      await invalidationUtils.invalidateFieldsAsync(this.entity.getAllDatabaseFields());
-    });
-    invalidationUtils.invalidateFieldsForTransaction(
-      queryContext,
-      this.entity.getAllDatabaseFields(),
-    );
+    this.invalidateOnCommit(queryContext, this.entity.getAllDatabaseFields());
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterDelete,

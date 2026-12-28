@@ -141,14 +141,12 @@ export abstract class LoadValueMap<
 > extends SerializableKeyMap<TSerialized, TLoadValue, V> {}
 
 /**
- * Load pair type for a load key and load value.
+ * Pair of an entity load key and a corresponding load value for that entity,
+ * allowing heterogeneous single and composite field keys in a single collection.
  *
  * @internal
  */
-export type LoadPair<
+export type EntityLoadKeyValuePair<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
-  TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-  TSerializedLoadValue,
-  TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-> = readonly [TLoadKey, TLoadValue];
+> = readonly [key: IEntityLoadKey<TFields, TIDField, any, any>, value: IEntityLoadValue<any>];

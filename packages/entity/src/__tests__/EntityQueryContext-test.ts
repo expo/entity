@@ -144,6 +144,35 @@ describe(EntityQueryContext, () => {
       expect(postCommitNestedInvalidationCallback).toHaveBeenCalledTimes(2);
       expect(postCommitNestedCallback).toHaveBeenCalledTimes(1);
     });
+
+    it('waits for all post-commit invalidations to settle before reporting a failure and skips post-commit callbacks', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+      let completedPendingInvalidation = false;
+      const postCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      await expect(
+        viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            queryContext.appendPostCommitCallback(postCommitCallback);
+            queryContext.appendPostCommitInvalidationCallback(async () => {
+              await new Promise((resolve) => setImmediate(resolve));
+              completedPendingInvalidation = true;
+            });
+            queryContext.appendPostCommitInvalidationCallback(async () => {
+              throw new Error('async invalidation failed');
+            });
+            queryContext.appendPostCommitInvalidationCallback(() => {
+              throw new Error('sync invalidation failed');
+            });
+          },
+        ),
+      ).rejects.toThrow('async invalidation failed');
+
+      expect(completedPendingInvalidation).toBe(true);
+      expect(postCommitCallback).not.toHaveBeenCalled();
+    });
   });
 
   describe('transaction config', () => {

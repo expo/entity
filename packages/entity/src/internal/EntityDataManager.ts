@@ -14,7 +14,11 @@ import {
   IncrementLoadCountEventType,
 } from '../metrics/IEntityMetricsAdapter.ts';
 import { computeIfAbsent } from '../utils/collections/maps.ts';
-import type { IEntityLoadKey, IEntityLoadValue, LoadPair } from './EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from './EntityLoadInterfaces.ts';
 import type { ReadThroughEntityCache } from './ReadThroughEntityCache.ts';
 
 type DataLoaderMap<TFields extends Record<string, any>> = Map<
@@ -48,28 +52,31 @@ export class EntityDataManager<
     private readonly entityClassName: string,
   ) {}
 
+  private static getDataLoaderKey<
+    TFields extends Record<string, any>,
+    TIDField extends keyof TFields,
+  >(key: IEntityLoadKey<TFields, TIDField, any, any>): string {
+    return key.getLoadMethodType() + key.getDataManagerDataLoaderKey();
+  }
+
   private getDataLoaderForLoadKey<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey): DataLoader<TSerializedLoadValue, readonly Readonly<TFields>[]> {
-    return computeIfAbsent(
-      this.dataLoaders,
-      key.getLoadMethodType() + key.getDataManagerDataLoaderKey(),
-      () => {
-        return new DataLoader(
-          async (
-            serializedLoadValues: readonly TSerializedLoadValue[],
-          ): Promise<readonly (readonly TFields[])[]> => {
-            const values = serializedLoadValues.map((serializedLoadValue) =>
-              key.deserializeLoadValue(serializedLoadValue),
-            );
-            const objectMap = await this.loadManyForNonTransactionalDataLoaderAsync(key, values);
-            return values.map((value) => objectMap.get(value) ?? []);
-          },
-        );
-      },
-    );
+    return computeIfAbsent(this.dataLoaders, EntityDataManager.getDataLoaderKey(key), () => {
+      return new DataLoader(
+        async (
+          serializedLoadValues: readonly TSerializedLoadValue[],
+        ): Promise<readonly (readonly TFields[])[]> => {
+          const values = serializedLoadValues.map((serializedLoadValue) =>
+            key.deserializeLoadValue(serializedLoadValue),
+          );
+          const objectMap = await this.loadManyForNonTransactionalDataLoaderAsync(key, values);
+          return values.map((value) => objectMap.get(value) ?? []);
+        },
+      );
+    });
   }
 
   private async loadManyForNonTransactionalDataLoaderAsync<
@@ -124,7 +131,7 @@ export class EntityDataManager<
     );
     return computeIfAbsent(
       dataLoaderMapForTransaction,
-      key.getLoadMethodType() + key.getDataManagerDataLoaderKey(),
+      EntityDataManager.getDataLoaderKey(key),
       () => {
         return new DataLoader(
           async (
@@ -284,23 +291,40 @@ export class EntityDataManager<
     )(this.databaseAdapter.fetchOneWhereAsync(queryContext, key, value));
   }
 
-  private async invalidateOneAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, value: TLoadValue): Promise<void> {
-    await this.entityCache.invalidateManyAsync(key, [value]);
-    this.getDataLoaderForLoadKey(key).clear(key.serializeLoadValue(value));
-  }
-
-  private invalidateOneForTransaction<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(queryContext: EntityTransactionalQueryContext, key: TLoadKey, value: TLoadValue): void {
-    this.getTransactionalDataLoaderForLoadKey(queryContext, key).clear(
-      key.serializeLoadValue(value),
-    );
+  private clearDataLoaders(
+    dataLoaderMaps: readonly DataLoaderMap<TFields>[],
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): void {
+    if (dataLoaderMaps.length === 0) {
+      return;
+    }
+    // Clear only existing loaders since an uncreated loader has no entries. Continue past a
+    // serialization error on one pair so remaining valid loaders are still cleared.
+    let firstFailure: { error: unknown } | undefined;
+    for (const [key, value] of pairs) {
+      const loaderKey = EntityDataManager.getDataLoaderKey(key);
+      let serializedValue: unknown;
+      let hasSerializedValue = false;
+      for (const dataLoaders of dataLoaderMaps) {
+        const dataLoader = dataLoaders.get(loaderKey);
+        if (!dataLoader) {
+          continue;
+        }
+        if (!hasSerializedValue) {
+          try {
+            serializedValue = key.serializeLoadValue(value);
+          } catch (e) {
+            firstFailure ??= { error: e };
+            break;
+          }
+          hasSerializedValue = true;
+        }
+        dataLoader.clear(serializedValue);
+      }
+    }
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
   }
 
   /**
@@ -308,9 +332,27 @@ export class EntityDataManager<
    * @param pairs - key-value pairs to invalidate
    */
   public async invalidateKeyValuePairsAsync(
-    pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): Promise<void> {
-    await Promise.all(pairs.map(([key, value]) => this.invalidateOneAsync(key, value)));
+    let firstFailure: { error: unknown } | undefined;
+    try {
+      await this.entityCache.invalidateKeyValuePairsAsync(pairs);
+    } catch (e) {
+      firstFailure = { error: e };
+    }
+    // Clear after cache invalidation so a loader created and populated during the await is also
+    // cleared, and existing loaders stay clean even if cache invalidation fails, without masking an
+    // earlier cache error
+    if (this.dataLoaders.size > 0) {
+      try {
+        this.clearDataLoaders([this.dataLoaders], pairs);
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
+    }
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
   }
 
   /**
@@ -319,13 +361,13 @@ export class EntityDataManager<
    */
   public invalidateKeyValuePairsForTransaction(
     queryContext: EntityTransactionalQueryContext,
-    pairs: readonly LoadPair<TFields, TIDField, any, any, any>[],
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): void {
     if (queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.DISABLED) {
       return;
     }
 
-    // invalidate all query contexts in transaction tree
+    // Invalidate all query contexts in the transaction tree without instantiating idle loaders
     const outermostTransactionalQueryContext =
       EntityDataManager.getOutermostTransactionalQueryContextIfInNestedTransaction(queryContext);
     const allQueryContextsToInvalidate = [
@@ -334,11 +376,14 @@ export class EntityDataManager<
         outermostTransactionalQueryContext,
       ),
     ];
+    const dataLoaderMaps: DataLoaderMap<TFields>[] = [];
     for (const currentQueryContext of allQueryContextsToInvalidate) {
-      for (const [key, value] of pairs) {
-        this.invalidateOneForTransaction(currentQueryContext, key, value);
+      const dataLoaders = this.transactionalDataLoaders.get(currentQueryContext.transactionId);
+      if (dataLoaders && dataLoaders.size > 0) {
+        dataLoaderMaps.push(dataLoaders);
       }
     }
+    this.clearDataLoaders(dataLoaderMaps, pairs);
   }
 
   /**
