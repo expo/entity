@@ -2,7 +2,11 @@ import invariant from 'invariant';
 
 import type { IEntityCacheAdapter } from './IEntityCacheAdapter.ts';
 import type { IEntityGenericCacher } from './IEntityGenericCacher.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from './internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
 import { mapKeys } from './utils/collections/maps.ts';
 
@@ -63,13 +67,29 @@ export class GenericEntityCacheAdapter<
     );
   }
 
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    await this.genericCacher.invalidateManyAsync(
-      values.flatMap((value) => this.genericCacher.makeCacheKeysForInvalidation(key, value)),
-    );
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {
+    const keys = new Set<string>();
+    let firstFailure: { error: unknown } | undefined;
+    for (const [key, value] of pairs) {
+      try {
+        for (const cacheKey of this.genericCacher.makeCacheKeysForInvalidation(key, value)) {
+          keys.add(cacheKey);
+        }
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
+    }
+    if (keys.size > 0) {
+      try {
+        await this.genericCacher.invalidateManyAsync([...keys]);
+      } catch (e) {
+        firstFailure ??= { error: e };
+      }
+    }
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
   }
 }

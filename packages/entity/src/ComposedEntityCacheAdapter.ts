@@ -1,9 +1,14 @@
 import nullthrows from '@expo/nullthrows';
 
 import type { IEntityCacheAdapter } from './IEntityCacheAdapter.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from './internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
 import { CacheStatus } from './internal/ReadThroughEntityCache.ts';
+import { runEachThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 
 /**
  * A IEntityCacheAdapter that composes other IEntityCacheAdapter instances.
@@ -115,15 +120,15 @@ export class ComposedEntityCacheAdapter<
     }
   }
 
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    // delete from lower layers first
-    for (let i = this.cacheAdapters.length - 1; i >= 0; i--) {
-      const cacheAdapter = nullthrows(this.cacheAdapters[i]);
-      await cacheAdapter.invalidateManyAsync(key, values);
-    }
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {
+    // Invalidate lower layers first so a concurrent read cannot refill a higher layer from a stale
+    // lower one, and continue through higher layers even if a lower layer fails
+    await runEachThenRethrowFirstAsync(
+      [...this.cacheAdapters]
+        .reverse()
+        .map((cacheAdapter) => () => cacheAdapter.invalidateKeyValuePairsAsync(pairs)),
+    );
   }
 }

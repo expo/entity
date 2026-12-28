@@ -2,7 +2,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { anything, instance, mock, verify, when } from 'ts-mockito';
 
 import { EntityConfiguration } from '../../EntityConfiguration.ts';
-import { UUIDField } from '../../EntityFields.ts';
+import { StringField, UUIDField } from '../../EntityFields.ts';
 import type { IEntityCacheAdapter } from '../../IEntityCacheAdapter.ts';
 import {
   deepEqualEntityAware,
@@ -466,18 +466,87 @@ describe(ReadThroughEntityCache, () => {
     });
   });
 
-  describe('invalidateManyAsync', () => {
-    it('calls cache adapter invalidate', async () => {
-      const cacheAdapterMock = mock<IEntityCacheAdapter<BlahFields, 'id'>>();
-      const cacheAdapter = instance(cacheAdapterMock);
-      const entityCache = new ReadThroughEntityCache(makeEntityConfiguration(true), cacheAdapter);
-      await entityCache.invalidateManyAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
-        new SingleFieldValueHolder('wat'),
+  describe('invalidateKeyValuePairsAsync', () => {
+    type PairFields = { id: string; email: string; bio: string };
+    const entityConfiguration = new EntityConfiguration<PairFields, 'id'>({
+      idField: 'id',
+      tableName: 'pairs',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        email: new StringField({ columnName: 'email', cache: true }),
+        bio: new StringField({ columnName: 'bio', cache: false }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const idKey = new SingleFieldHolder<PairFields, 'id', 'id'>('id');
+    const idValue = new SingleFieldValueHolder<PairFields, 'id'>('1');
+    const emailKey = new SingleFieldHolder<PairFields, 'id', 'email'>('email');
+    const emailValue = new SingleFieldValueHolder<PairFields, 'email'>('a@example.com');
+    const bioKey = new SingleFieldHolder<PairFields, 'id', 'bio'>('bio');
+    const bioValue = new SingleFieldValueHolder<PairFields, 'bio'>('text');
+
+    it('invalidates all cacheable pairs in one call and skips non-cacheable pairs', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await entityCache.invalidateKeyValuePairsAsync([
+        [idKey, idValue],
+        [emailKey, emailValue],
+        [bioKey, bioValue],
       ]);
+
+      verify(cacheAdapterMock.invalidateKeyValuePairsAsync(anything())).once();
       verify(
-        cacheAdapterMock.invalidateManyAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          deepEqualEntityAware([new SingleFieldValueHolder('wat')]),
+        cacheAdapterMock.invalidateKeyValuePairsAsync(
+          deepEqualEntityAware([
+            [idKey, idValue],
+            [emailKey, emailValue],
+          ]),
+        ),
+      ).once();
+    });
+
+    it('skips the cache adapter when no pairs are cacheable', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      await entityCache.invalidateKeyValuePairsAsync([[bioKey, bioValue]]);
+
+      verify(cacheAdapterMock.invalidateKeyValuePairsAsync(anything())).never();
+    });
+
+    it('still invalidates valid cacheable pairs when checking another pair throws and preserves the first error', async () => {
+      const cacheAdapterMock = mock<IEntityCacheAdapter<PairFields, 'id'>>();
+      const adapterError = new Error('adapter failed');
+      when(cacheAdapterMock.invalidateKeyValuePairsAsync(anything())).thenReject(adapterError);
+      const entityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        instance(cacheAdapterMock),
+      );
+
+      const checkError = new Error('unrecognized composite key');
+      const throwingKey = new SingleFieldHolder<PairFields, 'id', 'id'>('id');
+      jest.spyOn(throwingKey, 'isCacheable').mockImplementation(() => {
+        throw checkError;
+      });
+
+      await expect(
+        entityCache.invalidateKeyValuePairsAsync([
+          [throwingKey, idValue],
+          [emailKey, emailValue],
+        ]),
+      ).rejects.toBe(checkError);
+
+      verify(
+        cacheAdapterMock.invalidateKeyValuePairsAsync(
+          deepEqualEntityAware([[emailKey, emailValue]]),
         ),
       ).once();
     });

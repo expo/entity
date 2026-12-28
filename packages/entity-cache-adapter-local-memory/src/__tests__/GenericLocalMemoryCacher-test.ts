@@ -126,26 +126,25 @@ describe('Use within GenericEntityCacheAdapter', () => {
     });
   });
 
-  describe('invalidateManyAsync', () => {
+  describe('invalidateKeyValuePairsAsync', () => {
     it('invalidates correctly', async () => {
       const localMemoryCache = createTTLCache<BlahFields>();
 
       const cacheAdapter = new GenericEntityCacheAdapter(
         new GenericLocalMemoryCacher(entityConfiguration, localMemoryCache),
       );
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
       await cacheAdapter.cacheManyAsync(
-        new SingleFieldHolder('id'),
+        idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
       );
-      await cacheAdapter.cacheDBMissesAsync(new SingleFieldHolder('id'), [
-        new SingleFieldValueHolder('test-id-2'),
-      ]);
-      await cacheAdapter.invalidateManyAsync(new SingleFieldHolder('id'), [
-        new SingleFieldValueHolder('test-id-1'),
-        new SingleFieldValueHolder('test-id-2'),
+      await cacheAdapter.cacheDBMissesAsync(idKey, [new SingleFieldValueHolder('test-id-2')]);
+      await cacheAdapter.invalidateKeyValuePairsAsync([
+        [idKey, new SingleFieldValueHolder('test-id-1')],
+        [idKey, new SingleFieldValueHolder('test-id-2')],
       ]);
 
-      const results = await cacheAdapter.loadManyAsync(new SingleFieldHolder('id'), [
+      const results = await cacheAdapter.loadManyAsync(idKey, [
         new SingleFieldValueHolder('test-id-1'),
         new SingleFieldValueHolder('test-id-2'),
       ]);
@@ -157,14 +156,11 @@ describe('Use within GenericEntityCacheAdapter', () => {
       });
     });
 
-    it('returns when passed empty array of values', async () => {
+    it('returns when passed empty array of pairs', async () => {
       const cacheAdapter = new GenericEntityCacheAdapter(
         new GenericLocalMemoryCacher(entityConfiguration, createTTLCache<BlahFields>()),
       );
-      await cacheAdapter.invalidateManyAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        [] as SingleFieldValueHolder<BlahFields, 'id'>[],
-      );
+      await cacheAdapter.invalidateKeyValuePairsAsync([]);
     });
   });
 });

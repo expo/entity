@@ -3,7 +3,11 @@ import invariant from 'invariant';
 import type { EntityConfiguration } from '../../EntityConfiguration.ts';
 import type { IEntityCacheAdapter } from '../../IEntityCacheAdapter.ts';
 import type { IEntityCacheAdapterProvider } from '../../IEntityCacheAdapterProvider.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from '../../internal/EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from '../../internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from '../../internal/ReadThroughEntityCache.ts';
 import { CacheStatus } from '../../internal/ReadThroughEntityCache.ts';
 
@@ -47,11 +51,9 @@ export class NoCacheStubCacheAdapter<
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(_key: TLoadKey, _values: readonly TLoadValue[]): Promise<void> {}
 
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(_key: TLoadKey, _values: readonly TLoadValue[]): Promise<void> {}
+  public async invalidateKeyValuePairsAsync(
+    _pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {}
 }
 
 // Sentinel value we store in the in-memory cache to negatively cache a database miss.
@@ -135,15 +137,13 @@ export class InMemoryFullCacheStubCacheAdapter<
     });
   }
 
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    values.forEach((value) => {
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {
+    for (const [key, value] of pairs) {
       const cacheKey = this.createCacheKey(key, value);
       this.cache.delete(cacheKey);
-    });
+    }
   }
 
   private createCacheKey<

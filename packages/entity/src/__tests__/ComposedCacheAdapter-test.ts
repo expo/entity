@@ -4,9 +4,13 @@ import { ComposedEntityCacheAdapter } from '../ComposedEntityCacheAdapter.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { UUIDField } from '../EntityFields.ts';
 import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
-import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from '../internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from '../internal/ReadThroughEntityCache.ts';
-import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
+import { CacheStatus, ReadThroughEntityCache } from '../internal/ReadThroughEntityCache.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from '../internal/SingleFieldHolder.ts';
 
 type BlahFields = {
@@ -92,12 +96,10 @@ class TestLocalCacheAdapter<
     }
   }
 
-  public async invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    for (const value of values) {
+  public async invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
+  ): Promise<void> {
+    for (const [key, value] of pairs) {
       const cacheKey = this.makeCacheKey(key, value);
       this.cache.delete(cacheKey);
     }
@@ -142,6 +144,30 @@ function makeTestCacheAdapters(): {
     fallbackCache,
     fallbackCacheAdapter,
     cacheAdapter,
+  };
+}
+
+/**
+ * Makes an adapter that has every method, whichever ones it opts in to, and records the calls that it receives.
+ */
+function makeRecordingCacheAdapter(
+  name: string,
+  calls: string[],
+  overrides: Partial<IEntityCacheAdapter<BlahFields, 'id'>> = {},
+): IEntityCacheAdapter<BlahFields, 'id'> {
+  const record = (method: string) => async (): Promise<void> => {
+    calls.push(`${name} ${method}`);
+  };
+  return {
+    loadManyAsync: async (key, values) => {
+      const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+      values.forEach((value) => results.set(value, { status: CacheStatus.MISS }));
+      return results;
+    },
+    cacheManyAsync: record('cacheMany'),
+    cacheDBMissesAsync: record('cacheDBMisses'),
+    invalidateKeyValuePairsAsync: record('invalidateKeyValuePairs'),
+    ...overrides,
   };
 }
 
@@ -398,41 +424,106 @@ describe(ComposedEntityCacheAdapter, () => {
         [new SingleFieldValueHolder('test-id-2')],
       );
 
-      await cacheAdapter.invalidateManyAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
-        new SingleFieldValueHolder('test-id-1'),
-        new SingleFieldValueHolder('test-id-2'),
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      await cacheAdapter.invalidateKeyValuePairsAsync([
+        [idKey, new SingleFieldValueHolder('test-id-1')],
+        [idKey, new SingleFieldValueHolder('test-id-2')],
       ]);
 
       const primaryLocalMemoryCacheKey1 = primaryCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
+        idKey,
         new SingleFieldValueHolder('test-id-1'),
       );
       expect(primaryCache.get(primaryLocalMemoryCacheKey1)).toBe(undefined);
       const primaryLocalMemoryCacheKey2 = primaryCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
+        idKey,
+        new SingleFieldValueHolder('test-id-2'),
       );
       expect(primaryCache.get(primaryLocalMemoryCacheKey2)).toBe(undefined);
 
       const fallbackLocalMemoryCacheKey1 = fallbackCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
+        idKey,
         new SingleFieldValueHolder('test-id-1'),
       );
       expect(fallbackCache.get(fallbackLocalMemoryCacheKey1)).toBe(undefined);
       const fallbackLocalMemoryCacheKey2 = fallbackCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
+        idKey,
+        new SingleFieldValueHolder('test-id-2'),
       );
       expect(fallbackCache.get(fallbackLocalMemoryCacheKey2)).toBe(undefined);
     });
 
-    it('returns when passed empty array of fieldValues', async () => {
+    it('returns when passed an empty pair list', async () => {
       const { cacheAdapter } = makeTestCacheAdapters();
 
-      await cacheAdapter.invalidateManyAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        [] as readonly SingleFieldValueHolder<BlahFields, 'id'>[],
+      await cacheAdapter.invalidateKeyValuePairsAsync([]);
+    });
+
+    it('invalidates lower layers first, continues past failures, and works for subclasses', async () => {
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      const valueA = new SingleFieldValueHolder<BlahFields, 'id'>('a');
+      const valueB = new SingleFieldValueHolder<BlahFields, 'id'>('b');
+
+      class SubclassedCacheAdapter extends ComposedEntityCacheAdapter<BlahFields, 'id'> {}
+
+      const calls: string[] = [];
+      let resolveFallback!: () => void;
+      const cacheAdapter = new SubclassedCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('fallback', calls, {
+          invalidateKeyValuePairsAsync: async () => {
+            calls.push('fallback start');
+            await new Promise<void>((resolve) => {
+              resolveFallback = resolve;
+            });
+            calls.push('fallback end');
+          },
+        }),
+      ]);
+      const entityCache = new ReadThroughEntityCache(entityConfiguration, cacheAdapter);
+
+      const invalidationPromise = entityCache.invalidateKeyValuePairsAsync([
+        [idKey, valueA],
+        [idKey, valueB],
+      ]);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(calls).toEqual(['fallback start']);
+
+      resolveFallback();
+      await invalidationPromise;
+
+      expect(calls).toEqual(['fallback start', 'fallback end', 'primary invalidateKeyValuePairs']);
+
+      calls.length = 0;
+      const lowestLayerError = new Error('lowest layer failed');
+      const failingCacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('middle', calls, {
+          invalidateKeyValuePairsAsync: async () => {
+            calls.push('middle invalidateKeyValuePairs');
+            throw new Error('middle layer failed');
+          },
+        }),
+        makeRecordingCacheAdapter('lowest', calls, {
+          invalidateKeyValuePairsAsync: async () => {
+            calls.push('lowest invalidateKeyValuePairs');
+            throw lowestLayerError;
+          },
+        }),
+      ]);
+      const failingEntityCache = new ReadThroughEntityCache(
+        entityConfiguration,
+        failingCacheAdapter,
       );
+
+      await expect(failingEntityCache.invalidateKeyValuePairsAsync([[idKey, valueA]])).rejects.toBe(
+        lowestLayerError,
+      );
+      expect(calls).toEqual([
+        'lowest invalidateKeyValuePairs',
+        'middle invalidateKeyValuePairs',
+        'primary invalidateKeyValuePairs',
+      ]);
     });
   });
 });

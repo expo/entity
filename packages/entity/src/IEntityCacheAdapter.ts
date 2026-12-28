@@ -1,6 +1,10 @@
 /* c8 ignore start - interface only */
 
-import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
+import type {
+  EntityLoadKeyValuePair,
+  IEntityLoadKey,
+  IEntityLoadValue,
+} from './internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
 
 /**
@@ -56,17 +60,12 @@ export interface IEntityCacheAdapter<
   ): Promise<void>;
 
   /**
-   * Invalidate the cache for objects cached by (key, value).
-   * @param key - load key to invalidate
-   * @param values - load values to be invalidated for the key
+   * Invalidate the cache for objects cached by each `(key, value)` pair.
+   * Pairs may repeat and may span different load keys.
+   * @param pairs - key-value pairs to invalidate
    */
-  invalidateManyAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(
-    key: TLoadKey,
-    values: readonly TLoadValue[],
+  invalidateKeyValuePairsAsync(
+    pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): Promise<void>;
 }
 
