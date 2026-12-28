@@ -849,6 +849,57 @@ describe(EntityDataManager, () => {
     expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
   });
 
+  it('does not recreate transactional dataloader entries for ended nested transactions after transient invalidation failure', async () => {
+    const objects = getObjects();
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      objects,
+    );
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+    const entityDataManager = createEntityDataManagerWithoutCache(databaseAdapter);
+    const provider = new StubQueryContextProvider();
+    const objectInQuestion = objects.get(testEntityConfiguration.tableName)![1]!;
+    const idPair: [
+      SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>,
+      SingleFieldValueHolder<TestFields, 'customIdField'>,
+    ] = [
+      new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>('customIdField'),
+      new SingleFieldValueHolder(objectInQuestion['customIdField']),
+    ];
+
+    let attempts = 0;
+    await provider.runInTransactionAsync(async (outerQueryContext) => {
+      await entityDataManager.loadManyEqualingAsync(outerQueryContext, idPair[0], [idPair[1]]);
+
+      await expect(
+        outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+          await entityDataManager.loadManyEqualingAsync(innerQueryContext, idPair[0], [idPair[1]]);
+          innerQueryContext.appendPostCommitInvalidationCallback(async () => {
+            attempts += 1;
+            try {
+              if (attempts === 1) {
+                throw new Error('transient nested invalidation error');
+              }
+            } finally {
+              entityDataManager.invalidateKeyValuePairsForTransaction(innerQueryContext, [idPair]);
+            }
+          });
+        }),
+      ).rejects.toThrow('transient nested invalidation error');
+
+      expect(attempts).toBe(1);
+      expect(Array.from(entityDataManager['transactionalDataLoaders'].keys())).toEqual([
+        outerQueryContext.transactionId,
+      ]);
+    });
+
+    expect(attempts).toBe(2);
+    expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
+  });
+
   it('does not load from cache when in transaction', async () => {
     const objects = getObjects();
     const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(

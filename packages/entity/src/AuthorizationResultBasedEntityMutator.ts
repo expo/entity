@@ -235,11 +235,20 @@ export abstract class AuthorizationResultBasedBaseMutator<
     if (!triggers) {
       return;
     }
-    await Promise.all(
-      triggers.map((trigger) =>
-        trigger.executeAsync(this.viewerContext, queryContext, entity, mutationInfo),
-      ),
-    );
+    // Wait for the triggers in this group to settle before propagating a failure
+    const started: Promise<void>[] = [];
+    try {
+      for (const trigger of triggers) {
+        started.push(trigger.executeAsync(this.viewerContext, queryContext, entity, mutationInfo));
+      }
+    } catch (e) {
+      started.push(Promise.reject(e));
+    }
+    const results = await Promise.allSettled(started);
+    const firstRejection = results.find((result) => result.status === 'rejected');
+    if (firstRejection) {
+      throw firstRejection.reason;
+    }
   }
 
   protected async executeNonTransactionalMutationTriggersAsync(
