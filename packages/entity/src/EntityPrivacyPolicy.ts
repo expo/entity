@@ -31,12 +31,12 @@ export type EntityPrivacyPolicyEvaluationContext<
    * of the entity before the update. Note that this doesn't only apply to UPDATE authorization actions though:
    * when an entity is updated it is re-LOADed after the update completes.
    */
-  previousValue: TEntity | null;
+  readonly previousValue: TEntity | null;
   /**
    * When this privacy policy is being evaluated as a result of a cascading deletion, this will be populated
    * with information on the cascading delete.
    */
-  cascadingDeleteCause: EntityCascadingDeletionInfo | null;
+  readonly cascadingDeleteCause: EntityCascadingDeletionInfo | null;
 };
 
 export type EntityPrivacyPolicyRuleEvaluationContext<
@@ -55,7 +55,7 @@ export type EntityPrivacyPolicyRuleEvaluationContext<
   /**
    * The CRUD action for which the privacy policy rule is being evaluated.
    */
-  action: EntityAuthorizationAction;
+  readonly action: EntityAuthorizationAction;
 };
 
 /**
@@ -87,11 +87,11 @@ export type EntityPrivacyPolicyEvaluator<
   TSelectedFields extends keyof TFields = keyof TFields,
 > =
   | {
-      mode: EntityPrivacyPolicyEvaluationMode.ENFORCE;
+      readonly mode: EntityPrivacyPolicyEvaluationMode.ENFORCE;
     }
   | {
-      mode: EntityPrivacyPolicyEvaluationMode.DRY_RUN;
-      denyHandler: (
+      readonly mode: EntityPrivacyPolicyEvaluationMode.DRY_RUN;
+      readonly denyHandler: (
         error: EntityNotAuthorizedError<
           TFields,
           TIDField,
@@ -102,8 +102,8 @@ export type EntityPrivacyPolicyEvaluator<
       ) => void;
     }
   | {
-      mode: EntityPrivacyPolicyEvaluationMode.ENFORCE_AND_LOG;
-      denyHandler: (
+      readonly mode: EntityPrivacyPolicyEvaluationMode.ENFORCE_AND_LOG;
+      readonly denyHandler: (
         error: EntityNotAuthorizedError<
           TFields,
           TIDField,

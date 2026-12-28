@@ -16,7 +16,7 @@ export interface EntityMutationValidatorConfiguration<
   /**
    * Validator set that runs within the transaction but before the entity is created.
    */
-  beforeCreateAndUpdate?: EntityMutationValidator<
+  readonly beforeCreateAndUpdate?: readonly EntityMutationValidator<
     TFields,
     TIDField,
     TViewerContext,
@@ -29,7 +29,7 @@ export interface EntityMutationValidatorConfiguration<
    * to maintain constraints not expressable via other means, like checking that this entity is not referenced
    * by other entities (in a non-foreign-key-manner) before proceeding with deletion.
    */
-  beforeDelete?: EntityMutationValidator<
+  readonly beforeDelete?: readonly EntityMutationValidator<
     TFields,
     TIDField,
     TViewerContext,

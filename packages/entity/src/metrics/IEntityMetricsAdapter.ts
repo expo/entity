@@ -51,27 +51,27 @@ export interface EntityMetricsLoadEvent {
   /**
    * EntityMetricsLoadType for this load.
    */
-  type: EntityMetricsLoadType;
+  readonly type: EntityMetricsLoadType;
 
   /**
    * Whether this load is within a transaction.
    */
-  isInTransaction: boolean;
+  readonly isInTransaction: boolean;
 
   /**
    * Class name of the Entity being loaded.
    */
-  entityClassName: string;
+  readonly entityClassName: string;
 
   /**
    * Total duration of this load, including fetch and construction of entities.
    */
-  duration: number;
+  readonly duration: number;
 
   /**
    * Number of entities returned for this load.
    */
-  count: number;
+  readonly count: number;
 }
 
 /**
@@ -82,27 +82,27 @@ export interface EntityMetricsCountEvent {
   /**
    * EntityMetricsCountType for this count.
    */
-  type: EntityMetricsCountType;
+  readonly type: EntityMetricsCountType;
 
   /**
    * Whether this count is within a transaction.
    */
-  isInTransaction: boolean;
+  readonly isInTransaction: boolean;
 
   /**
    * Class name of the Entity being counted.
    */
-  entityClassName: string;
+  readonly entityClassName: string;
 
   /**
    * Total duration of this count query.
    */
-  duration: number;
+  readonly duration: number;
 
   /**
    * The number returned by the count query. No entities are loaded for a count.
    */
-  count: number;
+  readonly count: number;
 }
 
 /**
@@ -118,22 +118,22 @@ export interface EntityMetricsMutationEvent {
   /**
    * EntityMetricsMutationType for this mutation.
    */
-  type: EntityMetricsMutationType;
+  readonly type: EntityMetricsMutationType;
 
   /**
    * Whether this mutation is within a transaction.
    */
-  isInTransaction: boolean;
+  readonly isInTransaction: boolean;
 
   /**
    * Class name of the Entity being mutated.
    */
-  entityClassName: string;
+  readonly entityClassName: string;
 
   /**
    * Total duration of this mutation.
    */
-  duration: number;
+  readonly duration: number;
 }
 
 /**
@@ -164,27 +164,27 @@ export interface IncrementLoadCountEvent {
   /**
    * Type of this event.
    */
-  type: IncrementLoadCountEventType;
+  readonly type: IncrementLoadCountEventType;
 
   /**
    * Whether this load is within a transaction.
    */
-  isInTransaction: boolean;
+  readonly isInTransaction: boolean;
 
   /**
    * Load method type for this event.
    */
-  loadType: EntityLoadMethodType;
+  readonly loadType: EntityLoadMethodType;
 
   /**
    * Number of field values being loaded for this call.
    */
-  fieldValueCount: number;
+  readonly fieldValueCount: number;
 
   /**
    * Class name of the Entity being loaded.
    */
-  entityClassName: string;
+  readonly entityClassName: string;
 }
 
 export enum EntityMetricsAuthorizationResult {
@@ -199,22 +199,22 @@ export interface EntityMetricsAuthorizationEvent {
   /**
    * Class name of the Entity being authorized.
    */
-  entityClassName: string;
+  readonly entityClassName: string;
 
   /**
    * The action being authorized.
    */
-  action: EntityAuthorizationAction;
+  readonly action: EntityAuthorizationAction;
 
   /**
    * The result of the authorization.
    */
-  evaluationResult: EntityMetricsAuthorizationResult;
+  readonly evaluationResult: EntityMetricsAuthorizationResult;
 
   /**
    * The evaluation mode of the privacy policy.
    */
-  privacyPolicyEvaluationMode: EntityPrivacyPolicyEvaluationMode;
+  readonly privacyPolicyEvaluationMode: EntityPrivacyPolicyEvaluationMode;
 }
 
 /**

@@ -22,14 +22,14 @@ export enum CacheStatus {
  */
 export type CacheLoadResult<TFields extends Record<string, any>> =
   | {
-      status: CacheStatus.HIT;
-      item: Readonly<TFields>;
+      readonly status: CacheStatus.HIT;
+      readonly item: Readonly<TFields>;
     }
   | {
-      status: CacheStatus.MISS;
+      readonly status: CacheStatus.MISS;
     }
   | {
-      status: CacheStatus.NEGATIVE;
+      readonly status: CacheStatus.NEGATIVE;
     };
 
 /**

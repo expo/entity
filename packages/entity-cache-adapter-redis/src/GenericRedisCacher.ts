@@ -59,24 +59,24 @@ export type GenericRedisCacheInvalidationConfig =
       /**
        * Invalidation strategy for the cache.
        */
-      invalidationStrategy: RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION;
+      readonly invalidationStrategy: RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION;
     }
   | {
       /**
        * Invalidation strategy for the cache.
        */
-      invalidationStrategy: RedisCacheInvalidationStrategy.SURROUNDING_CACHE_KEY_VERSIONS;
+      readonly invalidationStrategy: RedisCacheInvalidationStrategy.SURROUNDING_CACHE_KEY_VERSIONS;
     }
   | {
       /**
        * Invalidation strategy for the cache.
        */
-      invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM;
+      readonly invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM;
 
       /**
        * Function that takes the current cache key version and returns the cache key versions to invalidate.
        */
-      cacheKeyVersionsToInvalidateFn: (cacheKeyVersion: number) => readonly number[];
+      readonly cacheKeyVersionsToInvalidateFn: (cacheKeyVersion: number) => readonly number[];
     };
 
 function validateGenericRedisCacheContext(context: GenericRedisCacheContext): void {
@@ -104,7 +104,7 @@ export interface GenericRedisCacheContext {
   /**
    * Instance of ioredis.Redis
    */
-  redisClient: IRedis;
+  readonly redisClient: IRedis;
 
   /**
    * Delimiter used to join the parts of a Redis cache key (cache key prefix,
@@ -115,30 +115,30 @@ export interface GenericRedisCacheContext {
    * what the parts contain. This prevents a value that happens to contain the
    * delimiter from colliding with a different (key, value) pair.
    */
-  cacheKeyDelimiter: string;
+  readonly cacheKeyDelimiter: string;
 
   /**
    * Prefix prepended to all entity cache keys. Useful for adding a short, human-readable
    * distintion for entity keys, e.g. `ent-`
    */
-  cacheKeyPrefix: string;
+  readonly cacheKeyPrefix: string;
 
   /**
    * TTL for caching database hits. Successive entity loads within this TTL
    * will be read from cache (unless invalidated).
    */
-  ttlSecondsPositive: number;
+  readonly ttlSecondsPositive: number;
 
   /**
    * TTL for negatively caching database misses. Successive entity loads within
    * this TTL will be assumed not present in the database (unless invalidated).
    */
-  ttlSecondsNegative: number;
+  readonly ttlSecondsNegative: number;
 
   /**
    * Configuration for cache invalidation strategy.
    */
-  invalidationConfig: GenericRedisCacheInvalidationConfig;
+  readonly invalidationConfig: GenericRedisCacheInvalidationConfig;
 }
 
 export class GenericRedisCacher<

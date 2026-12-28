@@ -16,7 +16,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but before the entity is created in the database.
    */
-  beforeCreate?: EntityMutationTrigger<
+  readonly beforeCreate?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -26,7 +26,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but after the entity is created in the database and cache is invalidated.
    */
-  afterCreate?: EntityMutationTrigger<
+  readonly afterCreate?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -37,7 +37,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but before the entity is updated in the database.
    */
-  beforeUpdate?: EntityMutationTrigger<
+  readonly beforeUpdate?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -47,7 +47,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but after the entity is updated in the database and cache is invalidated.
    */
-  afterUpdate?: EntityMutationTrigger<
+  readonly afterUpdate?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -58,7 +58,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but before the entity is deleted from the database.
    */
-  beforeDelete?: EntityMutationTrigger<
+  readonly beforeDelete?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -68,7 +68,7 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but after the entity is deleted from the database and cache is invalidated.
    */
-  afterDelete?: EntityMutationTrigger<
+  readonly afterDelete?: readonly EntityMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,
@@ -79,19 +79,31 @@ export interface EntityMutationTriggerConfiguration<
   /**
    * Trigger set that runs within the transaction but before the entity is created, updated, or deleted.
    */
-  beforeAll?: EntityMutationTrigger<TFields, TIDField, TViewerContext, TEntity, TSelectedFields>[];
+  readonly beforeAll?: readonly EntityMutationTrigger<
+    TFields,
+    TIDField,
+    TViewerContext,
+    TEntity,
+    TSelectedFields
+  >[];
   /**
    * Trigger set that runs within the transaction but after the entity is created in, updated in, or deleted from
    * the database and the cache is invalidated.
    */
-  afterAll?: EntityMutationTrigger<TFields, TIDField, TViewerContext, TEntity, TSelectedFields>[];
+  readonly afterAll?: readonly EntityMutationTrigger<
+    TFields,
+    TIDField,
+    TViewerContext,
+    TEntity,
+    TSelectedFields
+  >[];
 
   /**
    * Trigger set that runs after committing the mutation transaction. If the call to the mutation is wrapped in a transaction, these
    * run after the wrapping transaction commits. They still run if outermost post-commit cache invalidation fails, in which case
    * cache reads inside the trigger may observe stale entries.
    */
-  afterCommit?: EntityNonTransactionalMutationTrigger<
+  readonly afterCommit?: readonly EntityNonTransactionalMutationTrigger<
     TFields,
     TIDField,
     TViewerContext,

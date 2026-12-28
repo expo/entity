@@ -34,8 +34,8 @@ export type CacheAdapterFlavor = string;
  * for providing query contexts.
  */
 export interface DatabaseAdapterFlavorDefinition {
-  adapterProvider: IEntityDatabaseAdapterProvider;
-  queryContextProvider: EntityQueryContextProvider;
+  readonly adapterProvider: IEntityDatabaseAdapterProvider;
+  readonly queryContextProvider: EntityQueryContextProvider;
 }
 
 /**
@@ -43,7 +43,7 @@ export interface DatabaseAdapterFlavorDefinition {
  * specified adapter for caching.
  */
 export interface CacheAdapterFlavorDefinition {
-  cacheAdapterProvider: IEntityCacheAdapterProvider;
+  readonly cacheAdapterProvider: IEntityCacheAdapterProvider;
 }
 
 /**
@@ -113,7 +113,7 @@ export interface EntityCompanionDefinition<
    * For use when multiple types of entities are backed by a single table (EntityConfiguration) yet
    * only expose a subset of the fields.
    */
-  readonly entitySelectedFields?: TSelectedFields[];
+  readonly entitySelectedFields?: readonly TSelectedFields[];
 }
 
 /**

@@ -4,6 +4,7 @@ import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { RESERVED_ENTITY_COUNT_QUERY_ALIAS } from '../EntityDatabaseAdapter.ts';
 import { StringField, UUIDField } from '../EntityFields.ts';
 import { CompositeFieldHolder } from '../internal/CompositeFieldHolder.ts';
+import { TestEntity } from '../utils/__testfixtures__/TestEntity.ts';
 
 describe(EntityConfiguration, () => {
   describe('when valid', () => {
@@ -120,6 +121,33 @@ describe(EntityConfiguration, () => {
             compositeFieldDefinitions: [{ compositeField: ['id'], cache: true }],
           }),
       ).toThrow('Composite field must have at least two sub-fields');
+    });
+
+    it('accepts readonly arrays for inboundEdges and compositeFieldDefinitions', () => {
+      const inboundEdges = [TestEntity] as const;
+      const compositeFieldDefinitions = [
+        { compositeField: ['id', 'cacheable'] as const, cache: true },
+      ] as const;
+      const configuration = new EntityConfiguration<BlahT, 'id'>({
+        idField: 'id',
+        tableName: 'blah_table',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: false }),
+          cacheable: new StringField({ columnName: 'cacheable', cache: true }),
+          uniqueButNotCacheable: new StringField({
+            columnName: 'unique_but_not_cacheable',
+          }),
+        },
+        inboundEdges,
+        compositeFieldDefinitions,
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+
+      expect(configuration.inboundEdges).toEqual([TestEntity]);
+      expect(
+        configuration.compositeFieldInfo.canCacheCompositeField(['id', 'cacheable'] as const),
+      ).toBe(true);
     });
 
     describe('cache key version', () => {

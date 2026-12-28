@@ -26,12 +26,12 @@ export type EntityCascadingDeletionInfo = {
   /**
    * The entity that is being mutated at this step in the cascaded deletion.
    */
-  entity: Entity<any, any, any, any>;
+  readonly entity: Entity<any, any, any, any>;
 
   /**
    * The cascade deletion that caused this mutation.
    */
-  cascadingDeleteCause: EntityCascadingDeletionInfo | null;
+  readonly cascadingDeleteCause: EntityCascadingDeletionInfo | null;
 };
 
 /**
@@ -48,32 +48,32 @@ export type EntityTriggerOrValidatorMutationInfo<
       /**
        * The type of mutation that invoked this trigger or validator.
        */
-      type: EntityMutationType.CREATE;
+      readonly type: EntityMutationType.CREATE;
     }
   | {
       /**
        * The type of mutation that invoked this trigger or validator.
        */
-      type: EntityMutationType.UPDATE;
+      readonly type: EntityMutationType.UPDATE;
       /**
        * The previous value of the entity before the update.
        */
-      previousValue: TEntity;
+      readonly previousValue: TEntity;
       /**
        * If this update is part of a cascading deletion (cascade set null), this field will contain information about the cascade
        * that caused this update. Otherwise, it will be null.
        */
-      cascadingDeleteCause: EntityCascadingDeletionInfo | null;
+      readonly cascadingDeleteCause: EntityCascadingDeletionInfo | null;
     }
   | {
       /**
        * The type of mutation that invoked this trigger or validator.
        */
-      type: EntityMutationType.DELETE;
+      readonly type: EntityMutationType.DELETE;
       /**
        * If this delete is part of a cascading deletion, this field will contain information about the cascade that caused this cascading delete.
        */
-      cascadingDeleteCause: EntityCascadingDeletionInfo | null;
+      readonly cascadingDeleteCause: EntityCascadingDeletionInfo | null;
     };
 
 export type EntityValidatorMutationInfo<

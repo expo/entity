@@ -11,7 +11,7 @@ export interface PostgresEntityDatabaseAdapterConfiguration {
    * Maximum page size for pagination (first/last parameters).
    * If not specified, no limit is enforced.
    */
-  paginationMaxPageSize?: number;
+  readonly paginationMaxPageSize?: number;
 }
 
 export class PostgresEntityDatabaseAdapterProvider implements IEntityDatabaseAdapterProvider {

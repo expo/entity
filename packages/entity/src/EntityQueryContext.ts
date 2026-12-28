@@ -68,8 +68,10 @@ export type TransactionConfig = {
  * Resolved transaction configuration with all default values filled in.
  * This is the configuration that is actually used for a transaction after applying defaults.
  */
-export type ResolvedTransactionConfig = Pick<TransactionConfig, 'isolationLevel'> &
-  Required<Pick<TransactionConfig, 'transactionalDataLoaderMode'>>;
+export type ResolvedTransactionConfig = Readonly<
+  Pick<TransactionConfig, 'isolationLevel'> &
+    Required<Pick<TransactionConfig, 'transactionalDataLoaderMode'>>
+>;
 
 /**
  * Entity framework representation of transactional and non-transactional database

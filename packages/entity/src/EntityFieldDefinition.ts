@@ -90,7 +90,7 @@ export interface EntityAssociationDefinition<
   /**
    * Class of entity on the other end of this edge.
    */
-  associatedEntityClass: IEntityClass<
+  readonly associatedEntityClass: IEntityClass<
     TAssociatedFields,
     TAssociatedIDField,
     TViewerContext,
@@ -103,7 +103,7 @@ export interface EntityAssociationDefinition<
    * Field by which to load the instance of associatedEntityClass. If not provided, the
    * associatedEntityClass instance is fetched by its ID.
    */
-  associatedEntityLookupByField?: TAssociatedSelectedFields;
+  readonly associatedEntityLookupByField?: TAssociatedSelectedFields;
 
   /**
    * What action to perform on the entity at the other end of this edge when the entity on the source end of
@@ -121,7 +121,7 @@ export interface EntityAssociationDefinition<
    * - If the database being used doesn't support foreign keys, then using the entity framework for referential
    *   integrity is recommended.
    */
-  edgeDeletionBehavior: EntityEdgeDeletionBehavior;
+  readonly edgeDeletionBehavior: EntityEdgeDeletionBehavior;
 
   /**
    * Optimization setting for evaluation of this edge in canViewerDeleteAsync. Can be used to optimize permission checks
@@ -129,7 +129,7 @@ export interface EntityAssociationDefinition<
    *
    * Defaults to EntityEdgeDeletionAuthorizationInferenceBehavior.NONE.
    */
-  edgeDeletionAuthorizationInferenceBehavior?: EntityEdgeDeletionAuthorizationInferenceBehavior;
+  readonly edgeDeletionAuthorizationInferenceBehavior?: EntityEdgeDeletionAuthorizationInferenceBehavior;
 }
 
 /**
