@@ -1821,4 +1821,167 @@ describe(EntityMutatorFactory, () => {
     ).rejects.toBe(txCleanupError);
     expect(txSpy).toHaveBeenCalledTimes(4);
   });
+
+  it('settles sibling beforeCreate triggers with nested invalidation failures before outer commit', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    const events: string[] = [];
+    let releaseAStarted!: () => void;
+    const aStarted = new Promise<void>((resolve) => {
+      releaseAStarted = resolve;
+    });
+    let releaseAFail!: () => void;
+    const aFailGate = new Promise<void>((resolve) => {
+      releaseAFail = resolve;
+    });
+    let aAttempts = 0;
+    let bAttempts = 0;
+    let aSettled = false;
+    const aError = new Error('trigger A nested invalidation failed');
+    const bError = new Error('trigger B nested invalidation failed');
+
+    class NestedWriteTrigger extends EntityMutationTrigger<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      keyof TestFields
+    > {
+      constructor(private readonly which: 'a' | 'b') {
+        super();
+      }
+
+      async executeAsync(
+        _vc: ViewerContext,
+        queryContext: EntityTransactionalQueryContext,
+      ): Promise<void> {
+        try {
+          await queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+            innerQueryContext.appendPostCommitInvalidationCallback(async () => {
+              if (this.which === 'a') {
+                aAttempts += 1;
+                events.push(`a:inv:${aAttempts}`);
+                if (aAttempts === 1) {
+                  releaseAStarted();
+                  await aFailGate;
+                  throw aError;
+                }
+              } else {
+                bAttempts += 1;
+                events.push(`b:inv:${bAttempts}`);
+                if (bAttempts === 1) {
+                  await aStarted;
+                  setImmediate(() => {
+                    releaseAFail();
+                  });
+                  throw bError;
+                }
+              }
+            });
+            innerQueryContext.appendPostCommitCallback(async () => {
+              events.push(`${this.which}:post`);
+            });
+          });
+        } finally {
+          if (this.which === 'a') {
+            aSettled = true;
+          }
+        }
+      }
+    }
+
+    const { entityMutatorFactory, mutationTriggers } = createEntityMutatorFactory([]);
+    mutationTriggers.beforeCreate = [new NestedWriteTrigger('a'), new NestedWriteTrigger('b')];
+    const viewerContext = instance(mock<ViewerContext>());
+
+    await queryContextProvider.runInTransactionAsync(async (outerQueryContext) => {
+      await expect(
+        entityMutatorFactory
+          .forCreate(viewerContext, outerQueryContext)
+          .setField('stringField', 'outer')
+          .createAsync(),
+      ).rejects.toBe(aError);
+      // Both sibling triggers must settle before createAsync rejects with the first trigger's error
+      expect(aSettled).toBe(true);
+      expect(aAttempts).toBe(1);
+      expect(bAttempts).toBe(1);
+    });
+
+    expect(aAttempts).toBe(2);
+    expect(bAttempts).toBe(2);
+    expect(events.filter((e) => e === 'a:post')).toHaveLength(1);
+    expect(events.filter((e) => e === 'b:post')).toHaveLength(1);
+    const lastInvalidationIndex = Math.max(events.indexOf('a:inv:2'), events.indexOf('b:inv:2'));
+    const firstPostCommitIndex = Math.min(events.indexOf('a:post'), events.indexOf('b:post'));
+    expect(lastInvalidationIndex).toBeLessThan(firstPostCommitIndex);
+  });
+
+  it('stops starting later triggers on a synchronous throw while settling earlier started triggers', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    let releasePending!: () => void;
+    const pendingGate = new Promise<void>((resolve) => {
+      releasePending = resolve;
+    });
+    let firstSettled = false;
+    const syncError = new Error('trigger 2 threw synchronously');
+    const laterTriggerSpy = jest.fn(async (): Promise<void> => {});
+
+    class PendingTrigger extends EntityMutationTrigger<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      keyof TestFields
+    > {
+      async executeAsync(): Promise<void> {
+        await pendingGate;
+        firstSettled = true;
+      }
+    }
+
+    class SyncThrowTrigger extends EntityMutationTrigger<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      keyof TestFields
+    > {
+      executeAsync(): Promise<void> {
+        setImmediate(() => {
+          releasePending();
+        });
+        throw syncError;
+      }
+    }
+
+    class LaterTrigger extends EntityMutationTrigger<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      keyof TestFields
+    > {
+      executeAsync(): Promise<void> {
+        return laterTriggerSpy();
+      }
+    }
+
+    const { entityMutatorFactory, mutationTriggers } = createEntityMutatorFactory([]);
+    mutationTriggers.beforeCreate = [
+      new PendingTrigger(),
+      new SyncThrowTrigger(),
+      new LaterTrigger(),
+    ];
+    const viewerContext = instance(mock<ViewerContext>());
+
+    await queryContextProvider.runInTransactionAsync(async (outerQueryContext) => {
+      await expect(
+        entityMutatorFactory
+          .forCreate(viewerContext, outerQueryContext)
+          .setField('stringField', 'outer')
+          .createAsync(),
+      ).rejects.toBe(syncError);
+      expect(firstSettled).toBe(true);
+      expect(laterTriggerSpy).not.toHaveBeenCalled();
+    });
+  });
 });
