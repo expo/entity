@@ -6,6 +6,7 @@ import { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
 import { DateField, IntField, StringField, UUIDField } from '../EntityFields.ts';
 import { EntityQueryContext } from '../EntityQueryContext.ts';
 import { ViewerContext } from '../ViewerContext.ts';
+import { EntityInvalidFieldValueError } from '../errors/EntityInvalidFieldValueError.ts';
 import {
   transformCacheObjectToFields,
   transformDatabaseObjectToFields,
@@ -89,6 +90,14 @@ describe(EntityConstructionUtils, () => {
     );
     fieldsObject.stringField = 'changed';
     expect(entity.getField('stringField')).toBe('string');
+  });
+
+  it('validates field values through validateFieldAndValues', () => {
+    const constructionUtils = createConstructionUtils(/* entitySelectedFields */ undefined);
+    expect(() => constructionUtils.validateFieldAndValues('stringField', ['ok'])).not.toThrow();
+    expect(() => constructionUtils.validateFieldAndValues('stringField', [123 as any])).toThrow(
+      EntityInvalidFieldValueError,
+    );
   });
 });
 

@@ -16,14 +16,8 @@ export class EnforcingEntityLoader<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
   TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
-  >,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
   TSelectedFields extends keyof TFields = keyof TFields,
 > {
   constructor(

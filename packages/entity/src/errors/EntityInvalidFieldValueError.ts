@@ -1,4 +1,5 @@
-import type { IEntityClass } from '../Entity.ts';
+import type { EntityClassTarget, IEntityClass } from '../Entity.ts';
+import { resolveEntityClassTarget } from '../Entity.ts';
 import type { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
@@ -48,8 +49,21 @@ export class EntityInvalidFieldValueError<
     >,
     fieldName: N,
     fieldValue?: TFields[N],
+  );
+  constructor(
+    entityClassOrClasses: EntityClassTarget<ReadonlyEntity<TFields, TIDField, any, any>>,
+    fieldName: N,
+    fieldValue?: TFields[N],
+  );
+  constructor(
+    entityClassOrClasses:
+      | IEntityClass<TFields, TIDField, TViewerContext, TEntity, TPrivacyPolicy, TSelectedFields>
+      | EntityClassTarget<ReadonlyEntity<TFields, TIDField, any, any>>,
+    fieldName: N,
+    fieldValue?: TFields[N],
   ) {
-    super(`Entity field not valid: ${entityClass.name} (${String(fieldName)} = ${fieldValue})`);
+    const { entityName } = resolveEntityClassTarget(entityClassOrClasses);
+    super(`Entity field not valid: ${entityName} (${String(fieldName)} = ${fieldValue})`);
     this.fieldName = fieldName;
     this.fieldValue = fieldValue;
   }

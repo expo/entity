@@ -3,13 +3,14 @@ import type { Result } from '@expo/results';
 import { result } from '@expo/results';
 import invariant from 'invariant';
 
-import type { IEntityClass } from './Entity.ts';
+import type { EntityClassTarget } from './Entity.ts';
+import { resolveEntityClassTarget } from './Entity.ts';
 import type {
   EntityCompositeField,
   EntityCompositeFieldValue,
   EntityConfiguration,
 } from './EntityConfiguration.ts';
-import type { EntityConstructionUtils } from './EntityConstructionUtils.ts';
+import type { IEntityConstructionUtils } from './EntityConstructionUtils.ts';
 import type { EntityPrivacyPolicy } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext } from './EntityQueryContext.ts';
 import type { ReadonlyEntity } from './ReadonlyEntity.ts';
@@ -19,6 +20,7 @@ import type { CompositeFieldHolder } from './internal/CompositeFieldHolder.ts';
 import { CompositeFieldValueHolder } from './internal/CompositeFieldHolder.ts';
 import { CompositeFieldValueMap } from './internal/CompositeFieldValueMap.ts';
 import type { EntityDataManager } from './internal/EntityDataManager.ts';
+import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
 import { mapMap } from './utils/collections/maps.ts';
 import { areSetsEqual } from './utils/collections/sets.ts';
@@ -33,37 +35,55 @@ export class AuthorizationResultBasedEntityLoader<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
   TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
+  TSelectedFields extends keyof TFields = Extract<
+    keyof ReturnType<TEntity['getAllFields']>,
+    keyof TFields
   >,
-  TSelectedFields extends keyof TFields,
 > {
+  private readonly entityTarget: EntityClassTarget<TEntity>;
+  private readonly entityName: string;
+  private readonly isPolymorphic: boolean;
+
+  constructor(
+    queryContext: EntityQueryContext,
+    entityConfiguration: EntityConfiguration<TFields, TIDField>,
+    entityClass: {
+      readonly name: string;
+      new (constructorParam: {
+        viewerContext: TViewerContext;
+        id: TFields[TIDField];
+        databaseFields: Readonly<TFields>;
+        selectedFields: Readonly<Pick<TFields, TSelectedFields>>;
+      }): TEntity;
+      defineCompanionDefinition(): {
+        readonly privacyPolicyClass: new () => TPrivacyPolicy;
+      };
+    },
+    dataManager: EntityDataManager<TFields, TIDField>,
+    constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+  );
+  constructor(
+    queryContext: EntityQueryContext,
+    entityConfiguration: EntityConfiguration<TFields, TIDField>,
+    entityClassOrClasses: EntityClassTarget<NoInfer<TEntity>>,
+    dataManager: EntityDataManager<TFields, TIDField>,
+    constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+  );
   constructor(
     private readonly queryContext: EntityQueryContext,
     private readonly entityConfiguration: EntityConfiguration<TFields, TIDField>,
-    private readonly entityClass: IEntityClass<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
+    entityClassOrClasses: EntityClassTarget<NoInfer<TEntity>>,
     private readonly dataManager: EntityDataManager<TFields, TIDField>,
-    private readonly constructionUtils: EntityConstructionUtils<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
-  ) {}
+    private readonly constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+  ) {
+    const { entityTarget, entityName, isPolymorphic } =
+      resolveEntityClassTarget(entityClassOrClasses);
+    this.entityTarget = entityTarget;
+    this.entityName = entityName;
+    this.isPolymorphic = isPolymorphic;
+  }
 
   /**
    * Authorization-result-based version of the EnforcingEntityLoader method by the same name.
@@ -168,16 +188,12 @@ export class AuthorizationResultBasedEntityLoader<
       fieldName,
       fieldValue,
     );
-    const result = await this.dataManager.loadOneEqualingAsync(
-      this.queryContext,
-      loadKey,
-      loadValue,
-    );
-    if (!result) {
+    const row = await this.dataManager.loadOneEqualingAsync(this.queryContext, loadKey, loadValue);
+    if (!row) {
       return null;
     }
 
-    return await this.constructionUtils.constructAndAuthorizeEntityAsync(result);
+    return await this.constructionUtils.constructAndAuthorizeEntityAsync(row);
   }
 
   /**
@@ -193,13 +209,13 @@ export class AuthorizationResultBasedEntityLoader<
     const entityResults = await this.loadManyByCompositeFieldEqualingManyAsync(compositeField, [
       compositeFieldValue,
     ]);
-    const entityResultForCompositeFieldValue = entityResults.get(compositeFieldValue);
+    const entityResultsForFieldValue = entityResults.get(compositeFieldValue);
     invariant(
-      entityResultForCompositeFieldValue !== undefined,
+      entityResultsForFieldValue !== undefined,
       '%s should be guaranteed to be present in returned map of entities',
       compositeFieldValue,
     );
-    return entityResultForCompositeFieldValue;
+    return entityResultsForFieldValue;
   }
 
   /**
@@ -211,15 +227,39 @@ export class AuthorizationResultBasedEntityLoader<
     uniqueFieldName: N,
     fieldValue: NonNullable<TFields[N]>,
   ): Promise<Result<TEntity> | null> {
-    const entityResults = await this.loadManyByFieldEqualingAsync(uniqueFieldName, fieldValue);
-    invariant(
-      entityResults.length <= 1,
-      'loadByFieldEqualing: Multiple entities of type %s found for %s=%s',
-      this.entityClass.name,
-      String(uniqueFieldName),
+    const { loadKey, loadValue } = this.validateFieldAndValueAndConvertToHolders(
+      uniqueFieldName,
       fieldValue,
     );
-    return entityResults[0] ?? null;
+    const fieldObjects = await loadRawRowsForSingleValueAsync(
+      this.dataManager,
+      this.queryContext,
+      loadKey,
+      loadValue,
+      fieldValue,
+    );
+    // Check uniqueness across all rows returned by EntityDataManager before construction or
+    // authorization, then route through the map construction path so EntityConstructionUtils
+    // overrides run consistently with batch loads
+    if (fieldObjects.length > 1) {
+      throwMultipleRowsError(
+        this.isPolymorphic,
+        this.entityConfiguration.tableName,
+        this.entityName,
+        'loadByFieldEqualing',
+        `${String(uniqueFieldName)}=${String(fieldValue)}`,
+      );
+    }
+    const entityResults = await this.constructionUtils.constructAndAuthorizeEntitiesAsync(
+      new Map([[fieldValue, fieldObjects]]),
+    );
+    const entityResultsForFieldValue = entityResults.get(fieldValue);
+    invariant(
+      entityResultsForFieldValue !== undefined,
+      '%s should be guaranteed to be present in returned map of entities',
+      fieldValue,
+    );
+    return entityResultsForFieldValue[0] ?? null;
   }
 
   /**
@@ -232,19 +272,29 @@ export class AuthorizationResultBasedEntityLoader<
     compositeField: N,
     compositeFieldValue: EntityCompositeFieldValue<Pick<TFields, TSelectedFields>, N>,
   ): Promise<Result<TEntity> | null> {
-    const entityResults = await this.loadManyByCompositeFieldEqualingAsync(
-      compositeField,
+    const { compositeFieldHolder, compositeFieldValueHolders } =
+      this.validateCompositeFieldAndValuesAndConvertToHolders(compositeField, [
+        compositeFieldValue,
+      ]);
+    const fieldObjects = await loadRawRowsForSingleValueAsync(
+      this.dataManager,
+      this.queryContext,
+      compositeFieldHolder,
+      compositeFieldValueHolders[0]!,
       compositeFieldValue,
     );
-    if (entityResults.length > 1) {
-      invariant(
-        false,
-        'loadByCompositeFieldEqualing: Multiple entities of type %s found for composite field (%s)=%s',
-        this.entityClass.name,
-        compositeField,
-        JSON.stringify(compositeFieldValue),
+    // Check table-wide uniqueness before construction or authorization
+    if (fieldObjects.length > 1) {
+      throwMultipleRowsError(
+        this.isPolymorphic,
+        this.entityConfiguration.tableName,
+        this.entityName,
+        'loadByCompositeFieldEqualing',
+        `composite field (${compositeField.join(',')})=${JSON.stringify(compositeFieldValue)}`,
       );
     }
+    const entityResults =
+      await this.constructionUtils.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
     return entityResults[0] ?? null;
   }
 
@@ -278,15 +328,22 @@ export class AuthorizationResultBasedEntityLoader<
       ids,
     )) as ReadonlyMap<TFields[TIDField], readonly Result<TEntity>[]>;
     return mapMap(entityResults, (entityResultsForId, id) => {
-      const entityResult = entityResultsForId[0];
       return (
-        entityResult ??
+        entityResultsForId[0] ??
         result(
-          new EntityNotFoundError({
-            entityClass: this.entityClass,
-            fieldName: this.entityConfiguration.idField,
-            fieldValue: id,
-          }),
+          new EntityNotFoundError(
+            typeof this.entityTarget === 'function'
+              ? {
+                  entityClass: this.entityTarget,
+                  fieldName: this.entityConfiguration.idField,
+                  fieldValue: id,
+                }
+              : {
+                  entityClasses: this.entityTarget,
+                  fieldName: this.entityConfiguration.idField,
+                  fieldValue: id,
+                },
+          ),
         )
       );
     });
@@ -349,7 +406,7 @@ export class AuthorizationResultBasedEntityLoader<
     compositeFieldHolder: CompositeFieldHolder<TFields, TIDField>;
     compositeFieldValueHolders: readonly CompositeFieldValueHolder<TFields, N>[];
   } {
-    // validate that the composite field input is defined in the entity configuration
+    // Validate that the composite field input is defined in the entity configuration
     const compositeFieldHolder =
       this.entityConfiguration.compositeFieldInfo.getCompositeFieldHolderForCompositeField(
         compositeField,
@@ -366,7 +423,7 @@ export class AuthorizationResultBasedEntityLoader<
       (compositeFieldValue) => new CompositeFieldValueHolder(compositeFieldValue),
     );
 
-    // validate that the composite field values are valid
+    // Validate that the composite field values are valid
     for (const compositeFieldValueHolder of compositeFieldValueHolders) {
       invariant(
         areSetsEqual(cacheableCompositeFieldFieldsSet, compositeFieldValueHolder.getFieldSet()),
@@ -401,4 +458,54 @@ export class AuthorizationResultBasedEntityLoader<
       ),
     );
   }
+}
+
+async function loadRawRowsForSingleValueAsync<
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+  TSerializedLoadValue,
+  TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
+>(
+  dataManager: EntityDataManager<TFields, TIDField>,
+  queryContext: EntityQueryContext,
+  loadKey: IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
+  loadValue: TLoadValue,
+  displayValue: unknown,
+): Promise<readonly Readonly<TFields>[]> {
+  const loadValuesToFieldObjects = await dataManager.loadManyEqualingAsync(queryContext, loadKey, [
+    loadValue,
+  ]);
+  const fieldObjects = loadValuesToFieldObjects.get(loadValue);
+  invariant(
+    fieldObjects !== undefined,
+    '%s should be guaranteed to be present in returned map of entities',
+    displayValue,
+  );
+  return fieldObjects;
+}
+
+function throwMultipleRowsError(
+  isPolymorphic: boolean,
+  tableName: string,
+  entityName: string,
+  methodName: string,
+  predicate: string,
+): never {
+  if (isPolymorphic) {
+    invariant(
+      false,
+      '%s: Multiple rows matched in table %s (%s) for %s',
+      methodName,
+      tableName,
+      entityName,
+      predicate,
+    );
+  }
+  invariant(
+    false,
+    '%s: Multiple entities of type %s found for %s',
+    methodName,
+    entityName,
+    predicate,
+  );
 }
