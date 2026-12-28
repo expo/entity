@@ -251,6 +251,106 @@ describe(EntityQueryContext, () => {
 
       expect(siblingFinished).toBe(true);
     });
+
+    it('transfers nested callbacks to the parent even when nested invalidation fails', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const nestedError = new Error('transient nested invalidation error');
+      let invalidationAttempts = 0;
+      const nestedInvalidationCallback = jest.fn(async (): Promise<void> => {
+        invalidationAttempts += 1;
+        if (invalidationAttempts === 1) {
+          throw nestedError;
+        }
+      });
+      const nestedPostCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (outerQueryContext) => {
+          await expect(
+            outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+              innerQueryContext.appendPostCommitInvalidationCallback(nestedInvalidationCallback);
+              innerQueryContext.appendPostCommitCallback(nestedPostCommitCallback);
+            }),
+          ).rejects.toBe(nestedError);
+
+          // The savepoint committed, and the parent continues and commits cleanly.
+          expect(nestedPostCommitCallback).not.toHaveBeenCalled();
+        },
+      );
+
+      expect(nestedInvalidationCallback).toHaveBeenCalledTimes(2);
+      expect(nestedPostCommitCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('transfers callbacks across multiple nesting levels when an inner invalidation fails', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      let attempts = 0;
+      const innerInvalidationCallback = jest.fn(async (): Promise<void> => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('transient inner invalidation error');
+        }
+      });
+      const innerPostCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (outerQueryContext) => {
+          await outerQueryContext.runInNestedTransactionAsync(async (middleQueryContext) => {
+            await expect(
+              middleQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+                innerQueryContext.appendPostCommitInvalidationCallback(innerInvalidationCallback);
+                innerQueryContext.appendPostCommitCallback(innerPostCommitCallback);
+              }),
+            ).rejects.toThrow('transient inner invalidation error');
+          });
+        },
+      );
+
+      // Attempted on inner (failed), middle (succeeded), and outer (succeeded)
+      expect(innerInvalidationCallback).toHaveBeenCalledTimes(3);
+      expect(innerPostCommitCallback).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs outer and transferred post-commit callbacks even when a transferred nested invalidation fails again on outer commit', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      const nestedError = new Error('nested invalidation error');
+      const outerError = new Error('outer invalidation error');
+      let attempts = 0;
+      const nestedInvalidationCallback = jest.fn(async (): Promise<void> => {
+        attempts += 1;
+        throw attempts === 1 ? nestedError : outerError;
+      });
+      const nestedPostCommitCallback = jest.fn(async (): Promise<void> => {});
+      const outerPostCommitCallback = jest.fn(async (): Promise<void> => {});
+
+      await expect(
+        viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (outerQueryContext) => {
+            outerQueryContext.appendPostCommitCallback(outerPostCommitCallback);
+
+            await expect(
+              outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+                innerQueryContext.appendPostCommitInvalidationCallback(nestedInvalidationCallback);
+                innerQueryContext.appendPostCommitCallback(nestedPostCommitCallback);
+              }),
+            ).rejects.toBe(nestedError);
+          },
+        ),
+      ).rejects.toBe(outerError);
+
+      expect(nestedInvalidationCallback).toHaveBeenCalledTimes(2);
+      expect(outerPostCommitCallback).toHaveBeenCalledTimes(1);
+      expect(nestedPostCommitCallback).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('transaction config', () => {

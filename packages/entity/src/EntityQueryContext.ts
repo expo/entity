@@ -357,19 +357,19 @@ export class EntityNestedTransactionalQueryContext extends EntityTransactionalQu
    * @internal
    */
   public override async runPostCommitCallbacksAsync(): Promise<void> {
-    // run the post-commit callbacks for the nested transaction now
-    // (this technically also would run regular post-commit callbacks, but they are empty)
-    await super.runPostCommitCallbacksAsync();
-
-    // transfer a copy of the post-commit invalidation callbacks to the parent transaction
-    // to also be run at the end of it (or recurse in the case of the parent transaction being nested as well)
-    for (const callback of this.postCommitInvalidationCallbacksToTransfer) {
-      this.parentQueryContext.appendPostCommitInvalidationCallback(callback);
-    }
-
-    // transfer post-commit callbacks to patent
-    for (const callback of this.postCommitCallbacksToTransfer) {
-      this.parentQueryContext.appendPostCommitCallback(callback);
+    try {
+      // Run the post-commit invalidation callbacks for the nested transaction now
+      // (regular post-commit callbacks are held for the parent)
+      await super.runPostCommitCallbacksAsync();
+    } finally {
+      // Transfer and drain callbacks even if nested invalidation fails, since the savepoint has
+      // already released and the parent transaction may catch the error and still commit
+      for (const callback of this.postCommitInvalidationCallbacksToTransfer.splice(0)) {
+        this.parentQueryContext.appendPostCommitInvalidationCallback(callback);
+      }
+      for (const callback of this.postCommitCallbacksToTransfer.splice(0)) {
+        this.parentQueryContext.appendPostCommitCallback(callback);
+      }
     }
   }
 }
