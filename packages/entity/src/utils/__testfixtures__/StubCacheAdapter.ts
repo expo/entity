@@ -39,17 +39,15 @@ export class NoCacheStubCacheAdapter<
     }, key.vendNewLoadValueMap<CacheLoadResult<TFields>>());
   }
 
-  public async cacheManyAsync<
+  public async cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(_key: TLoadKey, _objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>): Promise<void> {}
-
-  public async cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(_key: TLoadKey, _values: readonly TLoadValue[]): Promise<void> {}
+  >(
+    _key: TLoadKey,
+    _objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    _missValues: readonly TLoadValue[],
+  ): Promise<void> {}
 
   public async invalidateKeyValuePairsAsync(
     _pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
@@ -115,23 +113,20 @@ export class InMemoryFullCacheStubCacheAdapter<
     return results;
   }
 
-  public async cacheManyAsync<
+  public async cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>): Promise<void> {
+  >(
+    key: TLoadKey,
+    objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    missValues: readonly TLoadValue[],
+  ): Promise<void> {
     objectMap.forEach((obj, value) => {
       const cacheKey = this.createCacheKey(key, value);
       this.cache.set(cacheKey, obj);
     });
-  }
-
-  public async cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    values.forEach((value) => {
+    missValues.forEach((value) => {
       const cacheKey = this.createCacheKey(key, value);
       this.cache.set(cacheKey, DOES_NOT_EXIST);
     });

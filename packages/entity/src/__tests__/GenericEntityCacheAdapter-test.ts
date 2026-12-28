@@ -97,48 +97,29 @@ describe(GenericEntityCacheAdapter, () => {
     });
   });
 
-  describe('cacheManyAsync', () => {
-    it('correctly caches all objects', async () => {
+  describe('cacheHitsAndMissesAsync', () => {
+    it('caches objects and misses in one cacher call', async () => {
       const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
       when(
-        mockGenericCacher.makeCacheKeyForStorage(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          anything(),
-        ),
+        mockGenericCacher.makeCacheKeyForStorage(deepEqualEntityAware(idKey), anything()),
       ).thenCall((fieldHolder, fieldValueHolder) => {
         return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
       });
 
       const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
-      await cacheAdapter.cacheManyAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
         new Map([[new SingleFieldValueHolder('wat'), { id: 'wat' }]]),
+        [new SingleFieldValueHolder('who')],
       );
 
       verify(
-        mockGenericCacher.cacheManyAsync(deepEqual(new Map([['id.wat', { id: 'wat' }]]))),
-      ).once();
-    });
-  });
-
-  describe('cacheDBMissesAsync', () => {
-    it('correctly caches misses', async () => {
-      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
-      when(
-        mockGenericCacher.makeCacheKeyForStorage(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          anything(),
+        mockGenericCacher.cacheHitsAndMissesAsync(
+          deepEqual(new Map([['id.wat', { id: 'wat' }]])),
+          deepEqual(['id.who']),
         ),
-      ).thenCall((fieldHolder, fieldValueHolder) => {
-        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
-      });
-
-      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
-      await cacheAdapter.cacheDBMissesAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
-        new SingleFieldValueHolder('wat'),
-      ]);
-
-      verify(mockGenericCacher.cacheDBMissesAsync(deepEqual(['id.wat']))).once();
+      ).once();
     });
   });
 
@@ -150,8 +131,7 @@ describe(GenericEntityCacheAdapter, () => {
     ): IEntityGenericCacher<BlahFields, 'id'> {
       return {
         loadManyAsync: async () => new Map(),
-        cacheManyAsync: jest.fn(async () => {}),
-        cacheDBMissesAsync: jest.fn(async () => {}),
+        cacheHitsAndMissesAsync: jest.fn(async () => {}),
         invalidateManyAsync: jest.fn(async () => {}),
         makeCacheKeyForStorage: (_key, value) => `id.${String(value.serialize())}`,
         makeCacheKeysForInvalidation: (_key, value) => [

@@ -135,10 +135,9 @@ export class ReadThroughEntityCache<
         }
       }
 
-      await Promise.all([
-        this.entityCacheAdapter.cacheManyAsync(key, objectsToCache),
-        this.entityCacheAdapter.cacheDBMissesAsync(key, valueDBMisses),
-      ]);
+      if (objectsToCache.size > 0 || valueDBMisses.length > 0) {
+        await this.entityCacheAdapter.cacheHitsAndMissesAsync(key, objectsToCache, valueDBMisses);
+      }
     }
 
     return results;

@@ -190,8 +190,11 @@ export class GenericRedisCacher<
     return results;
   }
 
-  public async cacheManyAsync(objectMap: ReadonlyMap<string, Readonly<TFields>>): Promise<void> {
-    if (objectMap.size === 0) {
+  public async cacheHitsAndMissesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void> {
+    if (objectMap.size === 0 && missKeys.length === 0) {
       return;
     }
 
@@ -206,16 +209,7 @@ export class GenericRedisCacher<
         this.context.ttlSecondsPositive,
       );
     });
-    await wrapNativeRedisCallAsync(() => redisTransaction.exec());
-  }
-
-  public async cacheDBMissesAsync(keys: readonly string[]): Promise<void> {
-    if (keys.length === 0) {
-      return;
-    }
-
-    let redisTransaction = this.context.redisClient.multi();
-    keys.forEach((key) => {
+    missKeys.forEach((key) => {
       redisTransaction = redisTransaction.set(
         key,
         DOES_NOT_EXIST_REDIS,

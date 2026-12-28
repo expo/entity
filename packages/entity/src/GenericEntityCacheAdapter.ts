@@ -47,23 +47,18 @@ export class GenericEntityCacheAdapter<
     return result;
   }
 
-  public async cacheManyAsync<
+  public async cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>): Promise<void> {
-    await this.genericCacher.cacheManyAsync(
+  >(
+    key: TLoadKey,
+    objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    missValues: readonly TLoadValue[],
+  ): Promise<void> {
+    await this.genericCacher.cacheHitsAndMissesAsync(
       mapKeys(objectMap, (value) => this.genericCacher.makeCacheKeyForStorage(key, value)),
-    );
-  }
-
-  public async cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    await this.genericCacher.cacheDBMissesAsync(
-      values.map((value) => this.genericCacher.makeCacheKeyForStorage(key, value)),
+      missValues.map((value) => this.genericCacher.makeCacheKeyForStorage(key, value)),
     );
   }
 

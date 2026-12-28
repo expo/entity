@@ -49,14 +49,14 @@ class TestGenericCacher implements IEntityGenericCacher<TestFields, 'customIdFie
     return cacheResults;
   }
 
-  public async cacheManyAsync(objectMap: ReadonlyMap<string, Readonly<TestFields>>): Promise<void> {
+  public async cacheHitsAndMissesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TestFields>>,
+    missKeys: readonly string[],
+  ): Promise<void> {
     for (const [key, item] of objectMap) {
       this.localMemoryCache.set(key, item);
     }
-  }
-
-  public async cacheDBMissesAsync(keys: readonly string[]): Promise<void> {
-    for (const key of keys) {
+    for (const key of missKeys) {
       this.localMemoryCache.set(key, DOES_NOT_EXIST);
     }
   }
@@ -281,5 +281,45 @@ describe(GenericSecondaryEntityCache, () => {
         async () => new Map(),
       ),
     ).rejects.toThrow('load params should be in cache key map');
+  });
+
+  it('combines hits and misses into one cacher call on mixed reads', async () => {
+    const cacher = new TestGenericCacher();
+    const cacheWriteCalls: [ReadonlyMap<string, Readonly<TestFields>>, readonly string[]][] = [];
+    const originalCacheHitsAndMisses = cacher.cacheHitsAndMissesAsync.bind(cacher);
+    cacher.cacheHitsAndMissesAsync = async (objectMap, missKeys): Promise<void> => {
+      cacheWriteCalls.push([objectMap, missKeys]);
+      await originalCacheHitsAndMisses(objectMap, missKeys);
+    };
+
+    const fieldsA: TestFields = {
+      customIdField: 'id-1',
+      testIndexedField: 'unique-1',
+      stringField: 'hello',
+      intField: 1,
+      dateField: new Date(),
+      nullableField: null,
+    };
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(cacher, (p) => `intValue.${p.intValue}`);
+
+    const paramsHit = { intValue: 1 };
+    const paramsMiss = { intValue: 2 };
+    const results = await secondaryEntityCache.loadManyThroughAsync(
+      [paramsHit, paramsMiss],
+      async () =>
+        new Map<Readonly<TestLoadParams>, Readonly<TestFields> | null>([
+          [paramsHit, fieldsA],
+          [paramsMiss, null],
+        ]),
+    );
+    expect(results.get(paramsHit)).toBe(fieldsA);
+    expect(results.get(paramsMiss)).toBe(null);
+    expect(cacheWriteCalls).toHaveLength(1);
+    expect(cacheWriteCalls[0]![0].get('intValue.1')).toBe(fieldsA);
+    expect(cacheWriteCalls[0]![1]).toEqual(['intValue.2']);
   });
 });

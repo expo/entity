@@ -110,7 +110,7 @@ describe(ReadThroughEntityCache, () => {
         ),
       ).once();
       verify(
-        cacheAdapterMock.cacheManyAsync(
+        cacheAdapterMock.cacheHitsAndMissesAsync(
           deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware(
             new SingleFieldValueHolderMap(
@@ -120,11 +120,6 @@ describe(ReadThroughEntityCache, () => {
               ]),
             ),
           ),
-        ),
-      ).once();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware([] as SingleFieldValueHolder<BlahFields, 'id'>[]),
         ),
       ).once();
@@ -177,25 +172,7 @@ describe(ReadThroughEntityCache, () => {
           ]),
         ),
       ).once();
-      verify(
-        cacheAdapterMock.cacheManyAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          deepEqualEntityAware(
-            new SingleFieldValueHolderMap(
-              new Map([
-                [new SingleFieldValueHolder('wat'), { id: 'wat' }],
-                [new SingleFieldValueHolder('who'), { id: 'who' }],
-              ]),
-            ),
-          ),
-        ),
-      ).never();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          deepEqualEntityAware([] as SingleFieldValueHolder<BlahFields, 'id'>[]),
-        ),
-      ).never();
+      verify(cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything())).never();
       expect(result).toEqual(
         new SingleFieldValueHolderMap(
           new Map([
@@ -238,14 +215,9 @@ describe(ReadThroughEntityCache, () => {
         ),
       ).once();
       verify(
-        cacheAdapterMock.cacheManyAsync(
+        cacheAdapterMock.cacheHitsAndMissesAsync(
           deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware(new SingleFieldValueHolderMap(new Map())),
-        ),
-      ).once();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware([new SingleFieldValueHolder('why')]),
         ),
       ).once();
@@ -281,14 +253,9 @@ describe(ReadThroughEntityCache, () => {
         ),
       ).once();
       verify(
-        cacheAdapterMock.cacheManyAsync(
+        cacheAdapterMock.cacheHitsAndMissesAsync(
           new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
           anything(),
-        ),
-      ).never();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
           anything(),
         ),
       ).never();
@@ -344,18 +311,13 @@ describe(ReadThroughEntityCache, () => {
         ),
       ).once();
       verify(
-        cacheAdapterMock.cacheManyAsync(
+        cacheAdapterMock.cacheHitsAndMissesAsync(
           deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware(
             new SingleFieldValueHolderMap(
               new Map([[new SingleFieldValueHolder('wat'), { id: 'wat' }]]),
             ),
           ),
-        ),
-      ).once();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware([new SingleFieldValueHolder('how')]),
         ),
       ).once();
@@ -438,23 +400,7 @@ describe(ReadThroughEntityCache, () => {
           ]),
         ),
       ).once();
-      verify(
-        cacheAdapterMock.cacheManyAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          deepEqualEntityAware(
-            new Map([
-              [new SingleFieldValueHolder('wat'), { id: 'wat' }],
-              [new SingleFieldValueHolder('who'), { id: 'who' }],
-            ]),
-          ),
-        ),
-      ).never();
-      verify(
-        cacheAdapterMock.cacheDBMissesAsync(
-          deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
-          deepEqualEntityAware([] as SingleFieldValueHolder<BlahFields, 'id'>[]),
-        ),
-      ).once();
+      verify(cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything())).never();
       expect(result).toEqual(new SingleFieldValueHolderMap(new Map()));
 
       expect(consoleSpy).toHaveBeenCalledWith(

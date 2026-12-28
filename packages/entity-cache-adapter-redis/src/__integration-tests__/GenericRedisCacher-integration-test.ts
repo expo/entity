@@ -56,7 +56,7 @@ describe(GenericRedisCacher, () => {
     const objectMap = new Map<string, Readonly<RedisTestEntityFields>>([
       [testKey, entity1Created.getAllFields()],
     ]);
-    await genericRedisCacher.cacheManyAsync(objectMap);
+    await genericRedisCacher.cacheHitsAndMissesAsync(objectMap, []);
 
     const cachedJSON = await (genericRedisCacheContext.redisClient as Redis).get(testKey);
     const cachedValue = JSON.parse(cachedJSON!);
@@ -81,7 +81,7 @@ describe(GenericRedisCacher, () => {
     );
 
     const testKey = `test-id-key-non-existent-id`;
-    await genericRedisCacher.cacheDBMissesAsync([testKey]);
+    await genericRedisCacher.cacheHitsAndMissesAsync(new Map(), [testKey]);
     const loadedObjectMap = await genericRedisCacher.loadManyAsync([testKey]);
     const cacheLoadResult = loadedObjectMap.get(testKey)!;
     expect(cacheLoadResult.status).toBe(CacheStatus.NEGATIVE);
@@ -106,12 +106,45 @@ describe(GenericRedisCacher, () => {
     const objectMap = new Map<string, Readonly<RedisTestEntityFields>>([
       [testKey, entity1Created.getAllFields()],
     ]);
-    await genericRedisCacher.cacheManyAsync(objectMap);
+    await genericRedisCacher.cacheHitsAndMissesAsync(objectMap, []);
 
     await genericRedisCacher.invalidateManyAsync([testKey]);
 
     const loadedObjectMap = await genericRedisCacher.loadManyAsync([testKey]);
     const cacheLoadResult = loadedObjectMap.get(testKey)!;
     expect(cacheLoadResult.status).toBe(CacheStatus.MISS);
+  });
+
+  it('caches hits and misses together in one call', async () => {
+    const viewerContext = new TestViewerContext(
+      createRedisIntegrationTestEntityCompanionProvider(genericRedisCacheContext),
+    );
+    const genericRedisCacher = new GenericRedisCacher(
+      genericRedisCacheContext,
+      redisTestEntityConfiguration,
+    );
+    const date = new Date();
+    const buffer = Buffer.from('hello world');
+    const entity1Created = await RedisTestEntity.creator(viewerContext)
+      .setField('name', 'blah')
+      .setField('dateField', date)
+      .setField('bufferField', buffer)
+      .createAsync();
+    const hitKey = `test-id-key-${entity1Created.getID()}`;
+    const missKey = 'test-id-key-mixed-non-existent-id';
+    await genericRedisCacher.cacheHitsAndMissesAsync(
+      new Map<string, Readonly<RedisTestEntityFields>>([[hitKey, entity1Created.getAllFields()]]),
+      [missKey],
+    );
+
+    const loadedObjectMap = await genericRedisCacher.loadManyAsync([hitKey, missKey]);
+    expect(loadedObjectMap.get(hitKey)).toMatchObject({
+      status: CacheStatus.HIT,
+      item: entity1Created.getAllFields(),
+    });
+    expect(loadedObjectMap.get(missKey)).toMatchObject({
+      status: CacheStatus.NEGATIVE,
+    });
+    expect(loadedObjectMap.size).toBe(2);
   });
 });

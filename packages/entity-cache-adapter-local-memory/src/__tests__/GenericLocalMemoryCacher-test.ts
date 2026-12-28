@@ -48,13 +48,11 @@ describe('Use within GenericEntityCacheAdapter', () => {
       const cacheHits = new Map<SingleFieldValueHolder<BlahFields, 'id'>, Readonly<BlahFields>>([
         [new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }],
       ]);
-      await cacheAdapter.cacheManyAsync(
+      await cacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
+        [new SingleFieldValueHolder('test-id-2')],
       );
-      await cacheAdapter.cacheDBMissesAsync(new SingleFieldHolder('id'), [
-        new SingleFieldValueHolder('test-id-2'),
-      ]);
 
       const results = await cacheAdapter.loadManyAsync(new SingleFieldHolder('id'), [
         new SingleFieldValueHolder('test-id-1'),
@@ -87,42 +85,31 @@ describe('Use within GenericEntityCacheAdapter', () => {
     });
   });
 
-  describe('cacheManyAsync', () => {
-    it('correctly caches all objects', async () => {
+  describe('cacheHitsAndMissesAsync', () => {
+    it('correctly caches hits and misses', async () => {
       const localMemoryCache = createTTLCache<BlahFields>();
 
       const localMemoryCacher = new GenericLocalMemoryCacher(entityConfiguration, localMemoryCache);
       const cacheAdapter = new GenericEntityCacheAdapter(localMemoryCacher);
-      await cacheAdapter.cacheManyAsync(
-        new SingleFieldHolder('id'),
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
+        [new SingleFieldValueHolder('test-id-2')],
       );
 
-      const cacheKey = localMemoryCacher['makeCacheKeyForStorage'](
-        new SingleFieldHolder('id'),
+      const hitCacheKey = localMemoryCacher['makeCacheKeyForStorage'](
+        idKey,
         new SingleFieldValueHolder('test-id-1'),
       );
-      expect(localMemoryCache.get(cacheKey)).toMatchObject({
+      expect(localMemoryCache.get(hitCacheKey)).toMatchObject({
         id: 'test-id-1',
       });
-    });
-  });
-
-  describe('cacheDBMissesAsync', () => {
-    it('correctly caches misses', async () => {
-      const localMemoryCache = createTTLCache<BlahFields>();
-
-      const localMemoryCacher = new GenericLocalMemoryCacher(entityConfiguration, localMemoryCache);
-      const cacheAdapter = new GenericEntityCacheAdapter(localMemoryCacher);
-      await cacheAdapter.cacheDBMissesAsync(new SingleFieldHolder('id'), [
-        new SingleFieldValueHolder('test-id-1'),
-      ]);
-
-      const cacheKey = localMemoryCacher['makeCacheKeyForStorage'](
-        new SingleFieldHolder('id'),
-        new SingleFieldValueHolder('test-id-1'),
+      const missCacheKey = localMemoryCacher['makeCacheKeyForStorage'](
+        idKey,
+        new SingleFieldValueHolder('test-id-2'),
       );
-      expect(localMemoryCache.get(cacheKey)).toEqual(DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
+      expect(localMemoryCache.get(missCacheKey)).toEqual(DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
     });
   });
 
@@ -134,11 +121,11 @@ describe('Use within GenericEntityCacheAdapter', () => {
         new GenericLocalMemoryCacher(entityConfiguration, localMemoryCache),
       );
       const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
-      await cacheAdapter.cacheManyAsync(
+      await cacheAdapter.cacheHitsAndMissesAsync(
         idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
+        [new SingleFieldValueHolder('test-id-2')],
       );
-      await cacheAdapter.cacheDBMissesAsync(idKey, [new SingleFieldValueHolder('test-id-2')]);
       await cacheAdapter.invalidateKeyValuePairsAsync([
         [idKey, new SingleFieldValueHolder('test-id-1')],
         [idKey, new SingleFieldValueHolder('test-id-2')],

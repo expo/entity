@@ -53,6 +53,7 @@ describe(NoCacheStubCacheAdapter, () => {
   describe('invalidateKeyValuePairsAsync', () => {
     it('is a no-op', async () => {
       const adapter = new NoCacheStubCacheAdapter<TestFields, 'customIdField'>();
+      await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('stringField'), new Map(), []);
       await adapter.invalidateKeyValuePairsAsync([
         [new SingleFieldHolder('stringField'), new SingleFieldValueHolder('huh')],
       ]);
@@ -74,7 +75,7 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.cacheManyAsync(new SingleFieldHolder('stringField'), new Map());
+    await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('stringField'), new Map(), []);
     const result2 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
     ]);
@@ -93,9 +94,10 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       nullableField: null,
     };
 
-    await adapter.cacheManyAsync(
+    await adapter.cacheHitsAndMissesAsync(
       new SingleFieldHolder('stringField'),
       new Map([[new SingleFieldValueHolder('huh'), fields]]),
+      [],
     );
     const result3 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
@@ -118,7 +120,7 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.cacheDBMissesAsync(new SingleFieldHolder('stringField'), [
+    await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('stringField'), new Map(), [
       new SingleFieldValueHolder('huh'),
     ]);
     const result5 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
