@@ -10,8 +10,27 @@ import { entityField, sql, SQLExpression } from '@expo/entity-database-adapter-k
 import { LocalMemorySecondaryEntityCache } from '@expo/entity-secondary-cache-local-memory';
 import assert from 'node:assert/strict';
 
-import type { BenchItemFields, BenchPrivacyPolicy, BenchUserFields } from './entities.ts';
-import { benchItemConfiguration, benchUserConfiguration, BenchUserEntity } from './entities.ts';
+import type {
+  BenchActorEntity,
+  BenchActorFields,
+  BenchActorKind,
+  BenchItemFields,
+  BenchPrivacyPolicy,
+  BenchUserFields,
+} from './entities.ts';
+import {
+  benchActorClassesByKind,
+  benchActorConfiguration,
+  BenchActorTypeMismatchError,
+  benchItemConfiguration,
+  BenchPartnerActorEntity,
+  BenchRegularActorEntity,
+  BenchRobotActorEntity,
+  BenchSSOActorEntity,
+  benchUserConfiguration,
+  BenchUserEntity,
+  getBenchActorLoader,
+} from './entities.ts';
 import type { Harness } from './harness.ts';
 import type { Scenario, ScenarioSteps } from './runner.ts';
 
@@ -104,6 +123,122 @@ export const scenarios: readonly Scenario[] = [
         assert.equal(users.length, requestedIDs.length);
         for (let i = 0; i < requestedIDs.length; i++) {
           assert.equal(users[i]!.getID(), requestedIDs[i]);
+        }
+      },
+    };
+  }),
+
+  defineScenario('polymorphic loadByID (DataLoader hit)', async (harness) => {
+    const actorLoader = getBenchActorLoader();
+    const [actor] = seedActors(harness, 1);
+    const viewerContext = harness.createViewerContext();
+    await actorLoader.loader(viewerContext).loadByIDAsync(actor.id);
+    return {
+      createInput: () => viewerContext,
+      run: (vc: ViewerContext) => actorLoader.loader(vc).loadByIDAsync(actor.id),
+      verify: (entity: BenchActorEntity) => {
+        assert.equal(entity.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('4-loader fan-out loadByID (DataLoader hit)', async (harness) => {
+    const [actor] = seedActors(harness, 1);
+    const viewerContext = harness.createViewerContext();
+    await fanOutLoadActorByIDAsync(viewerContext, actor.id);
+    return {
+      createInput: () => viewerContext,
+      run: (vc: ViewerContext) => fanOutLoadActorByIDAsync(vc, actor.id),
+      verify: (entity: BenchActorEntity | null) => {
+        assert.equal(entity?.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('polymorphic loadByID (Redis hit)', async (harness) => {
+    const actorLoader = getBenchActorLoader();
+    const [actor] = seedActors(harness, 1);
+    await actorLoader.loader(harness.createViewerContext()).loadByIDAsync(actor.id);
+    return {
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => actorLoader.loader(vc).loadByIDAsync(actor.id),
+      verify: (entity: BenchActorEntity) => {
+        assert.equal(entity.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('4-loader fan-out loadByID (Redis hit)', async (harness) => {
+    const [actor] = seedActors(harness, 1);
+    await fanOutLoadActorByIDAsync(harness.createViewerContext(), actor.id);
+    return {
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => fanOutLoadActorByIDAsync(vc, actor.id),
+      verify: (entity: BenchActorEntity | null) => {
+        assert.equal(entity?.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('polymorphic loadByID (Redis miss)', async (harness) => {
+    const actorLoader = getBenchActorLoader();
+    const [actor] = seedActors(harness, 1);
+    return {
+      restoreState: harness.saveState(),
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => actorLoader.loader(vc).loadByIDAsync(actor.id),
+      verify: (entity: BenchActorEntity) => {
+        assert.equal(entity.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('4-loader fan-out loadByID (Redis miss)', async (harness) => {
+    const [actor] = seedActors(harness, 1);
+    return {
+      restoreState: harness.saveState(),
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => fanOutLoadActorByIDAsync(vc, actor.id),
+      verify: (entity: BenchActorEntity | null) => {
+        assert.equal(entity?.getID(), actor.id);
+      },
+    };
+  }),
+
+  defineScenario('polymorphic loadMany (100 IDs, 4 subtypes, 50 cached)', async (harness) => {
+    const actorLoader = getBenchActorLoader();
+    const actors = seedActors(harness, 100);
+    const ids = actors.map(({ id }) => id);
+    await actorLoader.loader(harness.createViewerContext()).loadManyByIDsAsync(ids.slice(0, 50));
+    return {
+      restoreState: harness.saveState(),
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => actorLoader.loader(vc).loadManyByIDsAsync(ids),
+      verify: (entities: ReadonlyMap<string, BenchActorEntity>) => {
+        assert.equal(entities.size, ids.length);
+        for (const actor of actors) {
+          const entity = entities.get(actor.id);
+          assert.ok(entity instanceof benchActorClassesByKind[actor.kind]);
+          assert.equal(entity.getID(), actor.id);
+        }
+      },
+    };
+  }),
+
+  defineScenario('4-loader fan-out loadMany (100 IDs, 4 subtypes, 50 cached)', async (harness) => {
+    const actors = seedActors(harness, 100);
+    const ids = actors.map(({ id }) => id);
+    await fanOutLoadManyActorsByIDsAsync(harness.createViewerContext(), ids.slice(0, 50));
+    return {
+      restoreState: harness.saveState(),
+      createInput: harness.createViewerContext,
+      run: (vc: ViewerContext) => fanOutLoadManyActorsByIDsAsync(vc, ids),
+      verify: (entities: ReadonlyMap<string, BenchActorEntity>) => {
+        assert.equal(entities.size, ids.length);
+        for (const actor of actors) {
+          const entity = entities.get(actor.id);
+          assert.ok(entity instanceof benchActorClassesByKind[actor.kind]);
+          assert.equal(entity.getID(), actor.id);
         }
       },
     };
@@ -380,6 +515,29 @@ function seedUsers({ database }: Harness, count: number): [BenchUserFields, ...B
   return users;
 }
 
+const BENCH_ACTOR_KINDS: readonly BenchActorKind[] = ['regular', 'sso', 'robot', 'partner'];
+
+function seedActors(
+  { database }: Harness,
+  count: number,
+): [BenchActorFields, ...BenchActorFields[]] {
+  const createActor = (index: number): BenchActorFields => {
+    const kind = BENCH_ACTOR_KINDS[index % BENCH_ACTOR_KINDS.length]!;
+    return {
+      id: createUUID(index),
+      kind,
+      username: kind === 'robot' ? null : `actor_${index}`,
+      email: kind === 'regular' || kind === 'partner' ? `actor${index}@example.com` : null,
+    };
+  };
+  const actors: [BenchActorFields, ...BenchActorFields[]] = [createActor(0)];
+  while (actors.length < count) {
+    actors.push(createActor(actors.length));
+  }
+  database.tables.set(benchActorConfiguration.tableName, actors);
+  return actors;
+}
+
 function seedItems({ database }: Harness, items: readonly Omit<BenchItemFields, 'id'>[]): void {
   database.tables.set(
     benchItemConfiguration.tableName,
@@ -389,4 +547,64 @@ function seedItems({ database }: Harness, items: readonly Omit<BenchItemFields, 
 
 function createUUID(index: number): string {
   return `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+}
+
+async function handleActorMismatchAsync<T>(promise: Promise<T>): Promise<T | null> {
+  try {
+    return await promise;
+  } catch (e) {
+    if (e instanceof BenchActorTypeMismatchError) {
+      return null;
+    }
+    throw e;
+  }
+}
+
+async function fanOutLoadActorByIDAsync(
+  viewerContext: ViewerContext,
+  id: string,
+): Promise<BenchActorEntity | null> {
+  const [regular, sso, robot, partner] = await Promise.all([
+    handleActorMismatchAsync(
+      BenchRegularActorEntity.loader(viewerContext).loadByIDNullableAsync(id),
+    ),
+    handleActorMismatchAsync(BenchSSOActorEntity.loader(viewerContext).loadByIDNullableAsync(id)),
+    handleActorMismatchAsync(BenchRobotActorEntity.loader(viewerContext).loadByIDNullableAsync(id)),
+    handleActorMismatchAsync(
+      BenchPartnerActorEntity.loader(viewerContext).loadByIDNullableAsync(id),
+    ),
+  ]);
+  return regular ?? sso ?? robot ?? partner;
+}
+
+async function fanOutLoadManyActorsByIDsAsync(
+  viewerContext: ViewerContext,
+  ids: readonly string[],
+): Promise<ReadonlyMap<string, BenchActorEntity>> {
+  const [regularMap, ssoMap, robotMap, partnerMap] = await Promise.all([
+    BenchRegularActorEntity.loaderWithAuthorizationResults(
+      viewerContext,
+    ).loadManyByIDsNullableAsync(ids),
+    BenchSSOActorEntity.loaderWithAuthorizationResults(viewerContext).loadManyByIDsNullableAsync(
+      ids,
+    ),
+    BenchRobotActorEntity.loaderWithAuthorizationResults(viewerContext).loadManyByIDsNullableAsync(
+      ids,
+    ),
+    BenchPartnerActorEntity.loaderWithAuthorizationResults(
+      viewerContext,
+    ).loadManyByIDsNullableAsync(ids),
+  ]);
+  const entities = new Map<string, BenchActorEntity>();
+  const maps = [regularMap, ssoMap, robotMap, partnerMap];
+  for (const id of ids) {
+    for (const map of maps) {
+      const entityResult = map.get(id);
+      if (entityResult?.ok) {
+        entities.set(id, entityResult.value);
+        break;
+      }
+    }
+  }
+  return entities;
 }

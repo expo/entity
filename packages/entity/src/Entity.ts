@@ -1,3 +1,5 @@
+import invariant from 'invariant';
+
 import type {
   AuthorizationResultBasedCreateMutator,
   AuthorizationResultBasedDeleteMutator,
@@ -353,4 +355,55 @@ export interface IEntityClass<
     TPrivacyPolicy,
     TSelectedFields
   >;
+}
+
+/**
+ * Constructor reference for an entity class, matching both concrete classes (`typeof MyEntity`)
+ * and `IEntityClass` references without over-constraining constructor parameter types.
+ */
+export type EntityClassConstructor<TEntity = ReadonlyEntity<any, any, any, any>> = {
+  readonly name: string;
+  new (...args: never[]): TEntity;
+};
+
+/**
+ * Single entity class or non-empty set of entity classes identifying the target of a loader or
+ * error.
+ */
+export type EntityClassTarget<TEntity = ReadonlyEntity<any, any, any, any>> =
+  | EntityClassConstructor<TEntity>
+  | ReadonlySet<EntityClassConstructor<TEntity>>;
+
+/**
+ * Resolve a single entity class or non-empty set of entity classes into an immutable target
+ * snapshot, its display name, and whether the target is polymorphic (a set of classes rather than
+ * a single class).
+ *
+ * @internal
+ */
+export function resolveEntityClassTarget<TEntity = ReadonlyEntity<any, any, any, any>>(
+  entityClassOrClasses: EntityClassTarget<TEntity>,
+): {
+  readonly entityTarget: EntityClassTarget<TEntity>;
+  readonly entityName: string;
+  readonly isPolymorphic: boolean;
+} {
+  if (typeof entityClassOrClasses === 'function') {
+    return {
+      entityTarget: entityClassOrClasses,
+      entityName: entityClassOrClasses.name,
+      isPolymorphic: false,
+    };
+  }
+  const snapshot = new Set(entityClassOrClasses);
+  const names: string[] = [];
+  for (const entityClass of snapshot) {
+    names.push(entityClass.name);
+  }
+  invariant(names.length > 0, 'Entity class set must not be empty');
+  return {
+    entityTarget: snapshot,
+    entityName: names.join(' | '),
+    isPolymorphic: true,
+  };
 }

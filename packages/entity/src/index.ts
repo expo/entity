@@ -44,6 +44,7 @@ export * from './IEntityCacheAdapter.ts';
 export * from './IEntityCacheAdapterProvider.ts';
 export * from './IEntityDatabaseAdapterProvider.ts';
 export * from './IEntityGenericCacher.ts';
+export * from './PolymorphicEntityLoader.ts';
 export * from './ReadonlyEntity.ts';
 export * from './ViewerContext.ts';
 export * from './ViewerScopedEntityCompanion.ts';

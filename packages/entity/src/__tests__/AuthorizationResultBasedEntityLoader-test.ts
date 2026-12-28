@@ -1,14 +1,20 @@
-import { enforceAsyncResult } from '@expo/results';
+import type { Result } from '@expo/results';
+import { enforceAsyncResult, result } from '@expo/results';
 import { describe, expect, it } from '@jest/globals';
 import { anyOfClass, anything, instance, mock, spy, verify, when } from 'ts-mockito';
 import { v4 as uuidv4 } from 'uuid';
 
 import { AuthorizationResultBasedEntityLoader } from '../AuthorizationResultBasedEntityLoader.ts';
+import { EnforcingEntityLoader } from '../EnforcingEntityLoader.ts';
+import type { EntityClassTarget } from '../Entity.ts';
 import { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
 import { EntityInvalidationUtils } from '../EntityInvalidationUtils.ts';
 import type { EntityPrivacyPolicyEvaluationContext } from '../EntityPrivacyPolicy.ts';
+import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
+import { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import { ViewerContext } from '../ViewerContext.ts';
 import { enforceResultsAsync } from '../entityUtils.ts';
+import { EntityInvalidFieldValueError } from '../errors/EntityInvalidFieldValueError.ts';
 import { EntityNotFoundError } from '../errors/EntityNotFoundError.ts';
 import {
   CompositeFieldHolder,
@@ -885,5 +891,346 @@ describe(AuthorizationResultBasedEntityLoader, () => {
     const results = await resultsPromise;
     expect(results.get(dateA)?.map((result) => result.enforceValue().getID())).toEqual([idA]);
     expect(results.get(dateB)?.map((result) => result.enforceValue().getID())).toEqual([idB]);
+  });
+
+  it('delegates validation and construction to EntityConstructionUtils overrides while checking duplicate rows first', async () => {
+    const viewerContext = instance(mock(ViewerContext));
+    const privacyPolicyEvaluationContext =
+      instance(
+        mock<
+          EntityPrivacyPolicyEvaluationContext<
+            TestFields,
+            'customIdField',
+            ViewerContext,
+            TestEntity
+          >
+        >(),
+      );
+    const metricsAdapter = instance(mock<IEntityMetricsAdapter>());
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const privacyPolicy = new TestEntityPrivacyPolicy();
+    const reservedId = uuidv4();
+    const reservedRow: TestFields = {
+      customIdField: reservedId,
+      testIndexedField: 'reserved-idx',
+      stringField: 'reserved-row',
+      intField: 7,
+      dateField: new Date(),
+      nullableField: null,
+    };
+    const duplicateRow: TestFields = {
+      ...reservedRow,
+      customIdField: uuidv4(),
+    };
+
+    const arrayOverrideError = new Error('blocked by array override');
+    let arrayOverrideCalls = 0;
+    class CustomConstructionUtils extends EntityConstructionUtils<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      TestEntityPrivacyPolicy,
+      keyof TestFields
+    > {
+      public override validateFieldAndValues<N extends keyof TestFields>(
+        fieldName: N,
+        fieldValues: readonly TestFields[N][],
+      ): void {
+        if (fieldName === 'stringField' && fieldValues.includes('reserved' as TestFields[N])) {
+          throw new Error('Reserved stringField value');
+        }
+        super.validateFieldAndValues(fieldName, fieldValues);
+      }
+
+      public override async constructAndAuthorizeEntitiesArrayAsync(
+        fieldObjects: readonly Readonly<TestFields>[],
+      ): Promise<readonly Result<TestEntity>[]> {
+        arrayOverrideCalls++;
+        if (fieldObjects.some((row) => row.stringField === 'reserved-row')) {
+          return fieldObjects.map(() => result(arrayOverrideError));
+        }
+        return await super.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
+      }
+    }
+
+    const createUtils = (): CustomConstructionUtils =>
+      new CustomConstructionUtils(
+        viewerContext,
+        queryContext,
+        privacyPolicyEvaluationContext,
+        testEntityConfiguration,
+        TestEntity,
+        undefined,
+        privacyPolicy,
+        metricsAdapter,
+      );
+
+    // Custom validateFieldAndValues blocks single, batch, and composite loads before I/O
+    const idleDataManagerMock = mock<EntityDataManager<TestFields, 'customIdField'>>();
+    const validatingLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(idleDataManagerMock),
+      createUtils(),
+    );
+    await expect(
+      validatingLoader.loadByFieldEqualingAsync('stringField', 'reserved'),
+    ).rejects.toThrow('Reserved stringField value');
+    await expect(
+      validatingLoader.loadManyByFieldEqualingManyAsync('stringField', ['reserved']),
+    ).rejects.toThrow('Reserved stringField value');
+    await expect(
+      validatingLoader.loadByCompositeFieldEqualingAsync(['stringField', 'intField'], {
+        stringField: 'reserved',
+        intField: 1,
+      }),
+    ).rejects.toThrow('Reserved stringField value');
+    verify(idleDataManagerMock.loadManyEqualingAsync(anything(), anything(), anything())).never();
+
+    // Single, unique, composite, and batch loads route through construction overrides
+    const singleRowDataManagerMock = mock<EntityDataManager<TestFields, 'customIdField'>>();
+    when(
+      singleRowDataManagerMock.loadManyEqualingAsync(queryContext, anything(), anything()),
+    ).thenCall(
+      async (_qc, _loadKey, loadValues: readonly any[]) =>
+        new Map(loadValues.map((v) => [v, [reservedRow]])),
+    );
+    const singleRowLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(singleRowDataManagerMock),
+      createUtils(),
+    );
+    expect((await singleRowLoader.loadByIDAsync(reservedId)).enforceError()).toBe(
+      arrayOverrideError,
+    );
+    expect(
+      (await singleRowLoader.loadByFieldEqualingAsync(
+        'stringField',
+        'reserved-row',
+      ))!.enforceError(),
+    ).toBe(arrayOverrideError);
+    expect(
+      (await singleRowLoader.loadByCompositeFieldEqualingAsync(['stringField', 'intField'], {
+        stringField: 'reserved-row',
+        intField: 7,
+      }))!.enforceError(),
+    ).toBe(arrayOverrideError);
+    expect(arrayOverrideCalls).toBe(3);
+
+    // Duplicate rows on unique loads throw before invoking construction overrides
+    const dupDataManagerMock = mock<EntityDataManager<TestFields, 'customIdField'>>();
+    when(dupDataManagerMock.loadManyEqualingAsync(queryContext, anything(), anything())).thenCall(
+      async (_qc, _loadKey, loadValues: readonly any[]) =>
+        new Map(loadValues.map((v) => [v, [reservedRow, duplicateRow]])),
+    );
+    const dupLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(dupDataManagerMock),
+      createUtils(),
+    );
+    arrayOverrideCalls = 0;
+    await expect(dupLoader.loadByFieldEqualingAsync('stringField', 'reserved-row')).rejects.toThrow(
+      'Multiple entities of type TestEntity',
+    );
+    await expect(
+      dupLoader.loadByCompositeFieldEqualingAsync(['stringField', 'intField'], {
+        stringField: 'reserved-row',
+        intField: 7,
+      }),
+    ).rejects.toThrow('Multiple entities of type TestEntity');
+    expect(arrayOverrideCalls).toBe(0);
+
+    // Map-level override also runs consistently across loadByIDAsync, loadByIDNullableAsync, and
+    // loadByFieldEqualingAsync, while duplicate rows still fail before invoking it
+    const mapOverrideError = new Error('blocked by map override');
+    let mapOverrideCalls = 0;
+    class MapOverrideConstructionUtils extends EntityConstructionUtils<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      TestEntityPrivacyPolicy,
+      keyof TestFields
+    > {
+      public override async constructAndAuthorizeEntitiesAsync<K>(
+        map: ReadonlyMap<K, readonly Readonly<TestFields>[]>,
+      ): Promise<ReadonlyMap<K, readonly Result<TestEntity>[]>> {
+        mapOverrideCalls++;
+        const out = new Map<K, readonly Result<TestEntity>[]>();
+        for (const [k, rows] of map) {
+          out.set(
+            k,
+            rows.map(() => result(mapOverrideError)),
+          );
+        }
+        return out;
+      }
+    }
+    const createMapOverrideUtils = (): MapOverrideConstructionUtils =>
+      new MapOverrideConstructionUtils(
+        viewerContext,
+        queryContext,
+        privacyPolicyEvaluationContext,
+        testEntityConfiguration,
+        TestEntity,
+        undefined,
+        privacyPolicy,
+        metricsAdapter,
+      );
+    const mapLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(singleRowDataManagerMock),
+      createMapOverrideUtils(),
+    );
+    expect((await mapLoader.loadByIDAsync(reservedId)).enforceError()).toBe(mapOverrideError);
+    expect((await mapLoader.loadByIDNullableAsync(reservedId))!.enforceError()).toBe(
+      mapOverrideError,
+    );
+    expect(
+      (await mapLoader.loadByFieldEqualingAsync('stringField', 'reserved-row'))!.enforceError(),
+    ).toBe(mapOverrideError);
+    expect(mapOverrideCalls).toBe(3);
+
+    mapOverrideCalls = 0;
+    const dupMapLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      TestEntity,
+      instance(dupDataManagerMock),
+      createMapOverrideUtils(),
+    );
+    await expect(
+      dupMapLoader.loadByFieldEqualingAsync('stringField', 'reserved-row'),
+    ).rejects.toThrow('Multiple entities of type TestEntity');
+    expect(mapOverrideCalls).toBe(0);
+  });
+
+  it('preserves viewer, privacy policy, and selected field type inference on direct constructor calls', async () => {
+    class CustomViewerContext extends ViewerContext {
+      readonly customViewerTag = 'custom';
+    }
+    class RestrictedPrivacyPolicy extends EntityPrivacyPolicy<
+      TestFields,
+      'customIdField',
+      CustomViewerContext,
+      RestrictedEntity,
+      'customIdField' | 'stringField'
+    > {}
+    class RestrictedEntity extends ReadonlyEntity<
+      TestFields,
+      'customIdField',
+      CustomViewerContext,
+      'customIdField' | 'stringField'
+    > {
+      static defineCompanionDefinition(): {
+        readonly entityClass: typeof RestrictedEntity;
+        readonly entityConfiguration: typeof testEntityConfiguration;
+        readonly privacyPolicyClass: typeof RestrictedPrivacyPolicy;
+        readonly entitySelectedFields: readonly ('customIdField' | 'stringField')[];
+      } {
+        return {
+          entityClass: RestrictedEntity,
+          entityConfiguration: testEntityConfiguration,
+          privacyPolicyClass: RestrictedPrivacyPolicy,
+          entitySelectedFields: ['customIdField', 'stringField'],
+        };
+      }
+    }
+
+    const checkInference = async (
+      queryContext: ReturnType<StubQueryContextProvider['getQueryContext']>,
+      dataManager: EntityDataManager<TestFields, 'customIdField'>,
+      utils: EntityConstructionUtils<
+        TestFields,
+        'customIdField',
+        CustomViewerContext,
+        RestrictedEntity,
+        RestrictedPrivacyPolicy,
+        'customIdField' | 'stringField'
+      >,
+      unionTarget: EntityClassTarget<RestrictedEntity>,
+    ): Promise<void> => {
+      const restrictedLoader = new AuthorizationResultBasedEntityLoader(
+        queryContext,
+        testEntityConfiguration,
+        RestrictedEntity,
+        dataManager,
+        utils,
+      );
+      const enforcingRestricted = new EnforcingEntityLoader(restrictedLoader);
+
+      // @ts-expect-error - intField is not in restricted selection
+      await restrictedLoader.loadByFieldEqualingAsync('intField', 1);
+      // @ts-expect-error - intField is not in restricted enforcing selection
+      await enforcingRestricted.loadByFieldEqualingAsync('intField', 1);
+      const invalidStringLoader = new AuthorizationResultBasedEntityLoader(
+        queryContext,
+        testEntityConfiguration,
+        // @ts-expect-error - loader expects an entity class or ReadonlySet of entity classes, not a string
+        'RestrictedEntity',
+        dataManager,
+        utils,
+      );
+      const unionTargetLoader = new AuthorizationResultBasedEntityLoader(
+        queryContext,
+        testEntityConfiguration,
+        unionTarget,
+        dataManager,
+        utils,
+      );
+      await unionTargetLoader.loadByFieldEqualingAsync('stringField', 'ok');
+      // @ts-expect-error - intField is not in restricted union-target selection
+      await unionTargetLoader.loadByFieldEqualingAsync('intField', 1);
+      const unionError = new EntityInvalidFieldValueError(unionTarget, 'stringField', 'bad');
+      void [invalidStringLoader, unionTargetLoader, unionError];
+    };
+
+    expect(typeof checkInference).toBe('function');
+
+    // Mutating the caller's entity class Set after construction does not affect EntityNotFoundError
+    const mutableTargetSet = new Set([RestrictedEntity]);
+    const mockDataManager = mock<EntityDataManager<TestFields, 'customIdField'>>();
+    when(mockDataManager.loadManyEqualingAsync(anything(), anything(), anything())).thenCall(
+      (_qc, _loadKey, loadValues: readonly SingleFieldValueHolder<TestFields, 'customIdField'>[]) =>
+        Promise.resolve(new Map(loadValues.map((value) => [value, []]))),
+    );
+    const mockUtilsMock =
+      mock<
+        EntityConstructionUtils<
+          TestFields,
+          'customIdField',
+          CustomViewerContext,
+          RestrictedEntity,
+          RestrictedPrivacyPolicy,
+          'customIdField' | 'stringField'
+        >
+      >();
+    when(mockUtilsMock.constructAndAuthorizeEntitiesAsync(anything())).thenCall(
+      (map: ReadonlyMap<string, readonly Readonly<TestFields>[]>) =>
+        Promise.resolve(new Map(Array.from(map.keys(), (key) => [key, []]))),
+    );
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const snapshotLoader = new AuthorizationResultBasedEntityLoader(
+      queryContext,
+      testEntityConfiguration,
+      mutableTargetSet,
+      instance(mockDataManager),
+      instance(mockUtilsMock),
+    );
+    mutableTargetSet.clear();
+    const notFoundResult = await snapshotLoader.loadByIDAsync('missing-id');
+    expect(notFoundResult.ok).toBe(false);
+    expect(notFoundResult.reason).toBeInstanceOf(EntityNotFoundError);
+    expect(notFoundResult.reason?.message).toBe(
+      'Entity not found: RestrictedEntity (customIdField = missing-id)',
+    );
   });
 });

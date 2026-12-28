@@ -1,11 +1,12 @@
-import type { IEntityClass } from '../Entity.ts';
+import type { EntityClassConstructor, IEntityClass } from '../Entity.ts';
+import { resolveEntityClassTarget } from '../Entity.ts';
 import type { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
 import { EntityError, EntityErrorCode, EntityErrorState } from './EntityError.ts';
 
 /**
- * Options for constructing an {@link EntityNotFoundError} from a failed load.
+ * Options for constructing an {@link EntityNotFoundError} from a failed single-class load.
  */
 export type EntityNotFoundOptions<
   TFields extends Record<string, any>,
@@ -30,6 +31,19 @@ export type EntityNotFoundOptions<
     TPrivacyPolicy,
     TSelectedFields
   >;
+  fieldName: N;
+  fieldValue: TFields[N];
+};
+
+/**
+ * Options for constructing an {@link EntityNotFoundError} from a failed polymorphic load.
+ */
+export type PolymorphicEntityNotFoundOptions<
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+  N extends keyof TFields,
+> = {
+  entityClasses: ReadonlySet<EntityClassConstructor<ReadonlyEntity<TFields, TIDField, any, any>>>;
   fieldName: N;
   fieldValue: TFields[N];
 };
@@ -76,6 +90,15 @@ export class EntityNotFoundError<
       TSelectedFields
     >,
   );
+  constructor(
+    options:
+      | PolymorphicEntityNotFoundOptions<TFields, TIDField, N>
+      | {
+          entityClass: EntityClassConstructor<ReadonlyEntity<TFields, TIDField, any, any>>;
+          fieldName: N;
+          fieldValue: TFields[N];
+        },
+  );
 
   constructor(
     messageOrOptions:
@@ -88,13 +111,24 @@ export class EntityNotFoundError<
           TPrivacyPolicy,
           N,
           TSelectedFields
-        >,
+        >
+      | PolymorphicEntityNotFoundOptions<TFields, TIDField, N>
+      | {
+          entityClass: EntityClassConstructor<ReadonlyEntity<TFields, TIDField, any, any>>;
+          fieldName: N;
+          fieldValue: TFields[N];
+        },
   ) {
     if (typeof messageOrOptions === 'string') {
       super(messageOrOptions);
     } else {
+      const { entityName } = resolveEntityClassTarget(
+        'entityClasses' in messageOrOptions
+          ? messageOrOptions.entityClasses
+          : messageOrOptions.entityClass,
+      );
       super(
-        `Entity not found: ${messageOrOptions.entityClass.name} (${String(messageOrOptions.fieldName)} = ${messageOrOptions.fieldValue})`,
+        `Entity not found: ${entityName} (${String(messageOrOptions.fieldName)} = ${messageOrOptions.fieldValue})`,
       );
     }
   }

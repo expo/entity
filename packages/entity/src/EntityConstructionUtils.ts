@@ -3,7 +3,7 @@ import type { Result } from '@expo/results';
 import { asyncResult, result } from '@expo/results';
 import invariant from 'invariant';
 
-import type { IEntityClass } from './Entity.ts';
+import type { EntityClassTarget, IEntityClass } from './Entity.ts';
 import type { EntityConfiguration } from './EntityConfiguration.ts';
 import type {
   EntityPrivacyPolicy,
@@ -17,6 +17,32 @@ import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueEr
 import { isSchemaOnlyFieldsObject } from './internal/EntityFieldTransformationUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { mapMapAsync } from './utils/collections/maps.ts';
+
+/**
+ * Internal row construction, authorization, and field validation interface shared between
+ * single-class `EntityConstructionUtils` and `PolymorphicEntityLoader`.
+ *
+ * @internal
+ */
+export interface IEntityConstructionUtils<
+  TFields extends Record<string, any>,
+  TEntity extends ReadonlyEntity<TFields, any, any, any>,
+  TSelectedFields extends keyof TFields = keyof TFields,
+> {
+  constructAndAuthorizeEntityAsync(
+    fieldsObject: Readonly<TFields>,
+  ): Promise<Result<TEntity> | null>;
+  constructAndAuthorizeEntitiesArrayAsync(
+    fieldObjects: readonly Readonly<TFields>[],
+  ): Promise<readonly Result<TEntity>[]>;
+  constructAndAuthorizeEntitiesAsync<K>(
+    map: ReadonlyMap<K, readonly Readonly<TFields>[]>,
+  ): Promise<ReadonlyMap<K, readonly Result<TEntity>[]>>;
+  validateFieldAndValues<N extends keyof Pick<TFields, TSelectedFields>>(
+    fieldName: N,
+    fieldValues: readonly TFields[N][],
+  ): void;
+}
 
 /**
  * Common entity loader utilities for entity construction and authorization.
@@ -35,7 +61,7 @@ export class EntityConstructionUtils<
     TSelectedFields
   >,
   TSelectedFields extends keyof TFields,
-> {
+> implements IEntityConstructionUtils<TFields, TEntity, TSelectedFields> {
   constructor(
     private readonly viewerContext: TViewerContext,
     private readonly queryContext: EntityQueryContext,
@@ -155,14 +181,7 @@ export class EntityConstructionUtils<
     fieldName: N,
     fieldValues: readonly TFields[N][],
   ): void {
-    const fieldDefinition = this.entityConfiguration.schema.get(fieldName);
-    invariant(fieldDefinition, 'must have field definition for field = %s', String(fieldName));
-    for (const fieldValue of fieldValues) {
-      const isInputValid = fieldDefinition.validateInputValue(fieldValue);
-      if (!isInputValid) {
-        throw new EntityInvalidFieldValueError(this.entityClass, fieldName, fieldValue);
-      }
-    }
+    validateEntityFieldValues(this.entityConfiguration, this.entityClass, fieldName, fieldValues);
   }
 
   private tryConstructEntities(fieldsObjects: readonly TFields[]): readonly Result<TEntity>[] {
@@ -177,6 +196,30 @@ export class EntityConstructionUtils<
         throw e;
       }
       return result(e);
+    }
+  }
+}
+
+/** @internal */
+export function validateEntityFieldValues<
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+  N extends keyof TFields,
+>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  entityClassOrClasses:
+    | IEntityClass<TFields, TIDField, any, any, any, any>
+    | EntityClassTarget<ReadonlyEntity<TFields, TIDField, any, any>>,
+  fieldName: N,
+  fieldValues: readonly TFields[N][],
+): void {
+  const fieldDefinition = entityConfiguration.schema.get(fieldName);
+  if (!fieldDefinition) {
+    invariant(false, 'must have field definition for field = %s', String(fieldName));
+  }
+  for (const fieldValue of fieldValues) {
+    if (!fieldDefinition.validateInputValue(fieldValue)) {
+      throw new EntityInvalidFieldValueError(entityClassOrClasses, fieldName, fieldValue);
     }
   }
 }
