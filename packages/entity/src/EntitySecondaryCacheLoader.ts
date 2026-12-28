@@ -6,7 +6,7 @@ import type { EntityPrivacyPolicy } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext } from './EntityQueryContext.ts';
 import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
-import { mapMap } from './utils/collections/maps.ts';
+import { mapMapAsync } from './utils/collections/maps.ts';
 
 /**
  * An interface that knows how to load many objects from a cache by load params and invalidate
@@ -84,11 +84,11 @@ export abstract class EntitySecondaryCacheLoader<
       this.fetchObjectsFromDatabaseAsync.bind(this),
     );
 
-    // convert value to and from array to reuse complex code
-    const entitiesMap = await this.constructionUtils.constructAndAuthorizeEntitiesAsync(
-      mapMap(loadParamsToFieldObjects, (fieldObject) => (fieldObject ? [fieldObject] : [])),
+    return await mapMapAsync(loadParamsToFieldObjects, async (fieldObject) =>
+      fieldObject
+        ? await this.constructionUtils.constructAndAuthorizeEntityAsync(fieldObject)
+        : null,
     );
-    return mapMap(entitiesMap, (fieldObjects) => fieldObjects[0] ?? null);
   }
 
   /**
