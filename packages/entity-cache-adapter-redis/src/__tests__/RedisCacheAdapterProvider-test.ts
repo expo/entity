@@ -58,4 +58,25 @@ describe(RedisCacheAdapterProvider, () => {
       [...oldKeys, singleKey('name', 'new'), compositeKey(id, 'new')],
     ]);
   });
+
+  it('writes database hits and misses in one Redis transaction on mixed reads', async () => {
+    const { viewerContext, set, exec } = setUpRedis();
+    const entity = await RedisTestEntity.creator(viewerContext)
+      .setField('name', 'found')
+      .setField('dateField', null)
+      .setField('bufferField', null)
+      .createAsync();
+
+    set.mockClear();
+    exec.mockClear();
+    const results = await RedisTestEntity.loader(viewerContext).loadManyByFieldEqualingManyAsync(
+      'name',
+      ['found', 'missing'],
+    );
+    expect(results.get('found')).toHaveLength(1);
+    expect(results.get('found')![0]!.getID()).toBe(entity.getID());
+    expect(results.get('missing')).toEqual([]);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(set).toHaveBeenCalledTimes(2);
+  });
 });

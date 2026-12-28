@@ -20,19 +20,17 @@ export interface IEntityGenericCacher<
   loadManyAsync(keys: readonly string[]): Promise<ReadonlyMap<string, CacheLoadResult<TFields>>>;
 
   /**
-   * Cache many objects for specified keys.
+   * Cache objects for specified keys and negatively cache keys not found in the backing datastore.
+   * Subsequent loads for negatively cached keys (without calling invalidate) may return a negative
+   * CacheLoadResult.
    *
    * @param objectMap - map from cache key to object to cache for key
+   * @param missKeys - cache keys to cache negatively
    */
-  cacheManyAsync(objectMap: ReadonlyMap<string, Readonly<TFields>>): Promise<void>;
-
-  /**
-   * Negatively-cache specified keys. Subsequent loads for these keys (without calling invalidate) may
-   * return a negative CacheLoadResult
-   *
-   * @param keys - keys to cache negatively
-   */
-  cacheDBMissesAsync(keys: readonly string[]): Promise<void>;
+  cacheHitsAndMissesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void>;
 
   /**
    * Invalidate specified keys in cache. Subsequent loads for these keys may return a cache miss.

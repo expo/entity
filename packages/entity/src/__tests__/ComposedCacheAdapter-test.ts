@@ -74,23 +74,20 @@ class TestLocalCacheAdapter<
     return cacheResults;
   }
 
-  public async cacheManyAsync<
+  public async cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>): Promise<void> {
+  >(
+    key: TLoadKey,
+    objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    missValues: readonly TLoadValue[],
+  ): Promise<void> {
     for (const [value, item] of objectMap) {
       const cacheKey = this.makeCacheKey(key, value);
       this.cache.set(cacheKey, item);
     }
-  }
-
-  public async cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    for (const value of values) {
+    for (const value of missValues) {
       const cacheKey = this.makeCacheKey(key, value);
       this.cache.set(cacheKey, DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
     }
@@ -164,8 +161,7 @@ function makeRecordingCacheAdapter(
       values.forEach((value) => results.set(value, { status: CacheStatus.MISS }));
       return results;
     },
-    cacheManyAsync: record('cacheMany'),
-    cacheDBMissesAsync: record('cacheDBMisses'),
+    cacheHitsAndMissesAsync: record('cacheHitsAndMisses'),
     invalidateKeyValuePairsAsync: record('invalidateKeyValuePairs'),
     ...overrides,
   };
@@ -179,12 +175,9 @@ describe(ComposedEntityCacheAdapter, () => {
       const cacheHits = new Map<SingleFieldValueHolder<BlahFields, 'id'>, Readonly<BlahFields>>([
         [new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }],
       ]);
-      await primaryCacheAdapter.cacheManyAsync(
+      await primaryCacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
-      );
-      await primaryCacheAdapter.cacheDBMissesAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [new SingleFieldValueHolder('test-id-2')],
       );
 
@@ -216,12 +209,9 @@ describe(ComposedEntityCacheAdapter, () => {
       const cacheHits = new Map<SingleFieldValueHolder<BlahFields, 'id'>, Readonly<BlahFields>>([
         [new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }],
       ]);
-      await fallbackCacheAdapter.cacheManyAsync(
+      await fallbackCacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
-      );
-      await fallbackCacheAdapter.cacheDBMissesAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [new SingleFieldValueHolder('test-id-2')],
       );
 
@@ -253,12 +243,9 @@ describe(ComposedEntityCacheAdapter, () => {
       const cacheHits = new Map<SingleFieldValueHolder<BlahFields, 'id'>, Readonly<BlahFields>>([
         [new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }],
       ]);
-      await fallbackCacheAdapter.cacheManyAsync(
+      await fallbackCacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
-      );
-      await fallbackCacheAdapter.cacheDBMissesAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [new SingleFieldValueHolder('test-id-2')],
       );
 
@@ -331,8 +318,8 @@ describe(ComposedEntityCacheAdapter, () => {
     });
   });
 
-  describe('cacheManyAsync', () => {
-    it('correctly caches all objects', async () => {
+  describe('cacheHitsAndMissesAsync', () => {
+    it('correctly caches hits and misses in lower layers first', async () => {
       const {
         primaryCache,
         primaryCacheAdapter,
@@ -340,57 +327,80 @@ describe(ComposedEntityCacheAdapter, () => {
         fallbackCacheAdapter,
         cacheAdapter,
       } = makeTestCacheAdapters();
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
 
-      await cacheAdapter.cacheManyAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
+        [new SingleFieldValueHolder('test-id-2')],
       );
 
-      const primaryLocalMemoryCacheKey = primaryCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
-      );
-      expect(primaryCache.get(primaryLocalMemoryCacheKey)).toMatchObject({
-        id: 'test-id-1',
-      });
+      expect(
+        primaryCache.get(
+          primaryCacheAdapter['makeCacheKey'](idKey, new SingleFieldValueHolder('test-id-1')),
+        ),
+      ).toMatchObject({ id: 'test-id-1' });
+      expect(
+        primaryCache.get(
+          primaryCacheAdapter['makeCacheKey'](idKey, new SingleFieldValueHolder('test-id-2')),
+        ),
+      ).toBe(DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
+      expect(
+        fallbackCache.get(
+          fallbackCacheAdapter['makeCacheKey'](idKey, new SingleFieldValueHolder('test-id-1')),
+        ),
+      ).toMatchObject({ id: 'test-id-1' });
+      expect(
+        fallbackCache.get(
+          fallbackCacheAdapter['makeCacheKey'](idKey, new SingleFieldValueHolder('test-id-2')),
+        ),
+      ).toBe(DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
 
-      const fallbackLocalMemoryCacheKey = fallbackCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
-      );
-      expect(fallbackCache.get(fallbackLocalMemoryCacheKey)).toMatchObject({
-        id: 'test-id-1',
-      });
-    });
-  });
-
-  describe('cacheDBMissesAsync', () => {
-    it('correctly caches misses', async () => {
-      const {
-        primaryCache,
-        primaryCacheAdapter,
-        fallbackCache,
-        fallbackCacheAdapter,
-        cacheAdapter,
-      } = makeTestCacheAdapters();
-
-      await cacheAdapter.cacheDBMissesAsync(new SingleFieldHolder<BlahFields, 'id', 'id'>('id'), [
-        new SingleFieldValueHolder('test-id-1'),
+      const calls: string[] = [];
+      let resolveFallback!: () => void;
+      const recordingComposed = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('fallback', calls, {
+          cacheHitsAndMissesAsync: async () => {
+            calls.push('fallback start');
+            await new Promise<void>((resolve) => {
+              resolveFallback = resolve;
+            });
+            calls.push('fallback end');
+          },
+        }),
       ]);
+      const writePromise = recordingComposed.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([[new SingleFieldValueHolder('a'), { id: 'a' }]]),
+        [new SingleFieldValueHolder('b')],
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(calls).toEqual(['fallback start']);
 
-      const primaryLocalMemoryCacheKey = primaryCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
-      );
-      expect(primaryCache.get(primaryLocalMemoryCacheKey)).toBe(DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
+      resolveFallback();
+      await writePromise;
+      expect(calls).toEqual(['fallback start', 'fallback end', 'primary cacheHitsAndMisses']);
 
-      const fallbackLocalMemoryCacheKey = fallbackCacheAdapter['makeCacheKey'](
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
-        new SingleFieldValueHolder('test-id-1'),
-      );
-      expect(fallbackCache.get(fallbackLocalMemoryCacheKey)).toBe(
-        DOES_NOT_EXIST_LOCAL_MEMORY_CACHE,
-      );
+      calls.length = 0;
+      const fallbackError = new Error('fallback write failed');
+      const failingComposed = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('primary', calls),
+        makeRecordingCacheAdapter('fallback', calls, {
+          cacheHitsAndMissesAsync: async () => {
+            calls.push('fallback cacheHitsAndMisses');
+            throw fallbackError;
+          },
+        }),
+      ]);
+      await expect(
+        failingComposed.cacheHitsAndMissesAsync(
+          idKey,
+          new Map([[new SingleFieldValueHolder('a'), { id: 'a' }]]),
+          [],
+        ),
+      ).rejects.toBe(fallbackError);
+      expect(calls).toEqual(['fallback cacheHitsAndMisses']);
     });
   });
 
@@ -407,20 +417,14 @@ describe(ComposedEntityCacheAdapter, () => {
       const cacheHits = new Map<SingleFieldValueHolder<BlahFields, 'id'>, Readonly<BlahFields>>([
         [new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }],
       ]);
-      await primaryCacheAdapter.cacheManyAsync(
+      await primaryCacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
-      );
-      await primaryCacheAdapter.cacheDBMissesAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [new SingleFieldValueHolder('test-id-2')],
       );
-      await fallbackCacheAdapter.cacheManyAsync(
+      await fallbackCacheAdapter.cacheHitsAndMissesAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
-      );
-      await fallbackCacheAdapter.cacheDBMissesAsync(
-        new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         [new SingleFieldValueHolder('test-id-2')],
       );
 

@@ -88,14 +88,14 @@ export class GenericLocalMemoryCacher<
     return cacheResults;
   }
 
-  public async cacheManyAsync(objectMap: ReadonlyMap<string, Readonly<TFields>>): Promise<void> {
+  public async cacheHitsAndMissesAsync(
+    objectMap: ReadonlyMap<string, Readonly<TFields>>,
+    missKeys: readonly string[],
+  ): Promise<void> {
     for (const [key, item] of objectMap) {
       this.localMemoryCache.set(key, item);
     }
-  }
-
-  public async cacheDBMissesAsync(keys: readonly string[]): Promise<void> {
-    for (const key of keys) {
+    for (const key of missKeys) {
       this.localMemoryCache.set(key, DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
     }
   }

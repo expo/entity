@@ -71,10 +71,10 @@ export abstract class GenericSecondaryEntityCache<
         }
       }
 
-      await Promise.all([
-        this.cacher.cacheManyAsync(objectsToCache),
-        this.cacher.cacheDBMissesAsync(fetchMisses.map(this.constructCacheKey)),
-      ]);
+      await this.cacher.cacheHitsAndMissesAsync(
+        objectsToCache,
+        fetchMisses.map(this.constructCacheKey),
+      );
     }
 
     return results;

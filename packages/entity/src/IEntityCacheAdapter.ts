@@ -31,32 +31,19 @@ export interface IEntityCacheAdapter<
   ): Promise<ReadonlyMap<TLoadValue, CacheLoadResult<TFields>>>;
 
   /**
-   * Cache many objects fetched from the DB.
+   * Cache objects fetched from the database and negatively cache load values not found in the database.
    * @param key - load key to cache
    * @param objectMap - map from load value to object to cache for the key
+   * @param missValues - load values not found in the database to negatively cache
    */
-  cacheManyAsync<
+  cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(
     key: TLoadKey,
     objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
-  ): Promise<void>;
-
-  /**
-   * Negatively cache objects that could not be found in the cache or DB.
-   * @param key - load key to cache misses for
-   * @param values - load values for objects reported as CacheStatus.NEGATIVE
-   *                 in the cache and not found in the DB.
-   */
-  cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(
-    key: TLoadKey,
-    values: readonly TLoadValue[],
+    missValues: readonly TLoadValue[],
   ): Promise<void>;
 
   /**

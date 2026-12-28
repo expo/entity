@@ -79,14 +79,9 @@ export class ComposedEntityCacheAdapter<
         });
       }
 
-      const promises = [];
-      if (hitsToCache.size > 0) {
-        promises.push(cacheAdapter.cacheManyAsync(key, hitsToCache));
+      if (hitsToCache.size > 0 || negativesToCache.length > 0) {
+        await cacheAdapter.cacheHitsAndMissesAsync(key, hitsToCache, negativesToCache);
       }
-      if (negativesToCache.length > 0) {
-        promises.push(cacheAdapter.cacheDBMissesAsync(key, negativesToCache));
-      }
-      await Promise.all(promises);
     }
 
     for (const value of unfulfilledValues) {
@@ -96,27 +91,21 @@ export class ComposedEntityCacheAdapter<
     return retMap;
   }
 
-  public async cacheManyAsync<
+  public async cacheHitsAndMissesAsync<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>): Promise<void> {
-    // write to lower layers first
+  >(
+    key: TLoadKey,
+    objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
+    missValues: readonly TLoadValue[],
+  ): Promise<void> {
+    // Write lower layers first so a rejected lower-layer write does not populate higher layers,
+    // and a concurrent invalidation after a lower layer is written leaves already-written lower
+    // layers clean rather than letting them refill higher layers later
     for (let i = this.cacheAdapters.length - 1; i >= 0; i--) {
       const cacheAdapter = nullthrows(this.cacheAdapters[i]);
-      await cacheAdapter.cacheManyAsync(key, objectMap);
-    }
-  }
-
-  public async cacheDBMissesAsync<
-    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
-    TSerializedLoadValue,
-    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
-  >(key: TLoadKey, values: readonly TLoadValue[]): Promise<void> {
-    // write to lower layers first
-    for (let i = this.cacheAdapters.length - 1; i >= 0; i--) {
-      const cacheAdapter = nullthrows(this.cacheAdapters[i]);
-      await cacheAdapter.cacheDBMissesAsync(key, values);
+      await cacheAdapter.cacheHitsAndMissesAsync(key, objectMap, missValues);
     }
   }
 

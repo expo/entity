@@ -108,8 +108,8 @@ describe(GenericRedisCacher, () => {
     });
   });
 
-  describe('cacheManyAsync', () => {
-    it('correctly caches all objects', async () => {
+  describe('cacheHitsAndMissesAsync', () => {
+    it('caches hits and misses in one Redis transaction and skips empty writes', async () => {
       const redisResults = new Map();
 
       const mockPipeline = mock<Pipeline>();
@@ -139,61 +139,29 @@ describe(GenericRedisCacher, () => {
         entityConfiguration,
       );
 
-      const cacheKey = genericCacher['makeCacheKeyForStorage'](
+      await genericCacher.cacheHitsAndMissesAsync(new Map(), []);
+      verify(mockRedisClient.multi()).never();
+
+      const hitKey = genericCacher['makeCacheKeyForStorage'](
         new SingleFieldHolder('id'),
         new SingleFieldValueHolder('wat'),
       );
-
+      const missKey = genericCacher['makeCacheKeyForStorage'](
+        new SingleFieldHolder('id'),
+        new SingleFieldValueHolder('who'),
+      );
       const value = { id: 'wat', fieldA: 'a', fieldB: 'b' };
 
-      await genericCacher.cacheManyAsync(new Map([[cacheKey, value]]));
+      await genericCacher.cacheHitsAndMissesAsync(new Map([[hitKey, value]]), [missKey]);
 
-      expect(redisResults.get(cacheKey)).toMatchObject({
+      verify(mockRedisClient.multi()).once();
+      verify(mockPipeline.exec()).once();
+      expect(redisResults.get(hitKey)).toMatchObject({
         value: JSON.stringify(value),
         code: 'EX',
         ttl: 1,
       });
-    });
-  });
-
-  describe('cacheDBMissesAsync', () => {
-    it('correctly caches misses', async () => {
-      const redisResults = new Map();
-      const mockPipeline = mock<Pipeline>();
-      when(mockPipeline.set(anything(), anything(), anything(), anything())).thenCall(
-        (key, value, code, ttl) => {
-          redisResults.set(key, { value, code, ttl });
-          return pipeline;
-        },
-      );
-      when(mockPipeline.exec()).thenResolve([]);
-      const pipeline = instance(mockPipeline);
-
-      const mockRedisClient = mock<Redis>();
-      when(mockRedisClient.multi()).thenReturn(pipeline);
-
-      const genericCacher = new GenericRedisCacher(
-        {
-          redisClient: instance(mockRedisClient),
-          cacheKeyDelimiter: ':',
-          cacheKeyPrefix: 'hello-',
-          ttlSecondsPositive: 1,
-          ttlSecondsNegative: 2,
-          invalidationConfig: {
-            invalidationStrategy: RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION,
-          },
-        },
-        entityConfiguration,
-      );
-
-      const cacheKey = genericCacher['makeCacheKeyForStorage'](
-        new SingleFieldHolder('id'),
-        new SingleFieldValueHolder('wat'),
-      );
-
-      await genericCacher.cacheDBMissesAsync([cacheKey]);
-
-      expect(redisResults.get(cacheKey)).toMatchObject({
+      expect(redisResults.get(missKey)).toMatchObject({
         value: '',
         code: 'EX',
         ttl: 2,
