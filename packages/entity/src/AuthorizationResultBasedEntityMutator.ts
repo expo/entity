@@ -7,6 +7,7 @@ import type { EntityCompanionProvider } from './EntityCompanionProvider.ts';
 import type { EntityConfiguration } from './EntityConfiguration.ts';
 import type { EntityDatabaseAdapter } from './EntityDatabaseAdapter.ts';
 import { EntityEdgeDeletionBehavior } from './EntityFieldDefinition.ts';
+import { EntityInvalidationUtils } from './EntityInvalidationUtils.ts';
 import type { EntityLoaderFactory } from './EntityLoaderFactory.ts';
 import type {
   EntityCascadingDeletionInfo,
@@ -26,7 +27,7 @@ import type {
 import type { EntityPrivacyPolicy } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext, EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import type { ViewerContext } from './ViewerContext.ts';
-import { enforceResultsAsync } from './entityUtils.ts';
+import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
 import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
@@ -115,7 +116,14 @@ import { mapMapAsync } from './utils/collections/maps.ts';
  * One may have noticed that the above invalidation strategy still isn't perfect. Cache invalidation is hard.
  * There still exists a very short moment in time between when invalidation occurs and when the transaction is committed,
  * so dirty cache writes are still possible, especially in systems reading an object frequently and writing to the same object.
- * For now, the entity framework does not attempt to provide a further solution to this problem since it is likely
+ *
+ * Invalidation also covers only the field values that the mutator knows. When a row changes after an entity is loaded,
+ * and the entity is then used to overwrite the changed field or delete the row, loads by the overwritten or deleted value
+ * can stay cached. The same is true when an updated entity cannot be reloaded (such as when the viewer can no longer read
+ * it) and the transaction still commits, or when another concurrent update modifies a different field of the row between
+ * this update's write and its reload so the reconstructed pre-update composite key misses the prior combination.
+ *
+ * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
  * solutions will be case-specific. Some fun reads on the topic:
  * - https://engineering.fb.com/2013/06/25/core-infra/tao-the-power-of-the-graph/
  * - https://hazelcast.com/blog/a-hitchhikers-guide-to-caching-patterns/
@@ -300,6 +308,18 @@ export abstract class AuthorizationResultBasedBaseMutator<
   protected invalidateOnCommit(
     queryContext: EntityTransactionalQueryContext,
     ...objectFieldsVersions: readonly Readonly<TFields>[]
+  ): void {
+    this.invalidateFieldsListOnCommit(queryContext, objectFieldsVersions);
+  }
+
+  /**
+   * Immediately clear transactional DataLoaders for `objectFieldsVersions` and schedule post-commit
+   * invalidation over that list. Callers may append additional versions before commit (for example
+   * after reloading an updated row) so the post-commit callback invalidates them in the same batch.
+   */
+  protected invalidateFieldsListOnCommit(
+    queryContext: EntityTransactionalQueryContext,
+    objectFieldsVersions: readonly Readonly<TFields>[],
   ): void {
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     queryContext.appendPostCommitInvalidationCallback(async () => {
@@ -662,23 +682,36 @@ export class AuthorizationResultBasedUpdateMutator<
       );
     }
 
-    // Invalidate all caches for the entity being updated so that any previously-cached loads
-    // are consistent. This means:
-    // - any query that returned this entity (pre-update) in the past should no longer have that entity in cache for that query.
-    // - any query that will return this entity (post-update) that would not have returned the entity in the past should not
-    //   be negatively cached for the entity.
-    // To do this we simply invalidate all of the entity's caches for both the previous version of the entity and the upcoming
-    // version of the entity.
-
-    this.invalidateOnCommit(
-      queryContext,
-      this.originalEntity.getAllDatabaseFields(),
-      this.fieldsForEntity,
-    );
+    // Invalidate all caches for both the original and the updated version of the entity so that:
+    // - loads that returned the original version no longer return it
+    // - loads that return the updated version are not negatively cached
+    //
+    // Schedule the invalidation before reloading the entity because the transaction can still
+    // commit if the reload fails.
+    const originalFields = this.originalEntity.getAllDatabaseFields();
+    const fieldsToInvalidate: Readonly<TFields>[] = [originalFields, this.fieldsForEntity];
+    this.invalidateFieldsListOnCommit(queryContext, fieldsToInvalidate);
 
     const updatedEntity = await enforceAsyncResult(
       entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
     ); // ID is guaranteed to be stable by ensureStableIDField
+
+    const reloadedFields = updatedEntity.getAllDatabaseFields();
+    const additionalFieldsList = this.getAdditionalReloadedFieldsToInvalidate(
+      originalFields,
+      reloadedFields,
+    );
+    if (additionalFieldsList.length > 0) {
+      // Append before transactional cleanup so post-commit invalidation still covers the reloaded
+      // versions if immediate transactional cleanup throws and the enclosing transaction catches it
+      fieldsToInvalidate.push(...additionalFieldsList);
+      this.entityLoaderFactory
+        .invalidationUtils()
+        .invalidateFieldsListForTransaction(queryContext, additionalFieldsList, [
+          originalFields,
+          this.fieldsForEntity,
+        ]);
+    }
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterUpdate,
@@ -715,6 +748,56 @@ export class AuthorizationResultBasedUpdateMutator<
     );
 
     return result(updatedEntity);
+  }
+
+  private getAdditionalReloadedFieldsToInvalidate(
+    originalFields: Readonly<TFields>,
+    reloadedFields: Readonly<TFields>,
+  ): readonly Readonly<TFields>[] {
+    let hasNewReloadedField = false;
+    let changedUnupdatedFields: Set<keyof TFields> | undefined;
+    for (const fieldName of Object.keys(reloadedFields) as (keyof TFields)[]) {
+      const value = reloadedFields[fieldName];
+      if (
+        value !== undefined &&
+        value !== null &&
+        !EntityInvalidationUtils.areFieldValuesEqual(this.fieldsForEntity[fieldName], value)
+      ) {
+        hasNewReloadedField = true;
+        if (!Object.prototype.hasOwnProperty.call(this.updatedFields, fieldName)) {
+          changedUnupdatedFields ??= new Set();
+          changedUnupdatedFields.add(fieldName);
+        }
+      }
+    }
+    if (!hasNewReloadedField) {
+      return [];
+    }
+
+    // fieldsBeforeUpdate can only add a key when a composite field mixes an updated field with a
+    // concurrently changed unupdated field; every single-field value is already in originalFields
+    // or reloadedFields
+    const needsFieldsBeforeUpdate =
+      changedUnupdatedFields !== undefined &&
+      this.entityConfiguration.compositeFieldInfo
+        .getAllCompositeFieldHolders()
+        .some(
+          ({ compositeField }) =>
+            compositeField.some((fieldName) =>
+              Object.prototype.hasOwnProperty.call(this.updatedFields, fieldName),
+            ) && compositeField.some((fieldName) => changedUnupdatedFields.has(fieldName)),
+        );
+    if (!needsFieldsBeforeUpdate) {
+      return [reloadedFields];
+    }
+
+    // Estimate the prior row by restoring original values for the fields this update sets, since
+    // the values overwritten by this update are not known
+    const fieldsBeforeUpdate = {
+      ...reloadedFields,
+      ...pick(originalFields, Object.keys(this.updatedFields)),
+    };
+    return [fieldsBeforeUpdate, reloadedFields];
   }
 
   private ensureStableIDField(updatedFields: Partial<TFields>): void {

@@ -90,6 +90,7 @@ export abstract class EntityQueryContextProvider {
     transactionScope: (innerQueryContext: EntityNestedTransactionalQueryContext) => Promise<T>,
   ): Promise<T> {
     let innerQueryContextForCleanup: EntityNestedTransactionalQueryContext | undefined;
+    let committed = false;
     try {
       const [returnedValue, innerQueryContext] = await this.createNestedTransactionRunner<
         [T, EntityNestedTransactionalQueryContext]
@@ -106,11 +107,20 @@ export abstract class EntityQueryContextProvider {
         await innerQueryContext.runPreCommitCallbacksAsync();
         return [result, innerQueryContext];
       });
+      committed = true;
       // behavior of this call differs for nested transaction query contexts from regular transaction query contexts
       await innerQueryContext.runPostCommitCallbacksAsync();
       return returnedValue;
     } finally {
-      innerQueryContextForCleanup?.runTransactionEndCallbacks();
+      try {
+        if (!committed && innerQueryContextForCleanup) {
+          EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(
+            innerQueryContextForCleanup,
+          );
+        }
+      } finally {
+        innerQueryContextForCleanup?.runTransactionEndCallbacks();
+      }
     }
   }
 }

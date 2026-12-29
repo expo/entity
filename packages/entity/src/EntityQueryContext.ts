@@ -1,6 +1,7 @@
 import assert from 'assert';
 
 import type { EntityQueryContextProvider } from './EntityQueryContextProvider.ts';
+import type { DataLoaderMap } from './internal/EntityDataManager.ts';
 import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 
 export type PostCommitCallback = (...args: any) => Promise<any>;
@@ -151,6 +152,7 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   private readonly postCommitCallbacks: PostCommitCallback[] = [];
   private readonly preCommitCallbacks: { callback: PreCommitCallback; order: number }[] = [];
   private readonly transactionEndCallbacks: (() => void)[] = [];
+  private readonly transactionalDataLoaderMaps: Set<DataLoaderMap<any>> = new Set();
 
   constructor(
     queryInterface: any,
@@ -280,6 +282,52 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   }
 
   /**
+   * Track a live transactional DataLoader map so nested-transaction rollbacks can clear it
+   * directly. Paired with `removeTransactionalDataLoaderMap`, and also cleared when the
+   * transaction ends in `runTransactionEndCallbacks`.
+   *
+   * @internal
+   */
+  public addTransactionalDataLoaderMap(dataLoaders: DataLoaderMap<any>): void {
+    this.transactionalDataLoaderMaps.add(dataLoaders);
+  }
+
+  /**
+   * Stop tracking a transactional DataLoader map added by `addTransactionalDataLoaderMap`.
+   *
+   * @internal
+   */
+  public removeTransactionalDataLoaderMap(dataLoaders: DataLoaderMap<any>): void {
+    this.transactionalDataLoaderMaps.delete(dataLoaders);
+  }
+
+  /**
+   * Clear every live transactional DataLoader map in the transaction tree containing
+   * `nestedQueryContext`. Called when a nested transaction rolls back so surviving contexts do not
+   * retain reads of rolled-back writes.
+   *
+   * @internal
+   */
+  public static clearTransactionalDataLoadersInTree(
+    nestedQueryContext: EntityNestedTransactionalQueryContext,
+  ): void {
+    let root: EntityTransactionalQueryContext = nestedQueryContext.parentQueryContext;
+    while (root.isInNestedTransaction()) {
+      root = root.parentQueryContext;
+    }
+    const stack: EntityTransactionalQueryContext[] = [root];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      for (const dataLoaderMap of current.transactionalDataLoaderMaps) {
+        for (const dataLoader of dataLoaderMap.values()) {
+          dataLoader.clearAll();
+        }
+      }
+      stack.push(...current.childQueryContexts);
+    }
+  }
+
+  /**
    * @internal
    */
   public runTransactionEndCallbacks(): void {
@@ -289,8 +337,12 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
     this.postCommitInvalidationCallbacks.length = 0;
     this.postCommitCallbacks.length = 0;
     const callbacks = this.transactionEndCallbacks.splice(0);
-    for (const callback of callbacks) {
-      callback();
+    try {
+      for (const callback of callbacks) {
+        callback();
+      }
+    } finally {
+      this.transactionalDataLoaderMaps.clear();
     }
   }
 

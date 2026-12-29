@@ -21,7 +21,10 @@ import type {
 } from './EntityLoadInterfaces.ts';
 import type { ReadThroughEntityCache } from './ReadThroughEntityCache.ts';
 
-type DataLoaderMap<TFields extends Record<string, any>> = Map<
+/**
+ * @internal
+ */
+export type DataLoaderMap<TFields extends Record<string, any>> = Map<
   string,
   DataLoader<unknown, readonly Readonly<TFields>[]>
 >;
@@ -123,10 +126,13 @@ export class EntityDataManager<
       this.transactionalDataLoaders,
       queryContext.transactionId,
       () => {
+        const dataLoaders: DataLoaderMap<TFields> = new Map();
+        queryContext.addTransactionalDataLoaderMap(dataLoaders);
         queryContext.appendTransactionEndCallback(() => {
+          queryContext.removeTransactionalDataLoaderMap(dataLoaders);
           this.transactionalDataLoaders.delete(queryContext.transactionId);
         });
-        return new Map();
+        return dataLoaders;
       },
     );
     return computeIfAbsent(

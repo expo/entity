@@ -5,6 +5,7 @@ import type { Knex } from 'knex';
 import knex from 'knex';
 
 import { PostgresEntityQueryContextProvider } from '../PostgresEntityQueryContextProvider.ts';
+import { PostgresTestEntity } from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresUniqueTestEntity } from '../__testfixtures__/PostgresUniqueTestEntity.ts';
 import { createKnexIntegrationTestEntityCompanionProvider } from '../__testfixtures__/createKnexIntegrationTestEntityCompanionProvider.ts';
 
@@ -451,5 +452,107 @@ describe(PostgresEntityQueryContextProvider, () => {
 
     const entityLoaded = await PostgresUniqueTestEntity.loader(vc1).loadByIDAsync(id);
     expect(entityLoaded.getField('name')).toEqual('wat3');
+  });
+
+  it('does not retain rolled-back values in parent DataLoaders after a nested stale-entity update aborts', async () => {
+    await PostgresTestEntity.dropPostgresTableAsync(knexInstance);
+    try {
+      await PostgresTestEntity.createOrTruncatePostgresTableAsync(knexInstance);
+
+      for (const transactionalDataLoaderMode of [
+        TransactionalDataLoaderMode.ENABLED,
+        TransactionalDataLoaderMode.ENABLED_BATCH_ONLY,
+      ]) {
+        for (const writeThroughParent of [false, true]) {
+          const vc1 = new ViewerContext(
+            createKnexIntegrationTestEntityCompanionProvider(knexInstance),
+          );
+          const staleEntity = await PostgresTestEntity.creator(vc1)
+            .setField('name', 'A')
+            .setField('label', 'Old')
+            .createAsync();
+          await PostgresTestEntity.updater(staleEntity).setField('name', 'B').updateAsync();
+
+          await vc1.runInTransactionForDatabaseAdapterFlavorAsync(
+            'postgres',
+            async (outerQueryContext) => {
+              const beforeSavepoint = await PostgresTestEntity.loader(
+                vc1,
+                outerQueryContext,
+              ).loadManyByFieldEqualingAsync('name', 'B');
+              expect(beforeSavepoint.map((e) => e.getField('label'))).toEqual(['Old']);
+
+              await expect(
+                outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+                  const writeContext = writeThroughParent ? outerQueryContext : innerQueryContext;
+                  await PostgresTestEntity.updater(staleEntity, writeContext)
+                    .setField('label', 'New')
+                    .updateAsync();
+                  // Parent reads while savepoint is open and observes uncommitted 'New' on the shared connection
+                  const duringSavepoint = await PostgresTestEntity.loader(
+                    vc1,
+                    outerQueryContext,
+                  ).loadManyByFieldEqualingAsync('name', 'B');
+                  expect(duringSavepoint.map((e) => e.getField('label'))).toEqual(['New']);
+                  throw new Error('abort savepoint');
+                }),
+              ).rejects.toThrow('abort savepoint');
+
+              const afterRollback = await PostgresTestEntity.loader(
+                vc1,
+                outerQueryContext,
+              ).loadManyByFieldEqualingAsync('name', 'B');
+              const directRow = await outerQueryContext
+                .getQueryInterface()('postgres_test_entities')
+                .where({ id: staleEntity.getID() })
+                .first();
+              expect(afterRollback.map((e) => e.getField('label'))).toEqual([directRow.label]);
+              expect(directRow.label).toBe('Old');
+
+              // Middle-context write while grandchild is open and grandchild aborts
+              await outerQueryContext.runInNestedTransactionAsync(async (middleQueryContext) => {
+                const beforeGrandchild = await PostgresTestEntity.loader(
+                  vc1,
+                  middleQueryContext,
+                ).loadManyByFieldEqualingAsync('name', 'B');
+                expect(beforeGrandchild.map((e) => e.getField('label'))).toEqual(['Old']);
+
+                await expect(
+                  middleQueryContext.runInNestedTransactionAsync(async () => {
+                    await PostgresTestEntity.updater(staleEntity, middleQueryContext)
+                      .setField('label', 'NewMiddle')
+                      .updateAsync();
+                    const duringGrandchild = await PostgresTestEntity.loader(
+                      vc1,
+                      middleQueryContext,
+                    ).loadManyByFieldEqualingAsync('name', 'B');
+                    expect(duringGrandchild.map((e) => e.getField('label'))).toEqual(['NewMiddle']);
+                    throw new Error('abort grandchild');
+                  }),
+                ).rejects.toThrow('abort grandchild');
+
+                const afterGrandchildRollback = await PostgresTestEntity.loader(
+                  vc1,
+                  middleQueryContext,
+                ).loadManyByFieldEqualingAsync('name', 'B');
+                const directAfterGrandchild = await middleQueryContext
+                  .getQueryInterface()('postgres_test_entities')
+                  .where({ id: staleEntity.getID() })
+                  .first();
+                expect(afterGrandchildRollback.map((e) => e.getField('label'))).toEqual([
+                  directAfterGrandchild.label,
+                ]);
+                expect(directAfterGrandchild.label).toBe('Old');
+              });
+            },
+            { transactionalDataLoaderMode },
+          );
+
+          await PostgresTestEntity.createOrTruncatePostgresTableAsync(knexInstance);
+        }
+      }
+    } finally {
+      await PostgresTestEntity.dropPostgresTableAsync(knexInstance);
+    }
   });
 });
