@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { anything, capture, instance, mock, verify } from 'ts-mockito';
 
 import { EntityConfiguration } from '../EntityConfiguration.ts';
-import { StringField, UUIDField } from '../EntityFields.ts';
+import { DateField, FloatField, StringField, UUIDField } from '../EntityFields.ts';
 import { EntityInvalidationUtils } from '../EntityInvalidationUtils.ts';
 import type { EntityTransactionalQueryContext } from '../EntityQueryContext.ts';
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
@@ -14,6 +14,8 @@ type TestFields = {
   id: string;
   name: string;
   team: string;
+  score: number;
+  updatedAt: Date;
   nickname: string | null;
   bio?: string | undefined;
 };
@@ -25,19 +27,31 @@ const entityConfiguration = new EntityConfiguration<TestFields, 'id'>({
     id: new UUIDField({ columnName: 'id', cache: true }),
     name: new StringField({ columnName: 'name' }),
     team: new StringField({ columnName: 'team' }),
+    score: new FloatField({ columnName: 'score' }),
+    updatedAt: new DateField({ columnName: 'updated_at' }),
     nickname: new StringField({ columnName: 'nickname' }),
     bio: new StringField({ columnName: 'bio' }),
   },
   compositeFieldDefinitions: [
     { compositeField: ['id', 'team'], cache: true },
     { compositeField: ['name', 'team'], cache: true },
+    { compositeField: ['score', 'team'], cache: true },
   ],
   databaseAdapterFlavor: 'postgres',
   cacheAdapterFlavor: 'redis',
 });
 
 describe(EntityInvalidationUtils, () => {
-  it('collects non-null single and composite pairs across multiple field versions in one call', async () => {
+  const createUtils = (): {
+    dataManagerMock: EntityDataManager<TestFields, 'id'>;
+    invalidationUtils: EntityInvalidationUtils<
+      TestFields,
+      'id',
+      ViewerContext,
+      ReadonlyEntity<TestFields, 'id', ViewerContext, keyof TestFields>,
+      keyof TestFields
+    >;
+  } => {
     const dataManagerMock = mock<EntityDataManager<TestFields, 'id'>>();
     const invalidationUtils = new EntityInvalidationUtils<
       TestFields,
@@ -46,59 +60,120 @@ describe(EntityInvalidationUtils, () => {
       ReadonlyEntity<TestFields, 'id', ViewerContext, keyof TestFields>,
       keyof TestFields
     >(entityConfiguration, instance(dataManagerMock), new NoOpEntityMetricsAdapter());
+    return { dataManagerMock, invalidationUtils };
+  };
+
+  it('deduplicates repeated single and composite pairs across multiple field versions in one call', async () => {
+    const { dataManagerMock, invalidationUtils } = createUtils();
+    const t0 = new Date(1000);
+    const base: TestFields = {
+      id: '1',
+      name: 'old',
+      team: 'x',
+      score: 0,
+      updatedAt: t0,
+      nickname: null,
+      bio: undefined,
+    };
 
     await invalidationUtils.invalidateFieldsAsync(
-      { id: '1', name: 'old', team: 'x', nickname: null, bio: undefined },
-      { id: '1', name: 'new', team: 'x', nickname: 'nick', bio: undefined },
+      base,
+      { ...base, name: 'new', updatedAt: new Date(1000), nickname: 'nick' },
+      { ...base, score: NaN },
+      { ...base, score: NaN },
+      base,
     );
 
     verify(dataManagerMock.invalidateKeyValuePairsAsync(anything())).once();
     const [pairs] = capture(dataManagerMock.invalidateKeyValuePairsAsync).last();
-    expect(pairs.map(([key, value]) => `${key} ${value}`)).toEqual([
-      'SingleField(id) SingleFieldValue(1)',
-      'SingleField(name) SingleFieldValue(old)',
-      'SingleField(team) SingleFieldValue(x)',
-      'CompositeField(id,team) CompositeFieldValue(id=1,team=x)',
-      'CompositeField(name,team) CompositeFieldValue(name=old,team=x)',
-      'SingleField(id) SingleFieldValue(1)',
-      'SingleField(name) SingleFieldValue(new)',
-      'SingleField(team) SingleFieldValue(x)',
-      'SingleField(nickname) SingleFieldValue(nick)',
-      'CompositeField(id,team) CompositeFieldValue(id=1,team=x)',
-      'CompositeField(name,team) CompositeFieldValue(name=new,team=x)',
+    expect(pairs.map(([key, value]) => [String(key), value.serialize()])).toEqual([
+      ['SingleField(id)', '1'],
+      ['SingleField(name)', 'old'],
+      ['SingleField(team)', 'x'],
+      ['SingleField(score)', 0],
+      ['SingleField(updatedAt)', '\0D:1000'],
+      ['CompositeField(id,team)', '[["id","1"],["team","x"]]'],
+      ['CompositeField(name,team)', '[["name","old"],["team","x"]]'],
+      ['CompositeField(score,team)', '[["score",0],["team","x"]]'],
+      ['SingleField(name)', 'new'],
+      ['SingleField(nickname)', 'nick'],
+      ['CompositeField(name,team)', '[["name","new"],["team","x"]]'],
+      ['SingleField(score)', NaN],
+      ['CompositeField(score,team)', '[["score",null],["team","x"]]'],
     ]);
   });
 
-  it('forwards multiple field versions together for transactional invalidation', () => {
-    const dataManagerMock = mock<EntityDataManager<TestFields, 'id'>>();
+  it('deduplicates multiple versions and omits excluded versions for transactional invalidation', () => {
+    const { dataManagerMock, invalidationUtils } = createUtils();
     const queryContext = instance(mock<EntityTransactionalQueryContext>());
-    const invalidationUtils = new EntityInvalidationUtils<
-      TestFields,
-      'id',
-      ViewerContext,
-      ReadonlyEntity<TestFields, 'id', ViewerContext, keyof TestFields>,
-      keyof TestFields
-    >(entityConfiguration, instance(dataManagerMock), new NoOpEntityMetricsAdapter());
+    const base: TestFields = {
+      id: '1',
+      name: 'old',
+      team: 'x',
+      score: 1,
+      updatedAt: new Date(1000),
+      nickname: null,
+    };
 
-    invalidationUtils.invalidateFieldsForTransaction(
-      queryContext,
-      { id: '1', name: 'old', team: 'x', nickname: null },
-      { id: '1', name: 'new', team: 'x', nickname: null },
-    );
+    invalidationUtils.invalidateFieldsForTransaction(queryContext, base, { ...base, name: 'new' });
 
     verify(dataManagerMock.invalidateKeyValuePairsForTransaction(queryContext, anything())).once();
-    const [, pairs] = capture(dataManagerMock.invalidateKeyValuePairsForTransaction).last();
-    expect(pairs.map(([key, value]) => `${key} ${value}`)).toEqual([
-      'SingleField(id) SingleFieldValue(1)',
-      'SingleField(name) SingleFieldValue(old)',
-      'SingleField(team) SingleFieldValue(x)',
-      'CompositeField(id,team) CompositeFieldValue(id=1,team=x)',
-      'CompositeField(name,team) CompositeFieldValue(name=old,team=x)',
-      'SingleField(id) SingleFieldValue(1)',
-      'SingleField(name) SingleFieldValue(new)',
-      'SingleField(team) SingleFieldValue(x)',
-      'CompositeField(id,team) CompositeFieldValue(id=1,team=x)',
-      'CompositeField(name,team) CompositeFieldValue(name=new,team=x)',
+    const [, firstPairs] = capture(dataManagerMock.invalidateKeyValuePairsForTransaction).last();
+    expect(firstPairs.map(([key, value]) => [String(key), value.serialize()])).toEqual([
+      ['SingleField(id)', '1'],
+      ['SingleField(name)', 'old'],
+      ['SingleField(team)', 'x'],
+      ['SingleField(score)', 1],
+      ['SingleField(updatedAt)', '\0D:1000'],
+      ['CompositeField(id,team)', '[["id","1"],["team","x"]]'],
+      ['CompositeField(name,team)', '[["name","old"],["team","x"]]'],
+      ['CompositeField(score,team)', '[["score",1],["team","x"]]'],
+      ['SingleField(name)', 'new'],
+      ['CompositeField(name,team)', '[["name","new"],["team","x"]]'],
     ]);
+
+    invalidationUtils.invalidateFieldsListForTransaction(
+      queryContext,
+      [{ ...base, name: 'newer', updatedAt: new Date(1000) }],
+      [base],
+    );
+
+    const [, excludedPairs] = capture(dataManagerMock.invalidateKeyValuePairsForTransaction).last();
+    expect(excludedPairs.map(([key, value]) => [String(key), value.serialize()])).toEqual([
+      ['SingleField(name)', 'newer'],
+      ['CompositeField(name,team)', '[["name","newer"],["team","x"]]'],
+    ]);
+  });
+
+  it('retains pairs instead of aborting when field value serialization throws during deduplication', async () => {
+    const { dataManagerMock, invalidationUtils } = createUtils();
+    const proxiedDate = new Proxy(new Date(2000), {});
+    const base: TestFields = {
+      id: '1',
+      name: 'old',
+      team: 'x',
+      score: 1,
+      updatedAt: new Date(1000),
+      nickname: null,
+    };
+
+    await invalidationUtils.invalidateFieldsAsync(base, {
+      ...base,
+      id: '2',
+      updatedAt: proxiedDate,
+    });
+
+    const [pairs] = capture(dataManagerMock.invalidateKeyValuePairsAsync).last();
+    expect(
+      pairs.some(([key, value]) => String(key) === 'SingleField(id)' && value.serialize() === '2'),
+    ).toBe(true);
+    expect(
+      pairs.some(
+        ([key, value]) =>
+          String(key) === 'SingleField(updatedAt)' &&
+          'fieldValue' in value &&
+          value.fieldValue === proxiedDate,
+      ),
+    ).toBe(true);
   });
 });

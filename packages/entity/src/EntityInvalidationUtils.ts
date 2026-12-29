@@ -24,28 +24,54 @@ export class EntityInvalidationUtils<
     protected readonly metricsAdapter: IEntityMetricsAdapter,
   ) {}
 
-  private getKeyValuePairsFromObjectFields(
-    objectFields: Readonly<TFields>,
+  /**
+   * Get the key-value pairs that load any of the entity data objects, leaving out each pair whose
+   * field values already appear in an earlier or excluded object. Values are compared with
+   * `SingleFieldValueHolder.areValuesEqual`, so equal primitives, `NaN`, `Date`, and `Buffer`
+   * values are emitted once, while distinct plain objects or arrays are invalidated again.
+   */
+  private getKeyValuePairsFromObjectFieldsList(
+    objectFieldsList: readonly Readonly<TFields>[],
+    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
   ): readonly EntityLoadKeyValuePair<TFields, TIDField>[] {
-    const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
-    for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
-      const value = objectFields[fieldName];
-      if (value !== undefined && value !== null) {
-        keyValuePairs.push([
-          new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
-          new SingleFieldValueHolder(value),
-        ]);
-      }
-    }
-
     const compositeFieldHolders =
       this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
-    for (const compositeFieldHolder of compositeFieldHolders) {
-      const compositeFieldValueHolder =
-        compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
-      if (compositeFieldValueHolder) {
-        keyValuePairs.push([compositeFieldHolder, compositeFieldValueHolder]);
+    const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
+    const seenObjectFieldsList = [...excludedObjectFieldsList];
+    for (const objectFields of objectFieldsList) {
+      for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
+        const value = objectFields[fieldName];
+        if (
+          value !== undefined &&
+          value !== null &&
+          !seenObjectFieldsList.some((seen) =>
+            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], value),
+          )
+        ) {
+          keyValuePairs.push([
+            new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
+            new SingleFieldValueHolder(value),
+          ]);
+        }
       }
+
+      for (const compositeFieldHolder of compositeFieldHolders) {
+        const isSeen = seenObjectFieldsList.some((seen) =>
+          compositeFieldHolder.compositeField.every((fieldName) =>
+            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], objectFields[fieldName]),
+          ),
+        );
+        if (isSeen) {
+          continue;
+        }
+        const compositeFieldValueHolder =
+          compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields(objectFields);
+        if (compositeFieldValueHolder) {
+          keyValuePairs.push([compositeFieldHolder, compositeFieldValueHolder]);
+        }
+      }
+
+      seenObjectFieldsList.push(objectFields);
     }
 
     return keyValuePairs;
@@ -53,16 +79,16 @@ export class EntityInvalidationUtils<
 
   /**
    * Invalidate all caches and local dataloaders for one or more versions of an entity's fields,
-   * such as those from before and after an update. Exposed primarily for internal use by EntityMutator.
+   * such as those from before and after an update. Duplicate key-value pairs across versions are
+   * omitted using `SingleFieldValueHolder.areValuesEqual`. Exposed primarily for internal use by
+   * EntityMutator.
    * @param objectFieldsVersions - entity data objects to be invalidated
    */
   public async invalidateFieldsAsync(
     ...objectFieldsVersions: readonly Readonly<TFields>[]
   ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
-      objectFieldsVersions.flatMap((objectFields) =>
-        this.getKeyValuePairsFromObjectFields(objectFields),
-      ),
+      this.getKeyValuePairsFromObjectFieldsList(objectFieldsVersions),
     );
   }
 
@@ -76,11 +102,27 @@ export class EntityInvalidationUtils<
     queryContext: EntityTransactionalQueryContext,
     ...objectFieldsVersions: readonly Readonly<TFields>[]
   ): void {
+    this.invalidateFieldsListForTransaction(queryContext, objectFieldsVersions);
+  }
+
+  /**
+   * Invalidate all local dataloaders specific to a transaction for several versions of an entity's
+   * fields, omitting keys shared with `excludedObjectFieldsList` (such as versions already
+   * invalidated) so entities reloaded since then stay in the transaction's dataloaders.
+   * @param queryContext - transactional query context whose tree of dataloaders should be cleared
+   * @param objectFieldsList - entity data objects to be invalidated
+   * @param excludedObjectFieldsList - entity data objects whose keys are left out
+   *
+   * @internal
+   */
+  public invalidateFieldsListForTransaction(
+    queryContext: EntityTransactionalQueryContext,
+    objectFieldsList: readonly Readonly<TFields>[],
+    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
+  ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
-      objectFieldsVersions.flatMap((objectFields) =>
-        this.getKeyValuePairsFromObjectFields(objectFields),
-      ),
+      this.getKeyValuePairsFromObjectFieldsList(objectFieldsList, excludedObjectFieldsList),
     );
   }
 
@@ -103,5 +145,23 @@ export class EntityInvalidationUtils<
     entity: TEntity,
   ): void {
     this.invalidateFieldsForTransaction(queryContext, entity.getAllDatabaseFields());
+  }
+
+  /**
+   * Compare two field values for invalidation deduplication, retaining pairs when serialization
+   * fails so downstream caches and DataLoaders still invalidate valid keys and report per-key
+   * serialization errors independently.
+   *
+   * @internal
+   */
+  public static areFieldValuesEqual(a: unknown, b: unknown): boolean {
+    if (a === b) {
+      return true;
+    }
+    try {
+      return SingleFieldValueHolder.areValuesEqual(a, b);
+    } catch {
+      return false;
+    }
   }
 }
