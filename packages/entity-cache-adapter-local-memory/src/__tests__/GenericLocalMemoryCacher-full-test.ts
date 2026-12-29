@@ -41,12 +41,12 @@ describe(GenericLocalMemoryCacher, () => {
     const localMemoryCacheAdapterProvider = entityCompanionProvider['cacheAdapterFlavors'].get(
       'local-memory',
     )!.cacheAdapterProvider as LocalMemoryCacheAdapterProvider;
-    const entitySpecificGenericCacher = localMemoryCacheAdapterProvider[
-      'localMemoryCacheAdapterMap'
-    ].get(
-      viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
-        .entityCompanionDefinition.entityConfiguration.tableName,
-    )!['genericCacher'] as IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'>;
+    const entitySpecificGenericCacher: IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'> = (
+      localMemoryCacheAdapterProvider.getCacheAdapter(
+        viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
+          .entityCompanionDefinition.entityConfiguration,
+      ) as GenericEntityCacheAdapter<LocalMemoryTestEntityFields, 'id'>
+    )['genericCacher'];
     const cachedResult = await entitySpecificGenericCacher.loadManyAsync([
       genericCacher.makeCacheKeyForStorage(
         new SingleFieldHolder('id'),
@@ -139,12 +139,12 @@ describe(GenericLocalMemoryCacher, () => {
     const localMemoryCacheAdapterProvider = entityCompanionProvider['cacheAdapterFlavors'].get(
       'local-memory',
     )!.cacheAdapterProvider as LocalMemoryCacheAdapterProvider;
-    const entitySpecificGenericCacher = localMemoryCacheAdapterProvider[
-      'localMemoryCacheAdapterMap'
-    ].get(
-      viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
-        .entityCompanionDefinition.entityConfiguration.tableName,
-    )!['genericCacher'] as IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'>;
+    const entitySpecificGenericCacher: IEntityGenericCacher<LocalMemoryTestEntityFields, 'id'> = (
+      localMemoryCacheAdapterProvider.getCacheAdapter(
+        viewerContext.entityCompanionProvider.getCompanionForEntity(LocalMemoryTestEntity)
+          .entityCompanionDefinition.entityConfiguration,
+      ) as GenericEntityCacheAdapter<LocalMemoryTestEntityFields, 'id'>
+    )['genericCacher'];
     const cachedResult = await entitySpecificGenericCacher.loadManyAsync([
       cacheKeyMaker(new SingleFieldHolder('id'), new SingleFieldValueHolder(entity1.getID())),
     ]);
