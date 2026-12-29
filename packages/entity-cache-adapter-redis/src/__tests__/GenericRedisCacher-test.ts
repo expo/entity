@@ -4,6 +4,7 @@ import {
   CompositeFieldHolder,
   CompositeFieldValueHolder,
   EntityConfiguration,
+  GenericEntityCacheAdapter,
   SingleFieldHolder,
   SingleFieldValueHolder,
   StringField,
@@ -285,10 +286,10 @@ describe(GenericRedisCacher, () => {
             invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM,
             cacheKeyVersionsToInvalidateFn(cacheKeyVersion) {
               return [
+                cacheKeyVersion - 1,
                 cacheKeyVersion,
                 cacheKeyVersion + 1,
                 cacheKeyVersion + 2,
-                cacheKeyVersion + 3,
               ];
             },
           },
@@ -300,10 +301,10 @@ describe(GenericRedisCacher, () => {
         new SingleFieldValueHolder('wat'),
       );
       expect(cacheKeys).toHaveLength(4);
-      expect(cacheKeys[0]).toBe('hello-:single:blah:v4.2:id:wat');
-      expect(cacheKeys[1]).toBe('hello-:single:blah:v4.3:id:wat');
-      expect(cacheKeys[2]).toBe('hello-:single:blah:v4.4:id:wat');
-      expect(cacheKeys[3]).toBe('hello-:single:blah:v4.5:id:wat');
+      expect(cacheKeys[0]).toBe('hello-:single:blah:v4.1:id:wat');
+      expect(cacheKeys[1]).toBe('hello-:single:blah:v4.2:id:wat');
+      expect(cacheKeys[2]).toBe('hello-:single:blah:v4.3:id:wat');
+      expect(cacheKeys[3]).toBe('hello-:single:blah:v4.4:id:wat');
 
       await genericCacher.invalidateManyAsync(cacheKeys);
       verify(mockRedisClient.del(...cacheKeys)).once();
@@ -347,6 +348,43 @@ describe(GenericRedisCacher, () => {
           new SingleFieldValueHolder('wat'),
         ),
       ).toThrow(/empty list/);
+    });
+
+    it('appends the current version when CUSTOM strategy omits it', async () => {
+      const mockRedisClient = mock<Redis>();
+      when(
+        mockRedisClient.del(
+          'hello-:single:blah:v4.0:id:wat',
+          'hello-:single:blah:v4.1:id:wat',
+          'hello-:single:blah:v4.2:id:wat',
+        ),
+      ).thenResolve(3);
+
+      const genericCacher = new GenericRedisCacher(
+        {
+          redisClient: instance(mockRedisClient),
+          cacheKeyDelimiter: ':',
+          cacheKeyPrefix: 'hello-',
+          ttlSecondsPositive: 1,
+          ttlSecondsNegative: 2,
+          invalidationConfig: {
+            invalidationStrategy: RedisCacheInvalidationStrategy.CUSTOM,
+            cacheKeyVersionsToInvalidateFn: () => [0, 1],
+          },
+        },
+        entityConfiguration, // cacheKeyVersion = 2
+      );
+      const cacheAdapter = new GenericEntityCacheAdapter(genericCacher);
+      await cacheAdapter.invalidateKeyValuePairsAsync([
+        [new SingleFieldHolder('id'), new SingleFieldValueHolder('wat')],
+      ]);
+      verify(
+        mockRedisClient.del(
+          'hello-:single:blah:v4.0:id:wat',
+          'hello-:single:blah:v4.1:id:wat',
+          'hello-:single:blah:v4.2:id:wat',
+        ),
+      ).once();
     });
   });
 
