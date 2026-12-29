@@ -19,7 +19,8 @@ import type { ExampleViewerContext } from '../viewerContexts.ts';
  *
  * This particular rule checks the owner field of the entity being authorized
  * and compares it to the current viewer's user ID. If they're the same, it allows.
- * Otherwise, it defers to the next rule in the policy.
+ * Otherwise, including when the entity has no owner, it defers to the next rule in
+ * the policy.
  */
 export class AllowIfUserOwnerPrivacyRule<
   TFields extends Record<string, any>,
@@ -44,7 +45,8 @@ export class AllowIfUserOwnerPrivacyRule<
     entity: TEntity,
   ): Promise<RuleEvaluationResult> {
     if (viewerContext.isUserViewerContext()) {
-      if (String(entity.getField(this.entityOwnerField)) === viewerContext.userID) {
+      const ownerID = entity.getField(this.entityOwnerField);
+      if (ownerID !== null && ownerID !== undefined && String(ownerID) === viewerContext.userID) {
         return RuleEvaluationResult.ALLOW;
       }
     }

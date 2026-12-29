@@ -153,6 +153,8 @@ export class InMemoryFullCacheStubCacheAdapter<
       cacheKeyType,
       `v${this.entityConfiguration.cacheKeyVersion}`,
       ...parts,
-    ].join(':');
+    ]
+      .map((part) => part.replaceAll('\\', '\\\\').replaceAll(':', '\\:'))
+      .join(':');
   }
 }
