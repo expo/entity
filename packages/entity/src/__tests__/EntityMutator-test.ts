@@ -298,6 +298,13 @@ const verifyTriggerCounts = (
 
 const createEntityMutatorFactory = (
   existingObjects: TestFields[],
+  mutationTriggerOverrides?: EntityMutationTriggerConfiguration<
+    TestFields,
+    'customIdField',
+    ViewerContext,
+    TestEntity,
+    keyof TestFields
+  >,
 ): {
   privacyPolicy: TestEntityPrivacyPolicy;
   entityLoaderFactory: EntityLoaderFactory<
@@ -357,6 +364,7 @@ const createEntityMutatorFactory = (
     beforeAll: [new TestMutationTrigger()],
     afterAll: [new TestMutationTrigger()],
     afterCommit: [new TestNonTransactionalMutationTrigger()],
+    ...mutationTriggerOverrides,
   };
   const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
     testEntityConfiguration,
@@ -1889,8 +1897,9 @@ describe(EntityMutatorFactory, () => {
       }
     }
 
-    const { entityMutatorFactory, mutationTriggers } = createEntityMutatorFactory([]);
-    mutationTriggers.beforeCreate = [new NestedWriteTrigger('a'), new NestedWriteTrigger('b')];
+    const { entityMutatorFactory } = createEntityMutatorFactory([], {
+      beforeCreate: [new NestedWriteTrigger('a'), new NestedWriteTrigger('b')],
+    });
     const viewerContext = instance(mock<ViewerContext>());
 
     await queryContextProvider.runInTransactionAsync(async (outerQueryContext) => {
@@ -1965,12 +1974,9 @@ describe(EntityMutatorFactory, () => {
       }
     }
 
-    const { entityMutatorFactory, mutationTriggers } = createEntityMutatorFactory([]);
-    mutationTriggers.beforeCreate = [
-      new PendingTrigger(),
-      new SyncThrowTrigger(),
-      new LaterTrigger(),
-    ];
+    const { entityMutatorFactory } = createEntityMutatorFactory([], {
+      beforeCreate: [new PendingTrigger(), new SyncThrowTrigger(), new LaterTrigger()],
+    });
     const viewerContext = instance(mock<ViewerContext>());
 
     await queryContextProvider.runInTransactionAsync(async (outerQueryContext) => {
