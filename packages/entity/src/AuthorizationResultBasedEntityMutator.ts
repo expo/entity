@@ -28,6 +28,7 @@ import type { EntityQueryContext, EntityTransactionalQueryContext } from './Enti
 import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
+import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
@@ -285,8 +286,10 @@ export abstract class AuthorizationResultBasedBaseMutator<
     if (!triggers) {
       return;
     }
-    await Promise.all(
-      triggers.map((trigger) => trigger.executeAsync(this.viewerContext, entity, mutationInfo)),
+    await settleAllThenRethrowFirstAsync(
+      triggers.map(
+        (trigger) => () => trigger.executeAsync(this.viewerContext, entity, mutationInfo),
+      ),
     );
   }
 

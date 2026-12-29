@@ -124,6 +124,13 @@ export class EntityNonTransactionalQueryContext extends EntityQueryContext {
   }
 }
 
+enum TransactionLifecyclePhase {
+  ACTIVE = 0,
+  PRE_COMMIT = 1,
+  POST_COMMIT = 2,
+  ENDED = 3,
+}
+
 /**
  * Entity framework representation of a transactional query execution unit. When supplied
  * to EntityMutator and EntityLoader methods, those methods and their
@@ -131,15 +138,18 @@ export class EntityNonTransactionalQueryContext extends EntityQueryContext {
  */
 export class EntityTransactionalQueryContext extends EntityQueryContext {
   /**
+   * Active nested transactions of this transaction. Each nested context adds itself via
+   * `addChildQueryContext` on construction and removes itself via `removeChildQueryContext` when
+   * it ends in `runTransactionEndCallbacks`.
+   *
    * @internal
    */
   public readonly childQueryContexts: EntityNestedTransactionalQueryContext[] = [];
 
+  private lifecyclePhase: TransactionLifecyclePhase = TransactionLifecyclePhase.ACTIVE;
   private readonly postCommitInvalidationCallbacks: PostCommitCallback[] = [];
   private readonly postCommitCallbacks: PostCommitCallback[] = [];
-
   private readonly preCommitCallbacks: { callback: PreCommitCallback; order: number }[] = [];
-
   private readonly transactionEndCallbacks: (() => void)[] = [];
 
   constructor(
@@ -171,14 +181,19 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   }
 
   /**
-   * Schedule a pre-commit callback. These will be run within the transaction right before it is
-   * committed, and will be run in the order specified. Ordering of callbacks scheduled with the
-   * same value for the order parameter is undefined within that ordering group.
+   * Schedule a pre-commit callback. These run one at a time within the transaction right before it
+   * is committed, in ascending order. Callbacks with the same order run in the order they were scheduled.
+   *
+   * Throws if pre-commit callbacks have already started or the transaction has ended.
    * @param callback - callback to schedule
    * @param order - order in which this should be run relative to other scheduled pre-commit callbacks,
    *                with higher numbers running later than lower numbers.
    */
   public appendPreCommitCallback(callback: PreCommitCallback, order: number): void {
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.PRE_COMMIT,
+      'Cannot schedule a pre-commit callback after pre-commit callbacks have started or the transaction has ended.',
+    );
     assert(
       order >= Number.MIN_SAFE_INTEGER && order <= Number.MAX_SAFE_INTEGER,
       `Invalid order specified: ${order}`,
@@ -187,22 +202,62 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   }
 
   /**
-   * Schedule a post-commit cache invalidation callback. These are run before normal
-   * post-commit callbacks in order to have cache consistency in normal post-commit callbacks.
+   * Schedule a post-commit cache invalidation callback. Invalidations settle before normal
+   * post-commit callbacks start so normal callbacks see invalidated caches when invalidation
+   * succeeds.
+   *
+   * When an invalidation callback fails, the other invalidation callbacks and the normal post-commit
+   * callbacks still run, so it is possible for normal post-commit callbacks to read stale caches in
+   * this case.
+   *
+   * Throws if post-commit callbacks have already started or the transaction has ended.
    * @param callback - callback to schedule
    */
   public appendPostCommitInvalidationCallback(callback: PostCommitCallback): void {
+    this.assertCanAppendPostCommitCallback();
     this.postCommitInvalidationCallbacks.push(callback);
   }
 
   /**
    * Schedule a post-commit callback. These run after the outermost transaction commits, even if an
-   * outermost post-commit cache invalidation callback fails (in which case a cache read inside the
-   * callback may observe stale data).
+   * outermost post-commit cache invalidation callback fails (in which case it is possible for a
+   * cache read inside the callback to observe stale data).
+   *
+   * Throws if post-commit callbacks have already started or the transaction has ended.
    * @param callback - callback to schedule
    */
   public appendPostCommitCallback(callback: PostCommitCallback): void {
+    this.assertCanAppendPostCommitCallback();
     this.postCommitCallbacks.push(callback);
+  }
+
+  /**
+   * Track an active nested transaction of this context. Paired with `removeChildQueryContext`,
+   * which runs when the nested transaction ends in `runTransactionEndCallbacks`.
+   *
+   * @internal
+   */
+  public addChildQueryContext(childQueryContext: EntityNestedTransactionalQueryContext): void {
+    this.childQueryContexts.push(childQueryContext);
+  }
+
+  /**
+   * Remove a nested transaction added by `addChildQueryContext` once it ends.
+   *
+   * @internal
+   */
+  public removeChildQueryContext(childQueryContext: EntityNestedTransactionalQueryContext): void {
+    const index = this.childQueryContexts.indexOf(childQueryContext);
+    if (index !== -1) {
+      this.childQueryContexts.splice(index, 1);
+    }
+  }
+
+  private assertCanAppendPostCommitCallback(): void {
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.POST_COMMIT,
+      'Cannot schedule a post-commit callback after post-commit callbacks have started or the transaction has ended.',
+    );
   }
 
   /**
@@ -210,11 +265,17 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * When the transaction is successful, these run after post-commit callbacks. When the transaction rolls back,
    * these run after the rollback is complete. Use for resource cleanup tied to the transaction's
    * lifetime (e.g. dropping per-transaction in-memory state).
+   *
+   * Throws if the transaction has already ended.
    * @param callback - synchronous cleanup callback to schedule
    *
    * @internal
    */
   public appendTransactionEndCallback(callback: () => void): void {
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.ENDED,
+      'Cannot schedule a transaction-end callback after the transaction has ended.',
+    );
     this.transactionEndCallbacks.push(callback);
   }
 
@@ -222,8 +283,12 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @internal
    */
   public runTransactionEndCallbacks(): void {
-    const callbacks = [...this.transactionEndCallbacks];
-    this.transactionEndCallbacks.length = 0;
+    this.lifecyclePhase = TransactionLifecyclePhase.ENDED;
+    // Drop any unrun callbacks (for example, after a rollback) so ended contexts never retain them
+    this.preCommitCallbacks.length = 0;
+    this.postCommitInvalidationCallbacks.length = 0;
+    this.postCommitCallbacks.length = 0;
+    const callbacks = this.transactionEndCallbacks.splice(0);
     for (const callback of callbacks) {
       callback();
     }
@@ -233,10 +298,15 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @internal
    */
   public async runPreCommitCallbacksAsync(): Promise<void> {
-    const callbacks = [...this.preCommitCallbacks]
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.PRE_COMMIT,
+      'Pre-commit callbacks have already started or the transaction has ended.',
+    );
+    this.lifecyclePhase = TransactionLifecyclePhase.PRE_COMMIT;
+    const callbacks = this.preCommitCallbacks
+      .splice(0)
       .sort((a, b) => a.order - b.order)
       .map((c) => c.callback);
-    this.preCommitCallbacks.length = 0;
 
     for (const callback of callbacks) {
       await callback(this);
@@ -247,9 +317,24 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @internal
    */
   public async runPostCommitCallbacksAsync(): Promise<void> {
-    const invalidationCallbacks = [...this.postCommitInvalidationCallbacks];
-    this.postCommitInvalidationCallbacks.length = 0;
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.POST_COMMIT,
+      'Post-commit callbacks have already started or the transaction has ended.',
+    );
+    this.lifecyclePhase = TransactionLifecyclePhase.POST_COMMIT;
 
+    const invalidationCallbacks = this.postCommitInvalidationCallbacks.splice(0);
+    const postCommitCallbacks = this.postCommitCallbacks.splice(0);
+    await this.executePostCommitCallbacksAsync(invalidationCallbacks, postCommitCallbacks);
+  }
+
+  /**
+   * @internal
+   */
+  protected async executePostCommitCallbacksAsync(
+    invalidationCallbacks: readonly PostCommitCallback[],
+    postCommitCallbacks: readonly PostCommitCallback[],
+  ): Promise<void> {
     let firstFailure: { error: unknown } | undefined;
     try {
       // Wait for every invalidation callback to settle before running post-commit callbacks or
@@ -261,10 +346,8 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
 
     // Run regular post-commit callbacks even when cache invalidation fails, since the database
     // transaction has already committed and side effects like afterCommit triggers still apply
-    const callbacks = [...this.postCommitCallbacks];
-    this.postCommitCallbacks.length = 0;
     try {
-      await settleAllThenRethrowFirstAsync(callbacks);
+      await settleAllThenRethrowFirstAsync(postCommitCallbacks);
     } catch (e) {
       firstFailure ??= { error: e };
     }
@@ -312,9 +395,6 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
  * successful commit of the nested transaction.
  */
 export class EntityNestedTransactionalQueryContext extends EntityTransactionalQueryContext {
-  private readonly postCommitInvalidationCallbacksToTransfer: PostCommitCallback[] = [];
-  private readonly postCommitCallbacksToTransfer: PostCommitCallback[] = [];
-
   constructor(
     queryInterface: any,
     /**
@@ -326,56 +406,52 @@ export class EntityNestedTransactionalQueryContext extends EntityTransactionalQu
     transactionConfig: ResolvedTransactionConfig,
   ) {
     super(queryInterface, entityQueryContextProvider, transactionId, transactionConfig);
-    parentQueryContext.childQueryContexts.push(this);
+    // Register on the parent so transactional invalidation traverses active nested contexts;
+    // removed in runTransactionEndCallbacks when this nested transaction ends
+    parentQueryContext.addChildQueryContext(this);
   }
 
   override isInNestedTransaction(): this is EntityNestedTransactionalQueryContext {
     return true;
   }
 
-  public override appendPostCommitCallback(callback: PostCommitCallback): void {
-    // explicitly do not add to the super-class's post-commit callbacks
-    // instead, we will add them to the parent transaction's post-commit callbacks
-    // after the nested transaction has been committed
-    this.postCommitCallbacksToTransfer.push(callback);
-  }
-
-  public override appendPostCommitInvalidationCallback(callback: PostCommitCallback): void {
-    super.appendPostCommitInvalidationCallback(callback);
-    this.postCommitInvalidationCallbacksToTransfer.push(callback);
+  public override runTransactionEndCallbacks(): void {
+    try {
+      super.runTransactionEndCallbacks();
+    } finally {
+      // Detach this nested context from its parent (matching addChildQueryContext in the
+      // constructor) even if a transaction-end callback throws, so ended nested contexts do not
+      // accumulate on a long-lived parent transaction or get traversed during later invalidations
+      this.parentQueryContext.removeChildQueryContext(this);
+    }
   }
 
   /**
-   * The behavior of callbacks for nested transactions are a bit different than for normal
-   * transactions.
-   * - Post-commit (non-invalidation) callbacks are run at the end of the outermost transaction
-   *   since they often contain side-effects that only should run if the transaction doesn't roll back.
-   *   The outermost transaction has the final say on the commit state of itself and all sub-transactions.
-   * - Invalidation callbacks are run at the end of both the nested transaction iteself but also transferred
-   *   to the parent transaction to be run at the end of it (and recurse upwards, accumulating invalations).
-   *   This is to ensure the dataloader cache is never stale no matter the DBMS transaction isolation
-   *   semantics. See the note in `AuthorizationResultBasedBaseMutator` for more details.
+   * The behavior of callbacks for nested transactions differs from top-level transactions.
+   * - Post-commit (non-invalidation) callbacks are transferred to the parent so they run only
+   *   when the outermost transaction commits, since they often have side effects that must not
+   *   run if an enclosing transaction rolls back.
+   * - Invalidation callbacks are both transferred to the parent (accumulating upward so the
+   *   outermost commit invalidates external caches) and run immediately when the nested
+   *   transaction commits, so transactional DataLoader caches stay consistent regardless of DBMS
+   *   isolation semantics. See the note in `AuthorizationResultBasedBaseMutator` for details.
    *
    * @internal
    */
-  public override async runPostCommitCallbacksAsync(): Promise<void> {
-    const transferCallbacks = (): void => {
-      for (const callback of this.postCommitInvalidationCallbacksToTransfer.splice(0)) {
-        this.parentQueryContext.appendPostCommitInvalidationCallback(callback);
-      }
-      for (const callback of this.postCommitCallbacksToTransfer.splice(0)) {
-        this.parentQueryContext.appendPostCommitCallback(callback);
-      }
-    };
-
-    // Transfer queued callbacks before nested invalidation so once the savepoint releases, a
-    // transient invalidation error cannot drop them, and drain again in finally to preserve any
-    // callbacks registered during nested invalidation
-    transferCallbacks();
-    try {
-      await super.runPostCommitCallbacksAsync();
-    } finally {
-      transferCallbacks();
+  protected override async executePostCommitCallbacksAsync(
+    invalidationCallbacks: readonly PostCommitCallback[],
+    postCommitCallbacks: readonly PostCommitCallback[],
+  ): Promise<void> {
+    // Transfer queued callbacks to the parent before running nested invalidations so that once
+    // the savepoint releases, a transient invalidation error cannot drop them. The parent runs and
+    // clears them on commit (in runPostCommitCallbacksAsync) or clears them on rollback (in
+    // runTransactionEndCallbacks).
+    for (const callback of invalidationCallbacks) {
+      this.parentQueryContext.appendPostCommitInvalidationCallback(callback);
     }
+    for (const callback of postCommitCallbacks) {
+      this.parentQueryContext.appendPostCommitCallback(callback);
+    }
+    await settleAllThenRethrowFirstAsync(invalidationCallbacks);
   }
 }

@@ -1990,4 +1990,66 @@ describe(EntityMutatorFactory, () => {
       expect(laterTriggerSpy).not.toHaveBeenCalled();
     });
   });
+
+  it('settles all afterCommit triggers before rejecting with the first error in registration order', async () => {
+    const queryContext = new StubQueryContextProvider().getQueryContext();
+    const firstError = new Error('first afterCommit trigger rejected after a turn');
+    const secondError = new Error('second afterCommit trigger threw synchronously');
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let releaseThird!: () => void;
+    const thirdGate = new Promise<void>((resolve) => {
+      releaseThird = resolve;
+    });
+
+    const { entityMutatorFactory } = createEntityMutatorFactory([], {
+      afterCommit: [
+        {
+          async executeAsync(): Promise<void> {
+            events.push('first-start');
+            await firstGate;
+            events.push('first-reject');
+            throw firstError;
+          },
+        },
+        {
+          executeAsync(): Promise<void> {
+            events.push('second-sync-throw');
+            throw secondError;
+          },
+        },
+        {
+          async executeAsync(): Promise<void> {
+            events.push('third-start');
+            releaseFirst();
+            await thirdGate;
+            events.push('third-done');
+          },
+        },
+      ],
+    });
+    const viewerContext = instance(mock<ViewerContext>());
+
+    const createPromise = entityMutatorFactory
+      .forCreate(viewerContext, queryContext)
+      .setField('stringField', 'hello')
+      .createAsync();
+
+    // Let trigger 1 start, trigger 2 throw synchronously, trigger 3 start and release trigger 1
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(events).toEqual(['first-start', 'second-sync-throw', 'third-start', 'first-reject']);
+
+    releaseThird();
+    await expect(createPromise).rejects.toBe(firstError);
+    expect(events).toEqual([
+      'first-start',
+      'second-sync-throw',
+      'third-start',
+      'first-reject',
+      'third-done',
+    ]);
+  });
 });
