@@ -3,6 +3,7 @@ import type { EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
 import type { EntityDataManager } from './internal/EntityDataManager.ts';
+import { getDatabaseFieldForEntityField } from './internal/EntityFieldTransformationUtils.ts';
 import type { LoadPair } from './internal/EntityLoadInterfaces.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
@@ -23,6 +24,30 @@ export class EntityInvalidationUtils<
     private readonly dataManager: EntityDataManager<TFields, TIDField>,
     protected readonly metricsAdapter: IEntityMetricsAdapter,
   ) {}
+
+  /**
+   * Columns, minus the ID, of every key that a cache can hold an entity by.
+   *
+   * @internal
+   */
+  public getLoadKeyColumns(): readonly string[] {
+    const { cacheableKeys, compositeFieldInfo, idField } = this.entityConfiguration;
+    const loadKeys = [
+      ...[...cacheableKeys].map(
+        (fieldName) => new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
+      ),
+      ...compositeFieldInfo
+        .getAllCompositeFieldHolders()
+        .filter((compositeFieldHolder) =>
+          compositeFieldHolder.isCacheable(this.entityConfiguration),
+        ),
+    ];
+    const columns = new Set(
+      loadKeys.flatMap((loadKey) => loadKey.getDatabaseColumns(this.entityConfiguration)),
+    );
+    columns.delete(getDatabaseFieldForEntityField(this.entityConfiguration, idField));
+    return [...columns];
+  }
 
   /**
    * Get the key-value pairs that load any of the entity data objects, leaving out each pair whose

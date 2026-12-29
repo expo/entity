@@ -312,11 +312,48 @@ export class PostgresEntityDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
-    const updatedRowCount = await wrapNativePostgresCallAsync(() =>
-      queryInterface.update(object).into(tableName).where(tableIdField, id),
+    columnsToReturn: readonly string[],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object }> {
+    if (columnsToReturn.length === 0) {
+      const updatedRowCount = await wrapNativePostgresCallAsync(() =>
+        queryInterface.update(object).into(tableName).where(tableIdField, id),
+      );
+      return { updatedRowCount };
+    }
+
+    // RETURNING old needs Postgres 18, so read the old values through a self-join. If this update had
+    // to wait for another transaction that changed one of these columns, `before` is stale and the
+    // comparison makes the update match nothing. Postgres still holds the row lock that the update
+    // took, so running it again in the same transaction can't miss.
+    const updateWithRetryAsync = async (trx: Knex): Promise<{ [key: string]: any }[]> => {
+      const updateAndReturnAsync = async (): Promise<{ [key: string]: any }[]> =>
+        await trx
+          .update(object)
+          .into(`${tableName} as after`)
+          .updateFrom(`${tableName} as before`)
+          .where(`after.${tableIdField}`, id)
+          .whereRaw('?? = ??', [`before.${tableIdField}`, `after.${tableIdField}`])
+          .where((query) => {
+            for (const column of columnsToReturn) {
+              query.whereRaw('??::text IS NOT DISTINCT FROM ??::text', [
+                `before.${column}`,
+                `after.${column}`,
+              ]);
+            }
+          })
+          .returning(columnsToReturn.map((column) => `before.${column}`));
+      const rows = await updateAndReturnAsync();
+      return rows.length > 0 ? rows : await updateAndReturnAsync();
+    };
+
+    const rows = await wrapNativePostgresCallAsync(() =>
+      queryInterface.isTransaction
+        ? updateWithRetryAsync(queryInterface)
+        : queryInterface.transaction(updateWithRetryAsync),
     );
-    return { updatedRowCount };
+
+    const [objectBefore] = rows;
+    return objectBefore ? { updatedRowCount: rows.length, objectBefore } : { updatedRowCount: 0 };
   }
 
   protected async deleteInternalAsync(
@@ -324,9 +361,20 @@ export class PostgresEntityDatabaseAdapter<
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
-    return await wrapNativePostgresCallAsync(() =>
-      queryInterface.into(tableName).where(tableIdField, id).del(),
+    columnsToReturn: readonly string[],
+  ): Promise<number | { deletedRowCount: number; deletedObject?: object }> {
+    if (columnsToReturn.length === 0) {
+      return await wrapNativePostgresCallAsync(() =>
+        queryInterface.into(tableName).where(tableIdField, id).del(),
+      );
+    }
+
+    const rows = await wrapNativePostgresCallAsync(() =>
+      queryInterface
+        .into(tableName)
+        .where(tableIdField, id)
+        .del([...columnsToReturn]),
     );
+    return { deletedRowCount: rows.length, deletedObject: rows[0] };
   }
 }

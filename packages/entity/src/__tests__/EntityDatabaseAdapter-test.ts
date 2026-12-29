@@ -19,32 +19,35 @@ import { SingleFieldHolder, SingleFieldValueHolder } from '../internal/SingleFie
 import type { TestFields } from '../utils/__testfixtures__/TestEntity.ts';
 import { testEntityConfiguration } from '../utils/__testfixtures__/TestEntity.ts';
 
+type UpdateResults = { updatedRowCount: number; objectBefore?: object };
+type DeleteResults = number | { deletedRowCount: number; deletedObject?: object };
+
 class TestEntityDatabaseAdapter extends EntityDatabaseAdapter<TestFields, 'customIdField'> {
   private readonly fetchResults: object[];
   private readonly fetchOneResult: object | null;
   private readonly insertResults: object[];
-  private readonly updateResults: { updatedRowCount: number };
-  private readonly deleteCount: number;
+  private readonly updateResults: UpdateResults;
+  private readonly deleteResults: DeleteResults;
 
   constructor({
     fetchResults = [],
     fetchOneResult = null,
     insertResults = [],
     updateResults = { updatedRowCount: 0 },
-    deleteCount = 0,
+    deleteResults = 0,
   }: {
     fetchResults?: object[];
     fetchOneResult?: object | null;
     insertResults?: object[];
-    updateResults?: { updatedRowCount: number };
-    deleteCount?: number;
+    updateResults?: UpdateResults;
+    deleteResults?: DeleteResults;
   }) {
     super(testEntityConfiguration);
     this.fetchResults = fetchResults;
     this.fetchOneResult = fetchOneResult;
     this.insertResults = insertResults;
     this.updateResults = updateResults;
-    this.deleteCount = deleteCount;
+    this.deleteResults = deleteResults;
   }
 
   protected getFieldTransformerMap(): FieldTransformerMap {
@@ -83,7 +86,7 @@ class TestEntityDatabaseAdapter extends EntityDatabaseAdapter<TestFields, 'custo
     _tableIdField: string,
     _id: any,
     _object: object,
-  ): Promise<{ updatedRowCount: number }> {
+  ): Promise<UpdateResults> {
     return this.updateResults;
   }
 
@@ -92,8 +95,8 @@ class TestEntityDatabaseAdapter extends EntityDatabaseAdapter<TestFields, 'custo
     _tableName: string,
     _tableIdField: string,
     _id: any,
-  ): Promise<number> {
-    return this.deleteCount;
+  ): Promise<DeleteResults> {
+    return this.deleteResults;
   }
 }
 
@@ -262,6 +265,19 @@ describe(EntityDatabaseAdapter, () => {
       await adapter.updateAsync(queryContext, 'customIdField', 'wat', {});
     });
 
+    it('transforms the returned columns', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const adapter = new TestEntityDatabaseAdapter({
+        updateResults: {
+          updatedRowCount: 1,
+          objectBefore: { string_field: 'before' },
+        },
+      });
+      await expect(
+        adapter.updateAsync(queryContext, 'customIdField', 'wat', {}, ['string_field']),
+      ).resolves.toEqual({ stringField: 'before' });
+    });
+
     it('throws when update result count zero', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const adapter = new TestEntityDatabaseAdapter({ updateResults: { updatedRowCount: 0 } });
@@ -284,10 +300,20 @@ describe(EntityDatabaseAdapter, () => {
   describe('deleteAsync', () => {
     it('throws when update result count greater than 1', async () => {
       const queryContext = instance(mock(EntityQueryContext));
-      const adapter = new TestEntityDatabaseAdapter({ deleteCount: 2 });
+      const adapter = new TestEntityDatabaseAdapter({ deleteResults: 2 });
       await expect(adapter.deleteAsync(queryContext, 'customIdField', 'wat')).rejects.toThrow(
         EntityDatabaseAdapterExcessiveDeleteResultError,
       );
+    });
+
+    it('transforms the returned columns', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const adapter = new TestEntityDatabaseAdapter({
+        deleteResults: { deletedRowCount: 1, deletedObject: { string_field: 'deleted' } },
+      });
+      await expect(
+        adapter.deleteAsync(queryContext, 'customIdField', 'wat', ['string_field']),
+      ).resolves.toEqual({ stringField: 'deleted' });
     });
   });
 });

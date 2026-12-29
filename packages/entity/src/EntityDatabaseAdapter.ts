@@ -204,25 +204,29 @@ export abstract class EntityDatabaseAdapter<
    * @param idField - the field in the object that is the ID
    * @param id - the value of the ID field in the object
    * @param object - the object to update
+   * @param columnsToReturn - columns to read from the row right before the update
+   * @returns the values of columnsToReturn right before the update, empty if the adapter doesn't return them
    */
   async updateAsync<K extends keyof TFields>(
     queryContext: EntityQueryContext,
     idField: K,
     id: any,
     object: Readonly<Partial<TFields>>,
-  ): Promise<void> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<Partial<TFields>> {
     const idColumn = getDatabaseFieldForEntityField(this.entityConfiguration, idField);
     const dbObject = transformFieldsToDatabaseObject(
       this.entityConfiguration,
       this.fieldTransformerMap,
       object,
     );
-    const { updatedRowCount } = await this.updateInternalAsync(
+    const { updatedRowCount, objectBefore } = await this.updateInternalAsync(
       queryContext.getQueryInterface(),
       this.entityConfiguration.tableName,
       idColumn,
       id,
       dbObject,
+      columnsToReturn,
     );
 
     if (updatedRowCount > 1) {
@@ -237,15 +241,22 @@ export abstract class EntityDatabaseAdapter<
         `Empty results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
       );
     }
+
+    return this.transformPartialDatabaseObject(objectBefore);
   }
 
+  /**
+   * Adapters should return the values of columnsToReturn right before the update, read in the same
+   * statement as the update. Otherwise keys that another writer changed can stay cached.
+   */
   protected abstract updateInternalAsync(
     queryInterface: any,
     tableName: string,
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }>;
+    columnsToReturn: readonly string[],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object }>;
 
   /**
    * Delete an object by ID.
@@ -253,31 +264,55 @@ export abstract class EntityDatabaseAdapter<
    * @param queryContext - query context with which to perform the deletion
    * @param idField - the field in the object that is the ID
    * @param id - the value of the ID field in the object
+   * @param columnsToReturn - columns to read from the deleted row
+   * @returns the values of columnsToReturn in the deleted row, empty if there was no row or the adapter
+   *          doesn't return them
    */
   async deleteAsync<K extends keyof TFields>(
     queryContext: EntityQueryContext,
     idField: K,
     id: any,
-  ): Promise<void> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<Partial<TFields>> {
     const idColumn = getDatabaseFieldForEntityField(this.entityConfiguration, idField);
-    const numDeleted = await this.deleteInternalAsync(
+    const deleteResult = await this.deleteInternalAsync(
       queryContext.getQueryInterface(),
       this.entityConfiguration.tableName,
       idColumn,
       id,
+      columnsToReturn,
     );
+    const { deletedRowCount, deletedObject } =
+      typeof deleteResult === 'number'
+        ? { deletedRowCount: deleteResult, deletedObject: undefined }
+        : deleteResult;
 
-    if (numDeleted > 1) {
+    if (deletedRowCount > 1) {
       throw new EntityDatabaseAdapterExcessiveDeleteResultError(
         `Excessive deletions from database adapter delete: ${this.entityConfiguration.tableName}(id = ${id})`,
       );
     }
+
+    return this.transformPartialDatabaseObject(deletedObject);
   }
 
+  /**
+   * Adapters should return the deleted row's values for columnsToReturn, not just a count. Otherwise
+   * keys that another writer changed can stay cached.
+   */
   protected abstract deleteInternalAsync(
     queryInterface: any,
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number>;
+    columnsToReturn: readonly string[],
+  ): Promise<number | { deletedRowCount: number; deletedObject?: object }>;
+
+  private transformPartialDatabaseObject(object: object = {}): Partial<TFields> {
+    return transformDatabaseObjectToFields(
+      this.entityConfiguration,
+      this.fieldTransformerMap,
+      object,
+    );
+  }
 }

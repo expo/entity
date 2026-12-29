@@ -1,3 +1,4 @@
+import type { EntityQueryContext } from '@expo/entity';
 import {
   EntityDatabaseAdapterEmptyUpdateResultError,
   EntityNotFoundError,
@@ -15,10 +16,15 @@ import { setTimeout } from 'timers/promises';
 import type { PaginationSpecification } from '../AuthorizationResultBasedKnexEntityLoader.ts';
 import { NullsOrdering, OrderByOrdering } from '../BasePostgresEntityDatabaseAdapter.ts';
 import { PaginationStrategy } from '../PaginationStrategy.ts';
+import { PostgresEntityDatabaseAdapter } from '../PostgresEntityDatabaseAdapter.ts';
+import { PostgresEntityQueryContextProvider } from '../PostgresEntityQueryContextProvider.ts';
 import type { SQLFragment } from '../SQLOperator.ts';
 import { entityField, sql, SQLExpression, unsafeRaw } from '../SQLOperator.ts';
 import type { PostgresTestEntityFields } from '../__testfixtures__/PostgresTestEntity.ts';
-import { PostgresTestEntity } from '../__testfixtures__/PostgresTestEntity.ts';
+import {
+  PostgresTestEntity,
+  postgresTestEntityConfiguration,
+} from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTriggerTestEntity } from '../__testfixtures__/PostgresTriggerTestEntity.ts';
 import { PostgresValidatorTestEntity } from '../__testfixtures__/PostgresValidatorTestEntity.ts';
 import { createKnexIntegrationTestEntityCompanionProvider } from '../__testfixtures__/createKnexIntegrationTestEntityCompanionProvider.ts';
@@ -83,6 +89,51 @@ describe('postgres entity integration', () => {
     await expect(
       PostgresTestEntity.updater(entity).setField('hasACat', true).updateAsync(),
     ).rejects.toThrow(EntityDatabaseAdapterEmptyUpdateResultError);
+  });
+
+  describe('columns returned by updates and deletes', () => {
+    const adapter = new PostgresEntityDatabaseAdapter(postgresTestEntityConfiguration);
+
+    const createEntityAsync = async (): Promise<PostgresTestEntity> => {
+      const vc = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
+      return await PostgresTestEntity.creator(vc).setField('name', 'before').createAsync();
+    };
+    const getQueryContext = (): EntityQueryContext =>
+      new PostgresEntityQueryContextProvider(knexInstance).getQueryContext();
+
+    it('returns the values before an update and the values in a deleted row', async () => {
+      const id = (await createEntityAsync()).getID();
+      const columns = ['name', 'has_a_dog'];
+      await expect(
+        adapter.updateAsync(getQueryContext(), 'id', id, { name: 'after' }, columns),
+      ).resolves.toEqual({ name: 'before', hasADog: null });
+      await expect(adapter.deleteAsync(getQueryContext(), 'id', id, columns)).resolves.toEqual({
+        name: 'after',
+        hasADog: null,
+      });
+    });
+
+    it('returns the value that a concurrent update commits while the update waits for it', async () => {
+      const id = (await createEntityAsync()).getID();
+      const otherTransaction = await knexInstance.transaction();
+      await otherTransaction('postgres_test_entities').update({ name: 'concurrent' });
+
+      const updatePromise = adapter.updateAsync(getQueryContext(), 'id', id, { name: 'after' }, [
+        'name',
+      ]);
+      await setTimeout(100);
+      await otherTransaction.commit();
+
+      await expect(updatePromise).resolves.toEqual({ name: 'concurrent' });
+    });
+
+    it('throws when the row to update does not exist', async () => {
+      const id = (await createEntityAsync()).getID();
+      await adapter.deleteAsync(getQueryContext(), 'id', id);
+      await expect(
+        adapter.updateAsync(getQueryContext(), 'id', id, { name: 'after' }, ['name']),
+      ).rejects.toThrow(EntityDatabaseAdapterEmptyUpdateResultError);
+    });
   });
 
   describe('empty creates and updates', () => {

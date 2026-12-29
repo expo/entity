@@ -119,7 +119,9 @@ import { mapMapAsync } from './utils/collections/maps.ts';
  * Invalidation also covers only the field values that the mutator knows. When a row changes after an entity is loaded,
  * and the entity is then used to overwrite the changed field or delete the row, loads by the overwritten or deleted value
  * can stay cached. The same is true of any changed value when an updated entity cannot be reloaded, such as when the
- * viewer can no longer read it, and the transaction still commits.
+ * viewer can no longer read it, and the transaction still commits. The Postgres adapter closes this gap for cacheable keys
+ * by returning their values from before each write. Loads by other fields can still be stale in a request's dataloaders,
+ * and columns that the database computes or sets in a trigger are still unknown when the reload fails.
  *
  * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
  * solutions will be case-specific. Some fun reads on the topic:
@@ -617,23 +619,32 @@ export class AuthorizationResultBasedUpdateMutator<
     );
 
     // skip the database update when specified
-    if (!skipDatabaseUpdate) {
-      await this.databaseAdapter.updateAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        entityAboutToBeUpdated.getID(),
-        this.updatedFields,
-      );
-    }
+    const rowBeforeUpdate = skipDatabaseUpdate
+      ? {}
+      : await this.databaseAdapter.updateAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          entityAboutToBeUpdated.getID(),
+          this.updatedFields,
+          invalidationUtils.getLoadKeyColumns(),
+        );
 
     // Invalidate all caches for both the original and the updated version of the entity so that:
     // - loads that returned the original version no longer return it
     // - loads that return the updated version are not negatively cached
     //
+    // The row may have changed since the original entity was loaded, so also invalidate the row as it
+    // was right before the update and as this update leaves it.
+    //
     // Schedule the invalidation before reloading the entity because the transaction can still
     // commit if the reload fails.
     const originalFields = this.originalEntity.getAllDatabaseFields();
-    const fieldsToInvalidate: Readonly<TFields>[] = [originalFields, this.fieldsForEntity];
+    const fieldsToInvalidate: Readonly<TFields>[] = [
+      originalFields,
+      this.fieldsForEntity,
+      { ...originalFields, ...rowBeforeUpdate },
+      { ...originalFields, ...rowBeforeUpdate, ...this.updatedFields },
+    ];
     queryContext.appendPostCommitInvalidationCallback(async () => {
       invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
       await invalidationUtils.invalidateFieldsListAsync(fieldsToInvalidate);
@@ -646,7 +657,7 @@ export class AuthorizationResultBasedUpdateMutator<
 
     // Invalidate the row as it was right before and right after this update too, since it can have
     // changed after the original entity was loaded. For the row before the update, use the original
-    // values of the fields that the update sets, since the values it overwrote are not known.
+    // values of the fields that the update sets, since the adapter may not return the values it overwrote.
     const reloadedFields = updatedEntity.getAllDatabaseFields();
     const fieldsBeforeUpdate = {
       ...reloadedFields,
@@ -872,29 +883,26 @@ export class AuthorizationResultBasedDeleteMutator<
       },
     );
 
-    if (!skipDatabaseDeletion) {
-      await this.databaseAdapter.deleteAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        this.entity.getID(),
-      );
-    }
-
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
 
+    const deletedFields = skipDatabaseDeletion
+      ? null
+      : await this.databaseAdapter.deleteAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          this.entity.getID(),
+          invalidationUtils.getLoadKeyColumns(),
+        );
+
     // Invalidate all caches for the entity so that any previously-cached loads
-    // are removed from the caches.
+    // are removed from the caches, plus whatever the deleted row actually held.
+    const entityFields = this.entity.getAllDatabaseFields();
+    const fieldsToInvalidate = [entityFields, { ...entityFields, ...deletedFields }];
     queryContext.appendPostCommitInvalidationCallback(async () => {
-      invalidationUtils.invalidateFieldsForTransaction(
-        queryContext,
-        this.entity.getAllDatabaseFields(),
-      );
-      await invalidationUtils.invalidateFieldsAsync(this.entity.getAllDatabaseFields());
+      invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
+      await invalidationUtils.invalidateFieldsListAsync(fieldsToInvalidate);
     });
-    invalidationUtils.invalidateFieldsForTransaction(
-      queryContext,
-      this.entity.getAllDatabaseFields(),
-    );
+    invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterDelete,

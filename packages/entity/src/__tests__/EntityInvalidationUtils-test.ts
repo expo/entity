@@ -31,6 +31,13 @@ describe(EntityInvalidationUtils, () => {
     return { dataManagerMock, invalidationUtils };
   };
 
+  it('lists the columns of cacheable keys', () => {
+    const { invalidationUtils } = createUtils();
+    expect(new Set(invalidationUtils.getLoadKeyColumns())).toEqual(
+      new Set(['test_index', 'string_field', 'nullable_field']),
+    );
+  });
+
   it('invalidates each distinct key of a list of fields objects once', async () => {
     const { dataManagerMock, invalidationUtils } = createUtils();
 

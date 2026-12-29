@@ -19,6 +19,7 @@ import { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
 import type { EntityDatabaseAdapter } from '../EntityDatabaseAdapter.ts';
+import { EntityInvalidationUtils } from '../EntityInvalidationUtils.ts';
 import { EntityLoaderFactory } from '../EntityLoaderFactory.ts';
 import type {
   EntityCascadingDeletionInfo,
@@ -1729,6 +1730,9 @@ describe(EntityMutatorFactory, () => {
           keyof SimpleTestFields
         >
       >(EntityLoaderFactory);
+    when(entityLoaderFactoryMock.invalidationUtils()).thenReturn(
+      instance(mock(EntityInvalidationUtils)),
+    );
     when(
       entityLoaderFactoryMock.forLoad(
         viewerContext,
@@ -1756,11 +1760,13 @@ describe(EntityMutatorFactory, () => {
         anything(),
         anything(),
         anything(),
+        anything(),
       ),
     ).thenReject(rejectionError);
     when(
       databaseAdapterMock.deleteAsync(
         anyOfClass(EntityTransactionalQueryContext),
+        anything(),
         anything(),
         anything(),
       ),
