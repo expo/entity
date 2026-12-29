@@ -555,4 +555,26 @@ describe(PostgresEntityQueryContextProvider, () => {
       await PostgresTestEntity.dropPostgresTableAsync(knexInstance);
     }
   });
+
+  it('does not invoke a queued nested transaction scope after the parent transaction has already completed', async () => {
+    const vc1 = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
+    let lateScopeRan = false;
+    let queuedNestedPromise: Promise<void> | undefined;
+
+    await expect(
+      vc1.runInTransactionForDatabaseAdapterFlavorAsync('postgres', async (queryContext) => {
+        const firstFailingBranch = queryContext.runInNestedTransactionAsync(async () => {
+          throw new Error('first branch failed');
+        });
+        queuedNestedPromise = queryContext.runInNestedTransactionAsync(async () => {
+          lateScopeRan = true;
+        });
+        await Promise.all([firstFailingBranch, queuedNestedPromise]);
+      }),
+    ).rejects.toThrow('first branch failed');
+
+    // Wait for the queued sibling to settle so no rejection escapes after the outer rollback
+    await expect(nullthrows(queuedNestedPromise)).rejects.toThrow();
+    expect(lateScopeRan).toBe(false);
+  });
 });

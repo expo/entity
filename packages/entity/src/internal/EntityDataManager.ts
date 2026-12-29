@@ -44,6 +44,12 @@ export class EntityDataManager<
   // map from (load method type + data manager data loader key) to dataloader
   private readonly dataLoaders: DataLoaderMap<TFields> = new Map();
 
+  // Temporary batch-only DataLoaders used during runWithoutCacheReadsAsync so cached entries in
+  // dataLoaders stay intact while recovery reads directly from the database
+  private cacheBypassState:
+    | { activeScopeCount: number; dataLoaders: DataLoaderMap<TFields> }
+    | undefined;
+
   // map from transaction id to dataloader map
   private readonly transactionalDataLoaders: Map<string, DataLoaderMap<TFields>> = new Map();
 
@@ -62,16 +68,42 @@ export class EntityDataManager<
     return key.getLoadMethodType() + key.getDataManagerDataLoaderKey();
   }
 
+  /**
+   * Run `fn` while non-transactional loads of this table use temporary batch-only DataLoaders that
+   * read directly from the database instead of cached entries. Existing DataLoaders and their
+   * cached entries stay intact until invalidated explicitly.
+   *
+   * @internal
+   */
+  public async runWithoutCacheReadsAsync<T>(fn: () => Promise<T>): Promise<T> {
+    this.cacheBypassState ??= { activeScopeCount: 0, dataLoaders: new Map() };
+    const bypassState = this.cacheBypassState;
+    bypassState.activeScopeCount++;
+    try {
+      return await fn();
+    } finally {
+      bypassState.activeScopeCount--;
+      if (bypassState.activeScopeCount === 0) {
+        this.cacheBypassState = undefined;
+      }
+    }
+  }
+
   private getDataLoaderForLoadKey<
     TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
     TSerializedLoadValue,
     TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
   >(key: TLoadKey): DataLoader<TSerializedLoadValue, readonly Readonly<TFields>[]> {
-    return computeIfAbsent(this.dataLoaders, EntityDataManager.getDataLoaderKey(key), () => {
+    const isBypassingCache = this.cacheBypassState !== undefined;
+    const dataLoaders = this.cacheBypassState?.dataLoaders ?? this.dataLoaders;
+    return computeIfAbsent(dataLoaders, EntityDataManager.getDataLoaderKey(key), () => {
       return new DataLoader(
         EntityDataManager.createBatchLoadFn(key, (values) =>
-          this.loadManyForNonTransactionalDataLoaderAsync(key, values),
+          this.loadManyForNonTransactionalDataLoaderAsync(key, values, isBypassingCache),
         ),
+        {
+          cache: !isBypassingCache,
+        },
       );
     });
   }
@@ -83,16 +115,11 @@ export class EntityDataManager<
   >(
     key: TLoadKey,
     values: readonly TLoadValue[],
+    isBypassingCache: boolean,
   ): Promise<ReadonlyMap<TLoadValue, readonly Readonly<TFields>[]>> {
-    this.metricsAdapter.incrementDataManagerLoadCount({
-      type: IncrementLoadCountEventType.CACHE,
-      isInTransaction: false,
-      fieldValueCount: values.length,
-      entityClassName: this.entityClassName,
-      loadType: key.getLoadMethodType(),
-    });
-
-    return await this.entityCache.readManyThroughAsync(key, values, async (fetcherValues) => {
+    const fetchManyAsync = async (
+      fetcherValues: readonly TLoadValue[],
+    ): Promise<ReadonlyMap<TLoadValue, readonly Readonly<TFields>[]>> => {
       this.metricsAdapter.incrementDataManagerLoadCount({
         type: IncrementLoadCountEventType.DATABASE,
         isInTransaction: false,
@@ -105,7 +132,21 @@ export class EntityDataManager<
         key,
         fetcherValues,
       );
+    };
+
+    if (isBypassingCache) {
+      return await fetchManyAsync(values);
+    }
+
+    this.metricsAdapter.incrementDataManagerLoadCount({
+      type: IncrementLoadCountEventType.CACHE,
+      isInTransaction: false,
+      fieldValueCount: values.length,
+      entityClassName: this.entityClassName,
+      loadType: key.getLoadMethodType(),
     });
+
+    return await this.entityCache.readManyThroughAsync(key, values, fetchManyAsync);
   }
 
   private getTransactionalDataLoaderForLoadKey<

@@ -78,7 +78,7 @@ export class EntityNotFoundError<
     return EntityErrorCode.ERR_ENTITY_NOT_FOUND;
   }
 
-  constructor(message: string);
+  constructor(message: string, cause?: Error);
   constructor(
     options: EntityNotFoundOptions<
       TFields,
@@ -118,9 +118,10 @@ export class EntityNotFoundError<
           fieldName: N;
           fieldValue: TFields[N];
         },
+    cause?: Error,
   ) {
     if (typeof messageOrOptions === 'string') {
-      super(messageOrOptions);
+      super(messageOrOptions, cause);
     } else {
       const { entityName } = resolveEntityClassTarget(
         'entityClasses' in messageOrOptions

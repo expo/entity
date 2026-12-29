@@ -323,20 +323,10 @@ export abstract class AuthorizationResultBasedBaseMutator<
   ): void {
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     queryContext.appendPostCommitInvalidationCallback(async () => {
-      let firstFailure: { error: unknown } | undefined;
-      try {
-        await invalidationUtils.invalidateFieldsAsync(...objectFieldsVersions);
-      } catch (e) {
-        firstFailure = { error: e };
-      }
-      try {
-        invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
-      } catch (e) {
-        firstFailure ??= { error: e };
-      }
-      if (firstFailure) {
-        throw firstFailure.error;
-      }
+      await invalidationUtils.invalidateFieldsPostCommitAsync(
+        queryContext,
+        ...objectFieldsVersions,
+      );
     });
     invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
   }

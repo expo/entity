@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import DataLoader from 'dataloader';
 import { setImmediate } from 'node:timers/promises';
 import {
   anyNumber,
@@ -1783,6 +1784,199 @@ describe(EntityDataManager, () => {
         [idKey, idValue],
       ]),
     ).rejects.toThrow('cache failed');
+  });
+
+  it('runWithoutCacheReadsAsync bypasses caches with temporary batch-only loaders while keeping warm DataLoader entries intact', async () => {
+    const dataStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+      testEntityConfiguration,
+      getObjects(),
+    );
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      dataStore,
+    );
+    const cacheAdapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+      testEntityConfiguration,
+    );
+    const metricsAdapterMock = mock<IEntityMetricsAdapter>();
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter),
+      queryContextProvider,
+      instance(metricsAdapterMock),
+      TestEntity.name,
+    );
+    const queryContext = queryContextProvider.getQueryContext();
+    const idKey = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const warmValue = new SingleFieldValueHolder<TestFields, 'customIdField'>('1');
+    const missingValue = new SingleFieldValueHolder<TestFields, 'customIdField'>('99');
+    const overlappingValue = new SingleFieldValueHolder<TestFields, 'customIdField'>('100');
+
+    // Warm a positive entry ('1') and a negative miss ('99') in both DataLoader and shared cache
+    expect(
+      (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [warmValue])).get(
+        warmValue,
+      ),
+    ).toHaveLength(1);
+    expect(
+      (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [missingValue])).get(
+        missingValue,
+      ),
+    ).toEqual([]);
+
+    // Insert '99' directly in the data store without invalidating caches
+    await databaseAdapter.insertAsync(queryContext, {
+      customIdField: '99',
+      testIndexedField: 'unique99',
+      stringField: 'created',
+      intField: 99,
+      dateField: new Date(),
+      nullableField: null,
+    });
+
+    const dbSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+    const cacheSpy = jest.spyOn(cacheAdapter, 'loadManyAsync');
+    resetCalls(metricsAdapterMock);
+
+    // 1. Batches same-tick loads, including a load joining a DataLoader batch opened outside recovery
+    const externalBatcher = new DataLoader<
+      SingleFieldValueHolder<TestFields, 'customIdField'>,
+      readonly Readonly<TestFields>[]
+    >(
+      async (batchValues) => {
+        const resultMap = await entityDataManager.loadManyEqualingAsync(
+          queryContext,
+          idKey,
+          batchValues,
+        );
+        return batchValues.map((value) => resultMap.get(value) ?? []);
+      },
+      { cache: false },
+    );
+    const externalSiblingLoad = externalBatcher.load(warmValue);
+
+    const [recoveredA, recoveredB, externalBatchResult, externalSiblingResult] =
+      await entityDataManager.runWithoutCacheReadsAsync(async () => {
+        return await Promise.all([
+          entityDataManager.loadManyEqualingAsync(queryContext, idKey, [missingValue]),
+          entityDataManager.loadManyEqualingAsync(queryContext, idKey, [warmValue]),
+          externalBatcher.load(missingValue),
+          externalSiblingLoad,
+        ]);
+      });
+
+    expect(recoveredA.get(missingValue)).toMatchObject([{ customIdField: '99' }]);
+    expect(recoveredB.get(warmValue)).toMatchObject([{ customIdField: '1' }]);
+    expect(externalBatchResult).toMatchObject([{ customIdField: '99' }]);
+    expect(externalSiblingResult).toMatchObject([{ customIdField: '1' }]);
+    expect(cacheSpy).not.toHaveBeenCalled();
+    expect(dbSpy).toHaveBeenCalledTimes(1);
+    expect(dbSpy.mock.calls[0]![2]).toEqual([missingValue, warmValue]);
+    verify(
+      metricsAdapterMock.incrementDataManagerLoadCount(
+        deepEqual({
+          type: IncrementLoadCountEventType.CACHE,
+          isInTransaction: false,
+          fieldValueCount: anyNumber(),
+          entityClassName: TestEntity.name,
+          loadType: EntityLoadMethodType.SINGLE,
+        }),
+      ),
+    ).never();
+    verify(
+      metricsAdapterMock.incrementDataManagerLoadCount(
+        deepEqual({
+          type: IncrementLoadCountEventType.DATABASE,
+          isInTransaction: false,
+          fieldValueCount: 2,
+          entityClassName: TestEntity.name,
+          loadType: EntityLoadMethodType.SINGLE,
+        }),
+      ),
+    ).once();
+
+    // 2. Existing warm positive entry in dataLoaders stays cached after exit (no DB or cache call)
+    expect(
+      (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [warmValue])).get(
+        warmValue,
+      ),
+    ).toMatchObject([{ customIdField: '1' }]);
+    expect(cacheSpy).not.toHaveBeenCalled();
+    expect(dbSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Overlapping scopes do not memoize an earlier miss for a later overlapping scope, and
+    // exiting the second scope leaves the first scope's bypass active until it also exits
+    let releaseFirstScope!: () => void;
+    const firstScopeHeld = new Promise<void>((resolve) => {
+      releaseFirstScope = resolve;
+    });
+    let firstScopeReadMissing!: () => void;
+    let rejectFirstScopeReadMissing!: (e: unknown) => void;
+    const waitFirstScopeReadMissing = new Promise<void>((resolve, reject) => {
+      firstScopeReadMissing = resolve;
+      rejectFirstScopeReadMissing = reject;
+    });
+
+    const firstScopePromise = entityDataManager.runWithoutCacheReadsAsync(async () => {
+      try {
+        const firstResult = await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [
+          overlappingValue,
+        ]);
+        expect(firstResult.get(overlappingValue)).toEqual([]);
+        firstScopeReadMissing();
+      } catch (e) {
+        rejectFirstScopeReadMissing(e);
+        throw e;
+      }
+      await firstScopeHeld;
+      // After the second scope has exited, this scope must still bypass the stale miss for '99'
+      const afterSecondExit = await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [
+        missingValue,
+      ]);
+      expect(afterSecondExit.get(missingValue)).toMatchObject([{ customIdField: '99' }]);
+    });
+
+    await waitFirstScopeReadMissing;
+    await databaseAdapter.insertAsync(queryContext, {
+      customIdField: '100',
+      testIndexedField: 'unique100',
+      stringField: 'created100',
+      intField: 100,
+      dateField: new Date(),
+      nullableField: null,
+    });
+
+    const secondScopeResult = await entityDataManager.runWithoutCacheReadsAsync(async () => {
+      return await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [overlappingValue]);
+    });
+    expect(secondScopeResult.get(overlappingValue)).toMatchObject([{ customIdField: '100' }]);
+    releaseFirstScope();
+    await firstScopePromise;
+
+    // 4. Synchronous throws and async rejections restore normal cached reads
+    await expect(
+      entityDataManager.runWithoutCacheReadsAsync(() => {
+        throw new Error('sync failure');
+      }),
+    ).rejects.toThrow('sync failure');
+    await expect(
+      entityDataManager.runWithoutCacheReadsAsync(async () => {
+        throw new Error('async failure');
+      }),
+    ).rejects.toThrow('async failure');
+
+    // Back on normal cached path: stale negative miss for '99' is still read from DataLoader
+    // without touching the database (proving bypass ended cleanly)
+    const dbCallsBeforeNormalLoad = dbSpy.mock.calls.length;
+    expect(
+      (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [missingValue])).get(
+        missingValue,
+      ),
+    ).toEqual([]);
+    expect(dbSpy).toHaveBeenCalledTimes(dbCallsBeforeNormalLoad);
   });
 });
 
