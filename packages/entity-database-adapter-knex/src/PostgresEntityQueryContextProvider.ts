@@ -29,7 +29,15 @@ export class PostgresEntityQueryContextProvider extends EntityQueryContextProvid
   protected createNestedTransactionRunner<T>(
     outerQueryInterface: any,
   ): (transactionScope: (queryInterface: any) => Promise<T>) => Promise<T> {
-    return (transactionScope) => (outerQueryInterface as Knex).transaction(transactionScope);
+    return (transactionScope) =>
+      (outerQueryInterface as Knex).transaction(async (trx) => {
+        if (trx.isCompleted()) {
+          throw new Error(
+            'The transaction ended before the nested operation could start. Wait for all parallel operations to settle before leaving the transaction.',
+          );
+        }
+        return await transactionScope(trx);
+      });
   }
 
   private static convertTransactionConfig(

@@ -148,6 +148,32 @@ export class EntityInvalidationUtils<
   }
 
   /**
+   * Run post-commit cache invalidation followed by transactional DataLoader cleanup, continuing
+   * cleanup even when cache invalidation fails and rethrowing the first error.
+   *
+   * @internal
+   */
+  public async invalidateFieldsPostCommitAsync(
+    queryContext: EntityTransactionalQueryContext,
+    ...objectFieldsVersions: readonly Readonly<TFields>[]
+  ): Promise<void> {
+    let firstFailure: { error: unknown } | undefined;
+    try {
+      await this.invalidateFieldsAsync(...objectFieldsVersions);
+    } catch (e) {
+      firstFailure = { error: e };
+    }
+    try {
+      this.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
+    } catch (e) {
+      firstFailure ??= { error: e };
+    }
+    if (firstFailure) {
+      throw firstFailure.error;
+    }
+  }
+
+  /**
    * Compare two field values for invalidation deduplication, retaining pairs when serialization
    * fails so downstream caches and DataLoaders still invalidate valid keys and report per-key
    * serialization errors independently.
