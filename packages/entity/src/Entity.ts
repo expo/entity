@@ -343,9 +343,26 @@ export interface IEntityClass<
   }): TEntity;
 
   /**
-   * Returns a EntityCompanionDefinition for this entity.
+   * Returns an {@link EntityCompanionDefinition} for this entity.
    *
-   * Memoized by the entity framework.
+   * Without an {@link EntityCompanionDefinitionCache}, each {@link EntityCompanionProvider} calls
+   * this method when it builds a companion for this class, reuses that companion for its lifetime,
+   * and calls this method again if companion construction fails.
+   *
+   * With an {@link EntityCompanionDefinitionCache}, providers sharing the cache reuse the first
+   * cached definition by reference, even if companion construction later fails (for example, due
+   * to a missing adapter flavor or a throwing privacy policy constructor; later lookups on any
+   * provider retry companion construction using that cached definition). A lookup that reenters
+   * the same cache while this class's definition is pending throws, and the cache also rejects a
+   * definition whose `entityClass` does not match this class. If initialization fails, the cache
+   * clears this class's pending entry so a later miss can retry, while completed definitions for
+   * other classes remain cached.
+   *
+   * With a cache configured, both checks apply even when `mustBeScopedToProvider: true` is set. In
+   * that case, the cache returns the definition without storing it, and the provider still reuses
+   * a successfully constructed companion for its lifetime. Otherwise, the first shareable
+   * definition must be provider-independent, immutable, and safe under concurrent calls across
+   * providers.
    */
   defineCompanionDefinition(): EntityCompanionDefinition<
     TFields,
@@ -356,6 +373,13 @@ export interface IEntityClass<
     TSelectedFields
   >;
 }
+
+/**
+ * Any entity class constructor implementing {@link IEntityClass}.
+ *
+ * @internal
+ */
+export type AnyEntityClass = IEntityClass<any, any, any, any, any, any>;
 
 /**
  * Constructor reference for an entity class, matching both concrete classes (`typeof MyEntity`)

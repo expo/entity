@@ -1,6 +1,6 @@
 import invariant from 'invariant';
 
-import type { IEntityClass } from './Entity.ts';
+import type { AnyEntityClass } from './Entity.ts';
 import type { CacheAdapterFlavor, DatabaseAdapterFlavor } from './EntityCompanionProvider.ts';
 import { RESERVED_ENTITY_COUNT_QUERY_ALIAS } from './EntityDatabaseAdapter.ts';
 import type { EntityFieldDefinition } from './EntityFieldDefinition.ts';
@@ -116,7 +116,7 @@ export class EntityConfiguration<
   readonly compositeFieldInfo: CompositeFieldInfo<TFields, TIDField>;
   readonly cacheKeyVersion: number;
 
-  readonly inboundEdges: readonly IEntityClass<any, any, any, any, any, any>[];
+  readonly inboundEdges: readonly AnyEntityClass[];
   readonly schema: ReadonlyMap<keyof TFields, EntityFieldDefinition<any, any>>;
   readonly entityToDBFieldsKeyMapping: ReadonlyMap<keyof TFields, string>;
   readonly dbToEntityFieldsKeyMapping: ReadonlyMap<string, keyof TFields>;
@@ -161,7 +161,7 @@ export class EntityConfiguration<
     /**
      * List of other entity types that reference this type in EntityFieldDefinition associations.
      */
-    inboundEdges?: readonly IEntityClass<any, any, any, any, any, any>[];
+    inboundEdges?: readonly AnyEntityClass[];
 
     /**
      * Cache key version for this entity type. Should be bumped when a field is added to, removed from, or changed

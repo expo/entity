@@ -3,7 +3,7 @@ import invariant from 'invariant';
 
 import { AuthorizationResultBasedEntityLoader } from './AuthorizationResultBasedEntityLoader.ts';
 import { EnforcingEntityLoader } from './EnforcingEntityLoader.ts';
-import type { IEntityClass } from './Entity.ts';
+import type { AnyEntityClass, IEntityClass } from './Entity.ts';
 import type { EntityConfiguration } from './EntityConfiguration.ts';
 import type {
   EntityConstructionUtils,
@@ -478,8 +478,6 @@ class PolymorphicEntityConstructionUtils<
   }
 }
 
-/** @internal */
-export type AnyEntityClass = IEntityClass<any, any, any, any, any, any>;
 type PolymorphicEntityClass<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
