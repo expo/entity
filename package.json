@@ -18,7 +18,7 @@
     "integration": "./resources/run-with-docker yarn test --config jest-integration.config.js --runInBand",
     "integration:all": "yarn integration",
     "ctix": "ctix build && resources/prepend-barrels.sh",
-    "package-files": "yarn workspaces foreach --all --no-private --parallel --topological pack --dry-run",
+    "package-files": "yarn workspaces foreach --all --no-private --parallel --topological-dev pack --dry-run",
     "typedoc": "yarn build && typedoc",
     "bench": "yarn workspace @expo/entity-benchmarks bench",
     "bench:compare": "yarn workspace @expo/entity-benchmarks bench:compare"

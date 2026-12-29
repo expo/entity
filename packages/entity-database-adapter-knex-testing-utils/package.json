@@ -7,6 +7,11 @@
   ],
   "license": "MIT",
   "author": "Expo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/expo/entity.git",
+    "directory": "packages/entity-database-adapter-knex-testing-utils"
+  },
   "files": [
     "build",
     "!*.tsbuildinfo",
@@ -16,6 +21,9 @@
   "type": "module",
   "main": "build/src/index.js",
   "types": "build/src/index.d.ts",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc --build",
     "prepack": "rm -rf build && yarn build",
