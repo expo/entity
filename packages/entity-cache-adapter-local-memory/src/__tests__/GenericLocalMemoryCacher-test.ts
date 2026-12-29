@@ -1,10 +1,13 @@
 import {
   CacheStatus,
+  CompositeFieldHolder,
+  CompositeFieldValueHolder,
   EntityConfiguration,
   GenericEntityCacheAdapter,
   SingleFieldHolder,
   SingleFieldValueHolder,
   SingleFieldValueHolderMap,
+  StringField,
   UUIDField,
 } from '@expo/entity';
 import { TTLCache } from '@isaacs/ttlcache';
@@ -149,5 +152,78 @@ describe('Use within GenericEntityCacheAdapter', () => {
       );
       await cacheAdapter.invalidateKeyValuePairsAsync([]);
     });
+  });
+});
+
+describe(GenericLocalMemoryCacher, () => {
+  it('makes distinct cache keys for database adapter flavors, tables and values that contain delimiters or escape characters', () => {
+    type PairFields = { id: string; first: string; second: string };
+    const makeCacheKey = (
+      databaseAdapterFlavor: string,
+      tableName: string,
+      first: string,
+      second: string,
+    ): string =>
+      new GenericLocalMemoryCacher<PairFields, 'id'>(
+        new EntityConfiguration<PairFields, 'id'>({
+          idField: 'id',
+          tableName,
+          schema: {
+            id: new UUIDField({ columnName: 'id', cache: true }),
+            first: new StringField({ columnName: 'first' }),
+            second: new StringField({ columnName: 'second' }),
+          },
+          databaseAdapterFlavor,
+          cacheAdapterFlavor: 'local-memory',
+        }),
+        GenericLocalMemoryCacher.createNoOpCache(),
+      ).makeCacheKeyForStorage(
+        new CompositeFieldHolder<PairFields, 'id'>(['first', 'second']),
+        new CompositeFieldValueHolder({ first, second }),
+      );
+
+    const cacheKeys = [
+      makeCacheKey('a', 'b', 'c', 'd'),
+      makeCacheKey('z', 'b', 'c', 'd'),
+      // These collide unless delimiters are escaped
+      makeCacheKey('a:b', 'c', 'd', 'e'),
+      makeCacheKey('a', 'b:c', 'd', 'e'),
+      makeCacheKey('a', 'b', 'c:d', 'e'),
+      makeCacheKey('a', 'b', 'c', 'd:e'),
+      // These collide unless escape characters are escaped
+      makeCacheKey('a\\', 'b:c', 'd', 'e'),
+      makeCacheKey('a:b\\', 'c', 'd', 'e'),
+      makeCacheKey('a', 'b', 'c\\', 'd:e'),
+      makeCacheKey('a', 'b', 'c:d\\', 'e'),
+    ];
+    expect(new Set(cacheKeys).size).toBe(cacheKeys.length);
+  });
+
+  it('namespaces secondary cache keys by flavor, table, and version separately from primary keys', () => {
+    const primaryCacher = new GenericLocalMemoryCacher(
+      entityConfiguration,
+      GenericLocalMemoryCacher.createNoOpCache(),
+    );
+    const analyticsCacher = new GenericLocalMemoryCacher(
+      new EntityConfiguration<BlahFields, 'id'>({
+        idField: 'id',
+        tableName: 'blah',
+        schema: { id: new UUIDField({ columnName: 'id', cache: true }) },
+        databaseAdapterFlavor: 'analytics',
+        cacheAdapterFlavor: 'local-memory',
+      }),
+      GenericLocalMemoryCacher.createNoOpCache(),
+    );
+
+    const primaryStorageKey = primaryCacher.makeCacheKeyForStorage(
+      new SingleFieldHolder('id'),
+      new SingleFieldValueHolder('1'),
+    );
+    const primarySecondaryKey = primaryCacher.makeCacheKeyForSecondary('{"id":"1"}');
+    const analyticsSecondaryKey = analyticsCacher.makeCacheKeyForSecondary('{"id":"1"}');
+
+    expect(primarySecondaryKey).toBe('postgres:blah:0:secondary:{"id":"1"}');
+    expect(analyticsSecondaryKey).toBe('analytics:blah:0:secondary:{"id":"1"}');
+    expect(primarySecondaryKey).not.toBe(primaryStorageKey);
   });
 });
