@@ -400,18 +400,32 @@ describe(GenericRedisCacher, () => {
       },
     };
 
-    it('throws when cacheKeyDelimiter is empty', () => {
-      expect(
-        () =>
-          new GenericRedisCacher({ ...validContext, cacheKeyDelimiter: '' }, entityConfiguration),
-      ).toThrow(/cacheKeyDelimiter must be a non-empty string/);
+    it('throws when cacheKeyDelimiter is not a single non-surrogate UTF-16 code unit', () => {
+      for (const delimiter of ['', '::', '🔹', '\uD800', '\uDFFF']) {
+        expect(
+          () =>
+            new GenericRedisCacher(
+              { ...validContext, cacheKeyDelimiter: delimiter },
+              entityConfiguration,
+            ),
+        ).toThrow(/cacheKeyDelimiter must be a single non-surrogate UTF-16 code unit/);
+      }
+      for (const delimiter of ['\uD7FF', '\uE000']) {
+        expect(
+          () =>
+            new GenericRedisCacher(
+              { ...validContext, cacheKeyDelimiter: delimiter },
+              entityConfiguration,
+            ),
+        ).not.toThrow();
+      }
     });
 
-    it('throws when cacheKeyDelimiter contains the escape character', () => {
+    it('throws when cacheKeyDelimiter is the escape character', () => {
       expect(
         () =>
           new GenericRedisCacher({ ...validContext, cacheKeyDelimiter: '\\' }, entityConfiguration),
-      ).toThrow(/must not contain the escape character/);
+      ).toThrow(/must not be the escape character/);
     });
 
     it('throws when ttlSecondsPositive is not a positive integer', () => {

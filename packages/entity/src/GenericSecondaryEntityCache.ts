@@ -28,11 +28,17 @@ export abstract class GenericSecondaryEntityCache<
   ): Promise<ReadonlyMap<Readonly<TLoadParams>, Readonly<TFields> | null>> {
     const cacheKeys = loadParamsArray.map(this.constructCacheKey);
     const cacheKeyToLoadParamsMap = zipToMap(cacheKeys, loadParamsArray);
+    invariant(
+      cacheKeyToLoadParamsMap.size === cacheKeys.length,
+      '%s loadManyThroughAsync received load params that map to duplicate cache keys. Deduplicate loadParamsArray before calling, or ensure constructCacheKey produces unique keys for distinct load params.',
+      this.constructor.name,
+    );
     const cacheLoadResults = await this.cacher.loadManyAsync(cacheKeys);
 
     invariant(
       cacheLoadResults.size === cacheKeys.length,
-      `${this.constructor.name} loadMany should return a result for each key`,
+      '%s loadMany should return a result for each key',
+      this.constructor.name,
     );
 
     // put cache hits and negative cache hits in result map

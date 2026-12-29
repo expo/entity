@@ -69,15 +69,9 @@ export class EntityDataManager<
   >(key: TLoadKey): DataLoader<TSerializedLoadValue, readonly Readonly<TFields>[]> {
     return computeIfAbsent(this.dataLoaders, EntityDataManager.getDataLoaderKey(key), () => {
       return new DataLoader(
-        async (
-          serializedLoadValues: readonly TSerializedLoadValue[],
-        ): Promise<readonly (readonly TFields[])[]> => {
-          const values = serializedLoadValues.map((serializedLoadValue) =>
-            key.deserializeLoadValue(serializedLoadValue),
-          );
-          const objectMap = await this.loadManyForNonTransactionalDataLoaderAsync(key, values);
-          return values.map((value) => objectMap.get(value) ?? []);
-        },
+        EntityDataManager.createBatchLoadFn(key, (values) =>
+          this.loadManyForNonTransactionalDataLoaderAsync(key, values),
+        ),
       );
     });
   }
@@ -140,19 +134,9 @@ export class EntityDataManager<
       EntityDataManager.getDataLoaderKey(key),
       () => {
         return new DataLoader(
-          async (
-            serializedLoadValues: readonly TSerializedLoadValue[],
-          ): Promise<readonly (readonly TFields[])[]> => {
-            const values = serializedLoadValues.map((serializedLoadValue) =>
-              key.deserializeLoadValue(serializedLoadValue),
-            );
-            const objectMap = await this.loadManyForTransactionalDataLoaderAsync(
-              queryContext,
-              key,
-              values,
-            );
-            return values.map((value) => objectMap.get(value) ?? []);
-          },
+          EntityDataManager.createBatchLoadFn(key, (values) =>
+            this.loadManyForTransactionalDataLoaderAsync(queryContext, key, values),
+          ),
           {
             // only cache if transactional dataloader caching is enabled for the transactional query context
             cache: queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.ENABLED,
@@ -160,6 +144,46 @@ export class EntityDataManager<
         );
       },
     );
+  }
+
+  private static createBatchLoadFn<
+    TFields extends Record<string, any>,
+    TIDField extends keyof TFields,
+    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
+    TSerializedLoadValue,
+    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
+  >(
+    key: TLoadKey,
+    loadManyAsync: (
+      values: readonly TLoadValue[],
+    ) => Promise<ReadonlyMap<TLoadValue, readonly Readonly<TFields>[]>>,
+  ): (
+    serializedLoadValues: readonly TSerializedLoadValue[],
+  ) => Promise<readonly (readonly Readonly<TFields>[])[]> {
+    return async (
+      serializedLoadValues: readonly TSerializedLoadValue[],
+    ): Promise<readonly (readonly Readonly<TFields>[])[]> => {
+      // Deduplicate batch keys because clearing a queued key before dispatch lets DataLoader
+      // enqueue it again in the same batch
+      const uniqueSerializedLoadValues = deduplicateValues(serializedLoadValues);
+      const uniqueValues = uniqueSerializedLoadValues.map((serializedLoadValue) =>
+        key.deserializeLoadValue(serializedLoadValue),
+      );
+      const objectMap = await loadManyAsync(uniqueValues);
+      if (uniqueSerializedLoadValues === serializedLoadValues) {
+        return uniqueValues.map((value) => objectMap.get(value) ?? []);
+      }
+      const resultsBySerialized = new Map<TSerializedLoadValue, readonly Readonly<TFields>[]>();
+      for (let i = 0; i < uniqueValues.length; i++) {
+        resultsBySerialized.set(
+          uniqueSerializedLoadValues[i]!,
+          objectMap.get(uniqueValues[i]!) ?? [],
+        );
+      }
+      return serializedLoadValues.map((serializedLoadValue) =>
+        resultsBySerialized.get(serializedLoadValue)!,
+      );
+    };
   }
 
   private async loadManyForTransactionalDataLoaderAsync<
@@ -424,4 +448,12 @@ export class EntityDataManager<
       ];
     });
   }
+}
+
+function deduplicateValues<T>(values: readonly T[]): readonly T[] {
+  if (values.length <= 1) {
+    return values;
+  }
+  const unique = new Set(values);
+  return unique.size === values.length ? values : Array.from(unique);
 }
