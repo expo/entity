@@ -18,27 +18,27 @@
 <li><span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">:</span> <a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#current_cache_key_version" class="tsd-signature-type tsd-kind-enum-member">CURRENT_CACHE_KEY_VERSION</a> <span class="tsd-signature-symbol">}</span>
 <ul class="tsd-parameters">
 <li class="tsd-parameter">
-<h5><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#current_cache_key_version" class="tsd-signature-type tsd-kind-enum-member">CURRENT_CACHE_KEY_VERSION</a></h5>
+<h5><code class="tsd-tag">Readonly</code><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#current_cache_key_version" class="tsd-signature-type tsd-kind-enum-member">CURRENT_CACHE_KEY_VERSION</a></h5>
 <div class="tsd-comment tsd-typography"><p>Invalidation strategy for the cache.</p>
 </div></li></ul></li>
 <li><span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">:</span> <a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#surrounding_cache_key_versions" class="tsd-signature-type tsd-kind-enum-member">SURROUNDING_CACHE_KEY_VERSIONS</a> <span class="tsd-signature-symbol">}</span>
 <ul class="tsd-parameters">
 <li class="tsd-parameter">
-<h5><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#surrounding_cache_key_versions" class="tsd-signature-type tsd-kind-enum-member">SURROUNDING_CACHE_KEY_VERSIONS</a></h5>
+<h5><code class="tsd-tag">Readonly</code><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#surrounding_cache_key_versions" class="tsd-signature-type tsd-kind-enum-member">SURROUNDING_CACHE_KEY_VERSIONS</a></h5>
 <div class="tsd-comment tsd-typography"><p>Invalidation strategy for the cache.</p>
 </div></li></ul></li>
 <li><span class="tsd-signature-symbol">{</span><br/>    <span class="tsd-kind-property">cacheKeyVersionsToInvalidateFn</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-symbol">(</span><br/>        <span class="tsd-kind-parameter">cacheKeyVersion</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-signature-symbol">)</span> <span class="tsd-signature-symbol">=&gt;</span> <span class="tsd-signature-keyword">readonly</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">[]</span><span class="tsd-signature-symbol">;</span><br/>    <span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">:</span> <a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#custom" class="tsd-signature-type tsd-kind-enum-member">CUSTOM</a><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span>
 <ul class="tsd-parameters">
 <li class="tsd-parameter">
-<h5><span class="tsd-kind-property">cacheKeyVersionsToInvalidateFn</span><span class="tsd-signature-symbol">: </span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">cacheKeyVersion</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">)</span> <span class="tsd-signature-symbol">=&gt;</span> <span class="tsd-signature-keyword">readonly</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">[]</span></h5>
+<h5><code class="tsd-tag">Readonly</code><span class="tsd-kind-property">cacheKeyVersionsToInvalidateFn</span><span class="tsd-signature-symbol">: </span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">cacheKeyVersion</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">)</span> <span class="tsd-signature-symbol">=&gt;</span> <span class="tsd-signature-keyword">readonly</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">[]</span></h5>
 <div class="tsd-comment tsd-typography"><p>Function that takes the current cache key version and returns the cache key versions to invalidate.</p>
 </div></li>
 <li class="tsd-parameter">
-<h5><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#custom" class="tsd-signature-type tsd-kind-enum-member">CUSTOM</a></h5>
+<h5><code class="tsd-tag">Readonly</code><span class="tsd-kind-property">invalidationStrategy</span><span class="tsd-signature-symbol">: </span><a href="../enums/_expo_entity-cache-adapter-redis.RedisCacheInvalidationStrategy.html#custom" class="tsd-signature-type tsd-kind-enum-member">CUSTOM</a></h5>
 <div class="tsd-comment tsd-typography"><p>Invalidation strategy for the cache.</p>
 </div></li></ul></li></ul></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/expo/entity/blob/7a9471a0affa7719dd499d14eb9bf62ffb5d0b84/packages/entity-cache-adapter-redis/src/GenericRedisCacher.ts#L57">GenericRedisCacher.ts:57</a></li></ul></aside></div>
+<li>Defined in <a href="https://github.com/expo/entity/blob/4ba3235245bc18350b2abd4153627b025134f5d1/packages/entity-cache-adapter-redis/src/GenericRedisCacher.ts#L57">GenericRedisCacher.ts:57</a></li></ul></aside></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">
