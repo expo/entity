@@ -18,6 +18,9 @@ export enum EntityEdgeDeletionBehavior {
    * being deleted through this field. This is most useful when the database itself expresses
    * foreign keys and cascading "SET NULL"s and the entity framework just needs to be
    * kept consistent with the state of the database.
+   *
+   * A referencing entity that the same cascade deletes is only deleted. Its update privacy rules,
+   * validators, and triggers don't run.
    */
   SET_NULL_INVALIDATE_CACHE_ONLY,
 
@@ -32,6 +35,9 @@ export enum EntityEdgeDeletionBehavior {
    * Set this field to null when the referenced entity is deleted. This is very similar
    * to SQL `ON DELETE SET NULL` but is done in the Entity framework instead of at the underlying level.
    * This will also invalidate the cached referencing entities.
+   *
+   * A referencing entity that the same cascade deletes is only deleted. Its update privacy rules, validators,
+   * and triggers don't run.
    */
   SET_NULL,
 }

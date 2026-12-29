@@ -505,7 +505,7 @@ const makeEntityClasses = (edgeDeletionBehavior: EntityEdgeDeletionBehavior) => 
   };
 };
 
-describe('EntityMutator.processEntityDeletionForInboundEdgesAsync', () => {
+describe('cascading deletions', () => {
   describe('EntityEdgeDeletionBehavior.CASCADE_DELETE', () => {
     it('deletes', async () => {
       const {
