@@ -1,6 +1,7 @@
 import nullthrows from '@expo/nullthrows';
 
 import type { ISecondaryEntityCache } from './EntitySecondaryCacheLoader.ts';
+import { runEachThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 
 /**
  * A ISecondaryEntityCache that composes other ISecondaryEntityCache instances.
@@ -59,10 +60,14 @@ export class ComposedSecondaryEntityCache<
   }
 
   async invalidateManyAsync(loadParamsArray: readonly Readonly<TLoadParams>[]): Promise<void> {
-    // invalidate lower layers first
-    for (let i = this.secondaryEntityCaches.length - 1; i >= 0; i--) {
-      const secondaryEntityCache = nullthrows(this.secondaryEntityCaches[i]);
-      await secondaryEntityCache.invalidateManyAsync(loadParamsArray);
-    }
+    // Attempt invalidation from the lowest layer up, continuing through higher layers if a lower
+    // layer fails, then rethrow the first failure
+    await runEachThenRethrowFirstAsync(
+      [...this.secondaryEntityCaches]
+        .reverse()
+        .map(
+          (secondaryEntityCache) => () => secondaryEntityCache.invalidateManyAsync(loadParamsArray),
+        ),
+    );
   }
 }

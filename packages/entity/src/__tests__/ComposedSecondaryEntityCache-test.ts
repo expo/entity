@@ -1,5 +1,5 @@
 import nullthrows from '@expo/nullthrows';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import invariant from 'invariant';
 
 import { ComposedSecondaryEntityCache } from '../ComposedSecondaryEntityCache.ts';
@@ -98,5 +98,28 @@ describe(ComposedSecondaryEntityCache, () => {
     );
 
     expect(results.get(lp1)).toEqual({ id: 'db-fetched-1' });
+  });
+
+  it('invalidates higher layers when a lower layer fails and rethrows the first error', async () => {
+    const lp1 = { lp: '1' };
+    const higherCache = new TestEntitySecondaryCache(new Map([[lp1, { id: 'stale' }]]));
+    const middleCache = new TestEntitySecondaryCache(new Map([[lp1, { id: 'stale' }]]));
+    const lowerCache = new TestEntitySecondaryCache(new Map([[lp1, { id: 'stale' }]]));
+    const lowerError = new Error('lower layer failed');
+    const middleError = new Error('middle layer failed');
+    jest.spyOn(lowerCache, 'invalidateManyAsync').mockRejectedValueOnce(lowerError);
+    const middleSpy = jest
+      .spyOn(middleCache, 'invalidateManyAsync')
+      .mockRejectedValueOnce(middleError);
+
+    const composedCache = new ComposedSecondaryEntityCache([higherCache, middleCache, lowerCache]);
+    await expect(composedCache.invalidateManyAsync([lp1])).rejects.toBe(lowerError);
+    expect(middleSpy).toHaveBeenCalledWith([lp1]);
+
+    const results = await higherCache.loadManyThroughAsync(
+      [lp1],
+      async () => new Map([[lp1, { id: 'fresh' }]]),
+    );
+    expect(results.get(lp1)).toEqual({ id: 'fresh' });
   });
 });

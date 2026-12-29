@@ -14,6 +14,7 @@ import { ViewerContext } from '../ViewerContext.ts';
 import { NoOpEntityMetricsAdapter } from '../metrics/NoOpEntityMetricsAdapter.ts';
 import { InMemoryFullCacheStubCacheAdapterProvider } from '../utils/__testfixtures__/StubCacheAdapter.ts';
 import { StubDatabaseAdapterProvider } from '../utils/__testfixtures__/StubDatabaseAdapterProvider.ts';
+import { StubQueryContextProvider } from '../utils/__testfixtures__/StubQueryContextProvider.ts';
 import { createUnitTestEntityCompanionProvider } from '../utils/__testfixtures__/createUnitTestEntityCompanionProvider.ts';
 
 describe(EntityQueryContext, () => {
@@ -400,50 +401,152 @@ describe(EntityQueryContext, () => {
       expect(innerPostCommitCallback).not.toHaveBeenCalled();
     });
 
-    it.each([false, true])(
-      'preserves callbacks registered during nested invalidation for outer commit (throwsOnFirstAttempt=%s)',
-      async (throwsOnFirstAttempt) => {
-        const companionProvider = createUnitTestEntityCompanionProvider();
-        const viewerContext = new ViewerContext(companionProvider);
-
-        const events: string[] = [];
-        const nestedError = new Error('transient nested invalidation error');
-        let attempts = 0;
-
-        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
-          'postgres',
-          async (outerQueryContext) => {
-            const nestedPromise = outerQueryContext.runInNestedTransactionAsync(
-              async (innerQueryContext) => {
-                innerQueryContext.appendPostCommitInvalidationCallback(async () => {
-                  attempts += 1;
-                  events.push(`primary:${attempts}`);
-                  if (attempts === 1) {
-                    innerQueryContext.appendPostCommitInvalidationCallback(async () => {
-                      events.push('followup-inv');
-                    });
-                    innerQueryContext.appendPostCommitCallback(async () => {
-                      events.push('followup-post');
-                    });
-                    if (throwsOnFirstAttempt) {
-                      throw nestedError;
-                    }
-                  }
-                });
-              },
-            );
-
-            if (throwsOnFirstAttempt) {
-              await expect(nestedPromise).rejects.toBe(nestedError);
-            } else {
-              await nestedPromise;
-            }
+    it('tracks nested transactions until they end, even when a transaction-end callback throws', async () => {
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        let endedFirstQueryContext!: Parameters<
+          Parameters<typeof queryContext.runInNestedTransactionAsync>[0]
+        >[0];
+        const firstNestedTransaction = queryContext.runInNestedTransactionAsync(
+          async (firstQueryContext) => {
+            endedFirstQueryContext = firstQueryContext;
           },
         );
+        await queryContext.runInNestedTransactionAsync(async (secondQueryContext) => {
+          expect(queryContext.childQueryContexts).toHaveLength(2);
+          await firstNestedTransaction;
+          expect(queryContext.childQueryContexts).toHaveLength(1);
+          expect(queryContext.childQueryContexts[0]).toBe(secondQueryContext);
 
-        expect(events).toEqual(['primary:1', 'primary:2', 'followup-inv', 'followup-post']);
-      },
-    );
+          // Calling end cleanup again on an already-detached child must leave siblings intact
+          endedFirstQueryContext.runTransactionEndCallbacks();
+          expect(queryContext.childQueryContexts).toEqual([secondQueryContext]);
+        });
+
+        await expect(
+          queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+            innerQueryContext.appendTransactionEndCallback(() => {
+              throw new Error('cleanup failed');
+            });
+          }),
+        ).rejects.toThrow('cleanup failed');
+        expect(queryContext.childQueryContexts).toHaveLength(0);
+
+        await expect(
+          queryContext.runInNestedTransactionAsync(async () => {
+            throw new Error('rolled back');
+          }),
+        ).rejects.toThrow('rolled back');
+        expect(queryContext.childQueryContexts).toHaveLength(0);
+      });
+    });
+
+    it('runs pre-commit callbacks in ascending order and preserves registration order for ties', async () => {
+      const calls: string[] = [];
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        const schedule = (name: string, order: number): void => {
+          queryContext.appendPreCommitCallback(async () => {
+            calls.push(name);
+          }, order);
+        };
+
+        schedule('order 3', 3);
+        schedule('order 2a', 2);
+        schedule('order 1', 1);
+        schedule('order 2b', 2);
+      });
+
+      expect(calls).toEqual(['order 1', 'order 2a', 'order 2b', 'order 3']);
+    });
+
+    it('disallows scheduling callbacks after their phase starts or the transaction ends', async () => {
+      const noopAsync = async (): Promise<void> => {};
+      const noop = (): void => {};
+      const events: string[] = [];
+      let committedQueryContext!: Parameters<
+        Parameters<StubQueryContextProvider['runInTransactionAsync']>[0]
+      >[0];
+      let rolledBackQueryContext!: typeof committedQueryContext;
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        committedQueryContext = queryContext;
+
+        queryContext.appendPreCommitCallback(async (preCommitQueryContext) => {
+          expect(() => preCommitQueryContext.appendPreCommitCallback(noopAsync, 0)).toThrow(
+            /pre-commit/,
+          );
+          // Mutations inside a pre-commit callback can still schedule post-commit work
+          preCommitQueryContext.appendPostCommitInvalidationCallback(async () => {
+            events.push('invalidation-from-pre-commit');
+          });
+          preCommitQueryContext.appendPostCommitCallback(async () => {
+            events.push('post-commit-from-pre-commit');
+          });
+        }, 0);
+
+        await queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+          innerQueryContext.appendPostCommitInvalidationCallback(async () => {
+            if (events.includes('nested-invalidation-checked')) {
+              return;
+            }
+            events.push('nested-invalidation-checked');
+            expect(() => innerQueryContext.appendPreCommitCallback(noopAsync, 0)).toThrow(
+              /pre-commit/,
+            );
+            expect(() => innerQueryContext.appendPostCommitInvalidationCallback(noopAsync)).toThrow(
+              /post-commit/,
+            );
+            expect(() => innerQueryContext.appendPostCommitCallback(noopAsync)).toThrow(
+              /post-commit/,
+            );
+          });
+        });
+
+        queryContext.appendPostCommitInvalidationCallback(async () => {
+          events.push('outer-invalidation');
+          expect(() => queryContext.appendPreCommitCallback(noopAsync, 0)).toThrow(/pre-commit/);
+          expect(() => queryContext.appendPostCommitInvalidationCallback(noopAsync)).toThrow(
+            /post-commit/,
+          );
+          expect(() => queryContext.appendPostCommitCallback(noopAsync)).toThrow(/post-commit/);
+        });
+
+        queryContext.appendPostCommitCallback(async () => {
+          events.push('outer-post-commit');
+          expect(() => queryContext.appendPreCommitCallback(noopAsync, 0)).toThrow(/pre-commit/);
+          expect(() => queryContext.appendPostCommitInvalidationCallback(noopAsync)).toThrow(
+            /post-commit/,
+          );
+          expect(() => queryContext.appendPostCommitCallback(noopAsync)).toThrow(/post-commit/);
+        });
+      });
+
+      expect(events).toEqual([
+        'nested-invalidation-checked',
+        'outer-invalidation',
+        'invalidation-from-pre-commit',
+        'outer-post-commit',
+        'post-commit-from-pre-commit',
+      ]);
+
+      await expect(
+        new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+          rolledBackQueryContext = queryContext;
+          throw new Error('rollback');
+        }),
+      ).rejects.toThrow('rollback');
+
+      for (const endedQueryContext of [committedQueryContext, rolledBackQueryContext]) {
+        expect(() => endedQueryContext.appendPreCommitCallback(noopAsync, 0)).toThrow(/pre-commit/);
+        expect(() => endedQueryContext.appendPostCommitInvalidationCallback(noopAsync)).toThrow(
+          /post-commit/,
+        );
+        expect(() => endedQueryContext.appendPostCommitCallback(noopAsync)).toThrow(/post-commit/);
+        expect(() => endedQueryContext.appendTransactionEndCallback(noop)).toThrow(
+          /transaction-end/,
+        );
+      }
+    });
   });
 
   describe('transaction config', () => {
