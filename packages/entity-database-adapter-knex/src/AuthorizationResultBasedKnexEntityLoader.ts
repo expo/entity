@@ -1,18 +1,31 @@
 import type {
+  EntityClassConstructor,
+  EntityClassTarget,
   EntityConfiguration,
-  EntityConstructionUtils,
   EntityPrivacyPolicy,
   EntityQueryContext,
-  IEntityClass,
+  IEntityConstructionUtils,
   IEntityMetricsAdapter,
+  PolymorphicDiscriminatorFilter,
   ReadonlyEntity,
   SerializedSingleFieldValueHolder,
   ViewerContext,
 } from '@expo/entity';
-import { computeIfAbsent, EntityNotFoundError, mapMap, SingleFieldValueHolder } from '@expo/entity';
+import {
+  computeIfAbsent,
+  EntityNotFoundError,
+  EnumField,
+  IntField,
+  mapMap,
+  resolveEntityClassTarget,
+  SingleFieldValueHolder,
+  StrictEnumField,
+  StringField,
+  UUIDField,
+} from '@expo/entity';
 import type { Result } from '@expo/results';
 import { result } from '@expo/results';
-import assert from 'assert';
+import assert, { AssertionError } from 'assert';
 
 import type {
   FieldEqualityCondition,
@@ -22,7 +35,7 @@ import type {
 import { isSingleValueFieldEqualityCondition } from './BasePostgresEntityDatabaseAdapter.ts';
 import { BaseSQLQueryBuilder } from './BaseSQLQueryBuilder.ts';
 import type { PaginationStrategy } from './PaginationStrategy.ts';
-import type { SQLFragment } from './SQLOperator.ts';
+import { arrayValue, entityField, sql, SQLExpression, SQLFragment } from './SQLOperator.ts';
 import type {
   Connection,
   EntityKnexDataManager,
@@ -411,38 +424,77 @@ export class AuthorizationResultBasedKnexEntityLoader<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
   TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
+  TSelectedFields extends keyof TFields = Extract<
+    keyof ReturnType<TEntity['getAllFields']>,
+    keyof TFields
   >,
-  TSelectedFields extends keyof TFields = keyof TFields,
 > {
+  /** @internal */
+  readonly discriminatorFilter: PolymorphicDiscriminatorFilter<TFields> | undefined;
+
+  private readonly entityTarget: EntityClassTarget<TEntity>;
+  private readonly entityName: string;
+  private readonly isPolymorphic: boolean;
+
+  constructor(
+    queryContext: EntityQueryContext,
+    entityConfiguration: EntityConfiguration<TFields, TIDField>,
+    entityClasses: ReadonlySet<EntityClassConstructor<NoInfer<TEntity>>>,
+    knexDataManager: EntityKnexDataManager<TFields, TIDField>,
+    metricsAdapter: IEntityMetricsAdapter,
+    constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+    discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>,
+  );
+  constructor(
+    queryContext: EntityQueryContext,
+    entityConfiguration: EntityConfiguration<TFields, TIDField>,
+    entityClass: {
+      readonly name: string;
+      new (constructorParam: {
+        viewerContext: TViewerContext;
+        id: TFields[TIDField];
+        databaseFields: Readonly<TFields>;
+        selectedFields: Readonly<Pick<TFields, TSelectedFields>>;
+      }): TEntity;
+      defineCompanionDefinition(): {
+        readonly privacyPolicyClass: new () => TPrivacyPolicy;
+      };
+    },
+    knexDataManager: EntityKnexDataManager<TFields, TIDField>,
+    metricsAdapter: IEntityMetricsAdapter,
+    constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+  );
   constructor(
     private readonly queryContext: EntityQueryContext,
     private readonly entityConfiguration: EntityConfiguration<TFields, TIDField>,
-    private readonly entityClass: IEntityClass<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
+    entityClassOrClasses:
+      | EntityClassConstructor<NoInfer<TEntity>>
+      | ReadonlySet<EntityClassConstructor<NoInfer<TEntity>>>,
     private readonly knexDataManager: EntityKnexDataManager<TFields, TIDField>,
     protected readonly metricsAdapter: IEntityMetricsAdapter,
-    private readonly constructionUtils: EntityConstructionUtils<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
-  ) {}
+    private readonly constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
+    discriminatorFilter?: PolymorphicDiscriminatorFilter<TFields>,
+  ) {
+    const { entityTarget, entityName, isPolymorphic } =
+      resolveEntityClassTarget(entityClassOrClasses);
+    this.entityTarget = entityTarget;
+    this.entityName = entityName;
+    this.isPolymorphic = isPolymorphic;
+    if (isPolymorphic) {
+      assert(
+        discriminatorFilter !== undefined,
+        'Polymorphic AuthorizationResultBasedKnexEntityLoader requires a discriminatorFilter',
+      );
+      this.discriminatorFilter = validatePostgresDiscriminatorFilter(
+        entityConfiguration,
+        discriminatorFilter,
+      );
+    } else {
+      this.discriminatorFilter = undefined;
+    }
+  }
 
   /**
    * Authorization-result-based version of the EnforcingKnexEntityLoader method by the same name.
@@ -484,11 +536,19 @@ export class AuthorizationResultBasedKnexEntityLoader<
       (entityResult, id) =>
         entityResult ??
         result(
-          new EntityNotFoundError({
-            entityClass: this.entityClass,
-            fieldName: this.entityConfiguration.idField,
-            fieldValue: id,
-          }),
+          new EntityNotFoundError(
+            typeof this.entityTarget === 'function'
+              ? {
+                  entityClass: this.entityTarget,
+                  fieldName: this.entityConfiguration.idField,
+                  fieldValue: id,
+                }
+              : {
+                  entityClasses: this.entityTarget,
+                  fieldName: this.entityConfiguration.idField,
+                  fieldValue: id,
+                },
+          ),
         ),
     );
   }
@@ -511,7 +571,10 @@ export class AuthorizationResultBasedKnexEntityLoader<
       requestedIds.length > 0
         ? await this.knexDataManager.loadManyByFieldEqualityConjunctionAsync(
             this.queryContext,
-            [{ fieldName: idField, fieldValues: requestedIds }],
+            appendDiscriminatorCondition(
+              [{ fieldName: idField, fieldValues: requestedIds }],
+              this.discriminatorFilter,
+            ),
             modifiers,
           )
         : [];
@@ -552,6 +615,9 @@ export class AuthorizationResultBasedKnexEntityLoader<
 
   /**
    * Authorization-result-based version of the EnforcingKnexEntityLoader method by the same name.
+   * For polymorphic loaders, discriminator pushdown is intentionally omitted so table-wide
+   * uniqueness is checked on raw rows before classification or authorization; row locks therefore
+   * cover all rows returned by this query, including unmapped subtypes.
    * @returns entity result where uniqueFieldName equals fieldValue, or null if no entity matches the condition, where result error can be UnauthorizedError.
    * @throws when multiple entities match the condition
    */
@@ -560,17 +626,24 @@ export class AuthorizationResultBasedKnexEntityLoader<
     fieldValue: NonNullable<TFields[N]>,
     modifiers: EntityLoaderRowLockingModifiers,
   ): Promise<Result<TEntity> | null> {
-    const entityResults = await this.loadManyByFieldEqualingFromDatabaseAsync(
-      uniqueFieldName,
-      fieldValue,
+    this.constructionUtils.validateFieldAndValues(uniqueFieldName, [fieldValue]);
+    // Omit discriminator pushdown so table-wide uniqueness violations are detected on raw rows
+    // before classification or authorization, matching AuthorizationResultBasedEntityLoader
+    const fieldObjects = await this.knexDataManager.loadManyByFieldEqualityConjunctionAsync(
+      this.queryContext,
+      [{ fieldName: uniqueFieldName, fieldValue }],
       modifiers,
     );
-    assert(
-      entityResults.length <= 1,
-      `loadByFieldEqualingFromDatabase: Multiple entities of type ${this.entityClass.name} found for ${String(
-        uniqueFieldName,
-      )}=${fieldValue}`,
-    );
+    if (fieldObjects.length > 1) {
+      throw createMultipleRowsError(
+        this.isPolymorphic,
+        this.entityConfiguration.tableName,
+        this.entityName,
+        `${String(uniqueFieldName)}=${String(fieldValue)}`,
+      );
+    }
+    const entityResults =
+      await this.constructionUtils.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
     return entityResults[0] ?? null;
   }
 
@@ -626,7 +699,7 @@ export class AuthorizationResultBasedKnexEntityLoader<
 
     const fieldObjects = await this.knexDataManager.loadManyByFieldEqualityConjunctionAsync(
       this.queryContext,
-      fieldEqualityOperands,
+      appendDiscriminatorCondition(fieldEqualityOperands, this.discriminatorFilter),
       querySelectionModifiers,
     );
     return await this.constructionUtils.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
@@ -652,7 +725,7 @@ export class AuthorizationResultBasedKnexEntityLoader<
 
     return await this.knexDataManager.countByFieldEqualityConjunctionAsync(
       this.queryContext,
-      fieldEqualityOperands,
+      appendDiscriminatorCondition(fieldEqualityOperands, this.discriminatorFilter),
     );
   }
 
@@ -665,7 +738,10 @@ export class AuthorizationResultBasedKnexEntityLoader<
    * @returns count of entities matching the query
    */
   async countBySQLAsync(fragment: SQLFragment<Pick<TFields, TSelectedFields>>): Promise<number> {
-    return await this.knexDataManager.countBySQLFragmentAsync(this.queryContext, fragment);
+    return await this.knexDataManager.countBySQLFragmentAsync(
+      this.queryContext,
+      applyDiscriminatorToSQLFragment(fragment, this.discriminatorFilter),
+    );
   }
 
   /**
@@ -689,6 +765,7 @@ export class AuthorizationResultBasedKnexEntityLoader<
       this.queryContext,
       fragment,
       modifiers,
+      this.discriminatorFilter,
     );
   }
 
@@ -701,14 +778,17 @@ export class AuthorizationResultBasedKnexEntityLoader<
   async loadPageAsync(
     args: EntityLoaderLoadPageArgs<TFields, TSelectedFields>,
   ): Promise<Connection<TEntity>> {
-    const pageResult = await this.knexDataManager.loadPageAsync(this.queryContext, args);
+    const pageResult = await this.knexDataManager.loadPageAsync(
+      this.queryContext,
+      applyDiscriminatorToLoadPageArgs(args, this.discriminatorFilter),
+    );
 
     const edgeResults = await Promise.all(
       pageResult.edges.map(async (edge) => {
         const entityResult = await this.constructionUtils.constructAndAuthorizeEntityAsync(
           edge.node,
         );
-        if (!entityResult.ok) {
+        if (!entityResult || !entityResult.ok) {
           return null;
         }
         return {
@@ -745,30 +825,21 @@ export class AuthorizationResultBasedKnexEntityLoader<
 export class AuthorizationResultBasedSQLQueryBuilder<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
-  TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
-  >,
+  // Preserve the six-parameter public signature for existing callers
+  // eslint-disable-next-line no-unused-vars
+  _TViewerContext extends ViewerContext,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  // eslint-disable-next-line no-unused-vars
+  _TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
   TSelectedFields extends keyof TFields,
 > extends BaseSQLQueryBuilder<TFields, TSelectedFields, Result<TEntity>> {
   constructor(
     private readonly knexDataManager: EntityKnexDataManager<TFields, TIDField>,
-    private readonly constructionUtils: EntityConstructionUtils<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
+    private readonly constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
     private readonly queryContext: EntityQueryContext,
     sqlFragment: SQLFragment<Pick<TFields, TSelectedFields>>,
     modifiers: EntityLoaderQuerySelectionModifiers<TFields, TSelectedFields>,
+    private readonly discriminatorFilter?: PolymorphicDiscriminatorFilter<TFields>,
   ) {
     super(sqlFragment, modifiers);
   }
@@ -779,9 +850,129 @@ export class AuthorizationResultBasedSQLQueryBuilder<
   async executeInternalAsync(): Promise<readonly Result<TEntity>[]> {
     const fieldObjects = await this.knexDataManager.loadManyBySQLFragmentAsync(
       this.queryContext,
-      this.getSQLFragment(),
+      applyDiscriminatorToSQLFragment(this.getSQLFragment(), this.discriminatorFilter),
       this.getModifiers(),
     );
     return await this.constructionUtils.constructAndAuthorizeEntitiesArrayAsync(fieldObjects);
   }
+}
+
+// Bound numeric discriminators to signed 32-bit integers so narrower integer columns such as
+// 2-byte smallint fit while 64-bit bigint (which pg parses as strings) is excluded
+const POSTGRES_INT4_MIN = -2147483648;
+const POSTGRES_INT4_MAX = 2147483647;
+
+function validatePostgresDiscriminatorFilter<
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>,
+): PolymorphicDiscriminatorFilter<TFields> {
+  const { fieldName } = discriminatorFilter;
+  const fieldDefinition = entityConfiguration.schema.get(fieldName);
+  assert(
+    fieldDefinition &&
+      (fieldDefinition.constructor === StringField ||
+        fieldDefinition.constructor === UUIDField ||
+        fieldDefinition.constructor === IntField ||
+        fieldDefinition.constructor === StrictEnumField ||
+        fieldDefinition.constructor === EnumField),
+    `polymorphicKnexLoader requires discriminator field "${String(fieldName)}" to be a built-in StringField, UUIDField, IntField, EnumField, or StrictEnumField`,
+  );
+  const fieldValues = Object.freeze([...discriminatorFilter.fieldValues]);
+  assert(fieldValues.length > 0, 'Polymorphic discriminator filter must not be empty');
+  const allStrings = fieldValues.every((value) => typeof value === 'string');
+  const allInt32 = fieldValues.every(
+    (value) =>
+      typeof value === 'number' &&
+      Number.isInteger(value) &&
+      value >= POSTGRES_INT4_MIN &&
+      value <= POSTGRES_INT4_MAX,
+  );
+  assert(
+    allStrings || allInt32,
+    `polymorphicKnexLoader requires discriminator values for field "${String(fieldName)}" to be either all strings or all signed 32-bit integers`,
+  );
+  return Object.freeze({ fieldName, fieldValues });
+}
+
+function createMultipleRowsError(
+  isPolymorphic: boolean,
+  tableName: string,
+  entityName: string,
+  predicate: string,
+): AssertionError {
+  return new AssertionError({
+    message: isPolymorphic
+      ? `loadByFieldEqualingFromDatabase: Multiple rows in table "${tableName}" found for ${predicate}`
+      : `loadByFieldEqualingFromDatabase: Multiple entities of type ${entityName} found for ${predicate}`,
+  });
+}
+
+function appendDiscriminatorCondition<TFields extends Record<string, any>, N extends keyof TFields>(
+  operands: readonly FieldEqualityCondition<TFields, N>[],
+  discriminatorFilter: PolymorphicDiscriminatorFilter<TFields> | undefined,
+): readonly FieldEqualityCondition<TFields, keyof TFields>[] {
+  if (!discriminatorFilter) {
+    return operands;
+  }
+  return [
+    ...operands,
+    {
+      fieldName: discriminatorFilter.fieldName,
+      fieldValues: discriminatorFilter.fieldValues as readonly TFields[keyof TFields][],
+    },
+  ];
+}
+
+function createDiscriminatorSQLFragment<TFields extends Record<string, any>>(
+  discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>,
+): SQLFragment<TFields> {
+  return sql<TFields>`${entityField<TFields, keyof TFields>(discriminatorFilter.fieldName)} = ANY(${arrayValue(discriminatorFilter.fieldValues)})`;
+}
+
+function applyDiscriminatorToSQLFragment<
+  TFields extends Record<string, any>,
+  TSelectedFields extends keyof TFields,
+>(
+  fragment: SQLFragment<Pick<TFields, TSelectedFields>>,
+  discriminatorFilter: PolymorphicDiscriminatorFilter<TFields> | undefined,
+): SQLFragment<TFields> {
+  if (!discriminatorFilter) {
+    return fragment;
+  }
+  const discriminatorFragment = createDiscriminatorSQLFragment(discriminatorFilter);
+  if (fragment.sql.trim() === '' && fragment.bindings.length === 0) {
+    return discriminatorFragment;
+  }
+  return SQLExpression.and<TFields>(fragment, discriminatorFragment);
+}
+
+/** @internal */
+export function applyDiscriminatorToLoadPageArgs<
+  TFields extends Record<string, any>,
+  TSelectedFields extends keyof TFields,
+>(
+  args: EntityLoaderLoadPageArgs<TFields, TSelectedFields>,
+  discriminatorFilter: PolymorphicDiscriminatorFilter<TFields> | undefined,
+): EntityLoaderLoadPageArgs<TFields, keyof TFields> {
+  if (!discriminatorFilter) {
+    return args;
+  }
+  const callerWhere = args.where;
+  const pagination = args.pagination as PaginationSpecification<TFields, keyof TFields>;
+  const where = callerWhere
+    ? applyDiscriminatorToSQLFragment(callerWhere, discriminatorFilter)
+    : createDiscriminatorSQLFragment(discriminatorFilter);
+  // Build the forwarded pagination object explicitly instead of spreading so prototype getters
+  // (such as `after`, `before`, `first`, `last`, or `pagination`) are preserved
+  const first = args.first;
+  if (first !== undefined) {
+    const after = args.after;
+    return after !== undefined ? { first, after, pagination, where } : { first, pagination, where };
+  }
+  const last = args.last;
+  const before = args.before;
+  return before !== undefined ? { last, before, pagination, where } : { last, pagination, where };
 }
