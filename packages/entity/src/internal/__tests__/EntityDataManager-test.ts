@@ -14,6 +14,7 @@ import {
 import { EntityConfiguration } from '../../EntityConfiguration.ts';
 import type { EntityDatabaseAdapter } from '../../EntityDatabaseAdapter.ts';
 import { BufferField, DateField, StringField } from '../../EntityFields.ts';
+import type { EntityQueryContext } from '../../EntityQueryContext.ts';
 import { TransactionalDataLoaderMode } from '../../EntityQueryContext.ts';
 import type { IEntityMetricsAdapter } from '../../metrics/IEntityMetricsAdapter.ts';
 import {
@@ -594,6 +595,110 @@ describe(EntityDataManager, () => {
 
     dbSpy.mockReset();
     cacheSpy.mockReset();
+  });
+
+  it('deduplicates values invalidated between two loads in the same DataLoader batch', async () => {
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, getObjects()),
+    );
+    const entityCache = new ReadThroughEntityCache(
+      testEntityConfiguration,
+      new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+    );
+    const queryContextProvider = new StubQueryContextProvider();
+    const metricsAdapterMock = mock<IEntityMetricsAdapter>();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      entityCache,
+      queryContextProvider,
+      instance(metricsAdapterMock),
+      TestEntity.name,
+    );
+    const cacheSpy = jest.spyOn(entityCache, 'readManyThroughAsync');
+    const databaseSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+
+    const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const hitValue = new SingleFieldValueHolder<TestFields, 'customIdField'>('1');
+    const missValue = new SingleFieldValueHolder<TestFields, 'customIdField'>('missing');
+    const loadAsync = async (
+      queryContext: EntityQueryContext = queryContextProvider.getQueryContext(),
+    ): Promise<
+      readonly [
+        readonly Readonly<TestFields>[] | undefined,
+        readonly Readonly<TestFields>[] | undefined,
+      ]
+    > => {
+      const results = await entityDataManager.loadManyEqualingAsync(queryContext, key, [
+        hitValue,
+        missValue,
+      ]);
+      return [results.get(hitValue), results.get(missValue)];
+    };
+
+    const [before, after] = await Promise.all([
+      loadAsync(),
+      entityDataManager
+        .invalidateKeyValuePairsAsync([
+          [key, hitValue],
+          [key, missValue],
+        ])
+        .then(() => loadAsync()),
+    ]);
+
+    expect(before[0]).toMatchObject([{ customIdField: '1' }]);
+    expect(after[0]).toMatchObject([{ customIdField: '1' }]);
+    expect(before[1]).toEqual([]);
+    expect(after[1]).toEqual([]);
+
+    // Both loads share one batch, deduplicated before reaching ReadThroughEntityCache and metrics
+    expect(cacheSpy).toHaveBeenCalledTimes(1);
+    expect(cacheSpy.mock.calls[0]![1]).toEqual([hitValue, missValue]);
+    expect(databaseSpy).toHaveBeenCalledTimes(1);
+    expect(databaseSpy.mock.calls[0]![2]).toEqual([hitValue, missValue]);
+    verify(
+      metricsAdapterMock.incrementDataManagerLoadCount(
+        deepEqual({
+          type: IncrementLoadCountEventType.CACHE,
+          isInTransaction: false,
+          fieldValueCount: 2,
+          entityClassName: TestEntity.name,
+          loadType: EntityLoadMethodType.SINGLE,
+        }),
+      ),
+    ).once();
+
+    // Transactional DataLoader batches deduplicate the same invalidation interleaving
+    await queryContextProvider.runInTransactionAsync(async (txQueryContext) => {
+      const firstLoad = loadAsync(txQueryContext);
+      entityDataManager.invalidateKeyValuePairsForTransaction(txQueryContext, [
+        [key, hitValue],
+        [key, missValue],
+      ]);
+      const secondLoad = loadAsync(txQueryContext);
+      const [txBefore, txAfter] = await Promise.all([firstLoad, secondLoad]);
+
+      expect(txBefore[0]).toMatchObject([{ customIdField: '1' }]);
+      expect(txAfter[0]).toMatchObject([{ customIdField: '1' }]);
+      expect(txBefore[1]).toEqual([]);
+      expect(txAfter[1]).toEqual([]);
+    });
+
+    expect(databaseSpy).toHaveBeenCalledTimes(2);
+    expect(databaseSpy.mock.calls[1]![2]).toEqual([hitValue, missValue]);
+    verify(
+      metricsAdapterMock.incrementDataManagerLoadCount(
+        deepEqual({
+          type: IncrementLoadCountEventType.DATABASE,
+          isInTransaction: true,
+          fieldValueCount: 2,
+          entityClassName: TestEntity.name,
+          loadType: EntityLoadMethodType.SINGLE,
+        }),
+      ),
+    ).once();
   });
 
   it('invalidates all fields for an object', async () => {

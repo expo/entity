@@ -1,5 +1,5 @@
 import nullthrows from '@expo/nullthrows';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import type { AuthorizationResultBasedEntityLoader } from '../AuthorizationResultBasedEntityLoader.ts';
 import type { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
@@ -277,10 +277,31 @@ describe(GenericSecondaryEntityCache, () => {
 
     await expect(
       secondaryEntityCache.loadManyThroughAsync(
-        [{ intValue: 1 }, { intValue: 1 }],
+        [{ intValue: 1 }, { intValue: 2 }],
         async () => new Map(),
       ),
     ).rejects.toThrow('load params should be in cache key map');
+  });
+
+  it('rejects duplicate cache keys before querying the cacher or fetcher', async () => {
+    const cacher = new TestGenericCacher();
+    const loadManySpy = jest.spyOn(cacher, 'loadManyAsync');
+    const fetcher = jest.fn(async () => new Map<Readonly<TestLoadParams>, Readonly<TestFields>>());
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(cacher, (p) => `intValue.${p.intValue}`);
+
+    const sameParams = { intValue: 1 };
+    await expect(
+      secondaryEntityCache.loadManyThroughAsync([sameParams, sameParams], fetcher),
+    ).rejects.toThrow(/duplicate cache keys/);
+    await expect(
+      secondaryEntityCache.loadManyThroughAsync([{ intValue: 1 }, { intValue: 1 }], fetcher),
+    ).rejects.toThrow(/duplicate cache keys/);
+    expect(loadManySpy).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it('combines hits and misses into one cacher call on mixed reads', async () => {

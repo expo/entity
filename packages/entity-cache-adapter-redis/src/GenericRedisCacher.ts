@@ -82,12 +82,19 @@ export type GenericRedisCacheInvalidationConfig =
     };
 
 function validateGenericRedisCacheContext(context: GenericRedisCacheContext): void {
-  if (context.cacheKeyDelimiter.length === 0) {
-    throw new Error('GenericRedisCacheContext.cacheKeyDelimiter must be a non-empty string');
-  }
-  if (context.cacheKeyDelimiter.includes('\\')) {
+  const { cacheKeyDelimiter } = context;
+  const delimiterCodeUnit = cacheKeyDelimiter.charCodeAt(0);
+  if (
+    cacheKeyDelimiter.length !== 1 ||
+    (delimiterCodeUnit >= 0xd800 && delimiterCodeUnit <= 0xdfff)
+  ) {
     throw new Error(
-      `GenericRedisCacheContext.cacheKeyDelimiter must not contain the escape character "\\" (got ${JSON.stringify(context.cacheKeyDelimiter)})`,
+      `GenericRedisCacheContext.cacheKeyDelimiter must be a single non-surrogate UTF-16 code unit (got ${JSON.stringify(cacheKeyDelimiter)})`,
+    );
+  }
+  if (cacheKeyDelimiter === '\\') {
+    throw new Error(
+      `GenericRedisCacheContext.cacheKeyDelimiter must not be the escape character "\\" (got ${JSON.stringify(cacheKeyDelimiter)})`,
     );
   }
   if (!Number.isInteger(context.ttlSecondsPositive) || context.ttlSecondsPositive <= 0) {
@@ -109,13 +116,14 @@ export interface GenericRedisCacheContext {
   readonly redisClient: IRedis;
 
   /**
-   * Delimiter used to join the parts of a Redis cache key (cache key prefix,
-   * versions, entity name, field values, etc). Typically `:`.
+   * Single-character delimiter (one non-surrogate UTF-16 code unit, other than `\`) used to
+   * join the parts of a Redis cache key (cache key prefix, versions, entity name, field values,
+   * etc). Typically `:`.
    *
-   * The cacher escapes occurrences of this delimiter (and the escape character `\`)
-   * within each part before joining, so the encoding is injective regardless of
-   * what the parts contain. This prevents a value that happens to contain the
-   * delimiter from colliding with a different (key, value) pair.
+   * The cacher escapes occurrences of this delimiter (and the escape character `\`) within each
+   * part before joining, so the UTF-8 encoding sent to Redis is injective for well-formed Unicode
+   * key parts. This prevents a value that happens to contain the delimiter from colliding with a
+   * different (key, value) pair.
    */
   readonly cacheKeyDelimiter: string;
 
