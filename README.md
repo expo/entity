@@ -87,12 +87,16 @@ If you don't have `mise` installed, [you can install it](https://mise.jdx.dev/in
 
 ## Releasing
 
+Packages are published to npm from GitHub Actions using [npm trusted publishing (OIDC)](https://docs.npmjs.com/trusted-publishers) via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
 To release a new version:
 
-1. `git checkout main`
-1. `npm login` (to refresh token)
-1. `yarn lerna publish [patch|minor|major] --conventional-commits  --force-publish`
-1. In GitHub release interface, create a new release from the tag, copy changelog changes to release description.
+1. `git checkout main && git pull`
+1. `yarn lerna version [patch|minor|major] --conventional-commits --force-publish`
+
+Pushing the `vX.Y.Z` tag triggers the `release` workflow, which builds and tests the workspace, publishes all public packages to npm with provenance, and creates the GitHub release. If a publish fails partway through, re-run the failed job (or run `release` via `workflow_dispatch` against the tag with `dry_run` set to `false`); `lerna publish from-package` skips versions already on npm.
+
+New public packages must set `repository` (`type`, `url`, and `directory`) and `publishConfig.access` in `package.json`, be published to npm once so the package exists on the registry, and configure `release.yml` as a trusted publisher (`npm trust github <package> --file release.yml --repo expo/entity --allow-publish --yes`).
 
 ## License
 
