@@ -3,9 +3,12 @@ import {
   CompositeFieldHolder,
   CompositeFieldValueHolder,
   CompositeFieldValueHolderMap,
+  EntityConfiguration,
   SingleFieldHolder,
   SingleFieldValueHolder,
   SingleFieldValueHolderMap,
+  StringField,
+  UUIDField,
 } from '@expo/entity';
 import { describe, expect, it } from '@jest/globals';
 
@@ -143,5 +146,60 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
         new Map([[new SingleFieldValueHolder('huh'), { status: CacheStatus.MISS }]]),
       ),
     );
+  });
+
+  it.each([
+    {
+      character: 'colons',
+      cachedFields: { stringField: 'x:y', testIndexedField: 'z' },
+      uncachedFields: { stringField: 'x', testIndexedField: 'y:z' },
+    },
+    {
+      character: 'backslashes',
+      cachedFields: { stringField: 'a\\', testIndexedField: 'b:c' },
+      uncachedFields: { stringField: 'a:b\\', testIndexedField: 'c' },
+    },
+  ])(
+    'distinguishes composite values that contain $character',
+    async ({ cachedFields, uncachedFields }) => {
+      const adapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+        testEntityConfiguration,
+      );
+      const key = new CompositeFieldHolder<TestFields, 'customIdField'>([
+        'stringField',
+        'testIndexedField',
+      ]);
+      const cachedValue = new CompositeFieldValueHolder(cachedFields);
+      const uncachedValue = new CompositeFieldValueHolder(uncachedFields);
+
+      await adapter.cacheHitsAndMissesAsync(key, new Map(), [cachedValue]);
+
+      const results = await adapter.loadManyAsync(key, [cachedValue, uncachedValue]);
+      expect(results.get(cachedValue)).toEqual({ status: CacheStatus.NEGATIVE });
+      expect(results.get(uncachedValue)).toEqual({ status: CacheStatus.MISS });
+    },
+  );
+
+  it('starts cache keys with the escaped table name and a colon', async () => {
+    const cache = new Map();
+    const specialTableConfiguration = new EntityConfiguration<{ id: string; name: string }, 'id'>({
+      idField: 'id',
+      tableName: 'audit:events\\log',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        name: new StringField({ columnName: 'name', cache: true }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const adapter = new InMemoryFullCacheStubCacheAdapter(specialTableConfiguration, cache);
+
+    await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('name'), new Map(), [
+      new SingleFieldValueHolder('huh'),
+    ]);
+
+    const keys = [...cache.keys()];
+    expect(keys).toHaveLength(1);
+    expect(keys[0]!.startsWith('audit\\:events\\\\log:')).toBe(true);
   });
 });
