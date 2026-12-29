@@ -21,6 +21,7 @@ import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
 import type { ViewerScopedEntityCompanion } from './ViewerScopedEntityCompanion.ts';
 import type { EntityTableDataCoordinator } from './internal/EntityTableDataCoordinator.ts';
+import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { mapMapAsync } from './utils/collections/maps.ts';
 
 const READ_EVALUATION_CONTEXT: EntityPrivacyPolicyEvaluationContext<any, any, any, any, any> =
@@ -28,6 +29,38 @@ const READ_EVALUATION_CONTEXT: EntityPrivacyPolicyEvaluationContext<any, any, an
     previousValue: null,
     cascadingDeleteCause: null,
   });
+
+/**
+ * Validated discriminator column filter for pushing polymorphic candidate filtering down into SQL
+ * queries in adapter-specific loaders (such as `@expo/entity-database-adapter-knex`).
+ *
+ * @internal
+ */
+export interface PolymorphicDiscriminatorFilter<TFields extends Record<string, any>> {
+  readonly fieldName: keyof TFields;
+  readonly fieldValues: readonly (string | number)[];
+}
+
+/**
+ * Viewer-scoped resolution of a {@link PolymorphicEntityLoader} used by both the core loader and
+ * adapter-specific loaders (such as `polymorphicKnexLoader`).
+ *
+ * @internal
+ */
+export interface ResolvedPolymorphicEntityContext<
+  TFields extends Record<string, any>,
+  TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TSelectedFields extends keyof TFields,
+> {
+  readonly queryContext: EntityQueryContext;
+  readonly entityConfiguration: EntityConfiguration<TFields, TIDField>;
+  readonly entityClasses: ReadonlySet<PolymorphicEntityClass<TFields, TIDField, TEntity>>;
+  readonly tableDataCoordinator: EntityTableDataCoordinator<TFields, TIDField>;
+  readonly metricsAdapter: IEntityMetricsAdapter;
+  readonly constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>;
+  readonly discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>;
+}
 
 /**
  * Reusable definition for loading heterogeneous entity classes that share a single database table.
@@ -188,6 +221,26 @@ export class PolymorphicEntityLoader<
     EntityPrivacyPolicy<any, any, any, any, any>,
     TSelectedFields
   > {
+    const resolved = this.resolveForViewer(viewerContext, queryContext);
+    return new AuthorizationResultBasedEntityLoader(
+      resolved.queryContext,
+      resolved.entityConfiguration,
+      resolved.entityClasses,
+      resolved.tableDataCoordinator.dataManager,
+      resolved.constructionUtils,
+    );
+  }
+
+  /**
+   * Resolve and validate every candidate class for `viewerContext` and build the shared
+   * construction utilities and SQL discriminator filter.
+   *
+   * @internal
+   */
+  resolveForViewer(
+    viewerContext: TViewerContext,
+    queryContext?: EntityQueryContext,
+  ): ResolvedPolymorphicEntityContext<TFields, TIDField, TEntity, TSelectedFields> {
     const viewerScopedCompanionsByClass = new Map<
       PolymorphicEntityClass<TFields, TIDField>,
       ViewerScopedEntityCompanion<TFields, TIDField, any, any, any, any>
@@ -198,10 +251,8 @@ export class PolymorphicEntityLoader<
     let tableDataCoordinator: EntityTableDataCoordinator<TFields, TIDField> | undefined;
     let coordinatorConfiguration: EntityConfiguration<TFields, TIDField> | undefined;
     let firstEntityClass: PolymorphicEntityClass<TFields, TIDField> | undefined;
-    let defaultQueryContextProvider:
-      | ReturnType<
-          ViewerScopedEntityCompanion<any, any, any, any, any, any>['getQueryContextProvider']
-        >
+    let firstViewerScopedCompanion:
+      | ViewerScopedEntityCompanion<TFields, TIDField, any, any, any, any>
       | undefined;
 
     for (const entityClass of this.entityClasses) {
@@ -214,7 +265,7 @@ export class PolymorphicEntityLoader<
         tableDataCoordinator = companion.tableDataCoordinator;
         coordinatorConfiguration = tableDataCoordinator.entityConfiguration;
         firstEntityClass = entityClass;
-        defaultQueryContextProvider = viewerScopedCompanion.getQueryContextProvider();
+        firstViewerScopedCompanion = viewerScopedCompanion;
       } else if (companion.tableDataCoordinator !== tableDataCoordinator) {
         invariant(
           false,
@@ -296,7 +347,8 @@ export class PolymorphicEntityLoader<
       }
     }
 
-    const resolvedQueryContext = queryContext ?? defaultQueryContextProvider!.getQueryContext();
+    const resolvedQueryContext =
+      queryContext ?? firstViewerScopedCompanion!.getQueryContextProvider().getQueryContext();
     const constructionUtils = new PolymorphicEntityConstructionUtils<
       TFields,
       TIDField,
@@ -311,13 +363,18 @@ export class PolymorphicEntityLoader<
       viewerScopedCompanionsByClass,
     );
 
-    return new AuthorizationResultBasedEntityLoader(
-      resolvedQueryContext,
-      coordinatorConfiguration!,
-      this.entityClasses,
-      tableDataCoordinator!.dataManager,
+    return {
+      queryContext: resolvedQueryContext,
+      entityConfiguration: coordinatorConfiguration!,
+      entityClasses: this.entityClasses,
+      tableDataCoordinator: tableDataCoordinator!,
+      metricsAdapter: firstViewerScopedCompanion!.getMetricsAdapter(),
       constructionUtils,
-    );
+      discriminatorFilter: {
+        fieldName: this.discriminatorField,
+        fieldValues: Object.freeze(Array.from(this.entityClassesByValue.keys())),
+      },
+    };
   }
 }
 

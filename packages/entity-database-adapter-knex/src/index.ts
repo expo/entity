@@ -12,6 +12,7 @@ export * from './EntityFields.ts';
 export * from './KnexEntityLoaderFactory.ts';
 export * from './knexLoader.ts';
 export * from './PaginationStrategy.ts';
+export * from './polymorphicKnexLoader.ts';
 export * from './PostgresEntity.ts';
 export * from './PostgresEntityDatabaseAdapter.ts';
 export * from './PostgresEntityDatabaseAdapterProvider.ts';

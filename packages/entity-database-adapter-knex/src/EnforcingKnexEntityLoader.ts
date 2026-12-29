@@ -1,7 +1,7 @@
 import type {
-  EntityConstructionUtils,
   EntityPrivacyPolicy,
   EntityQueryContext,
+  IEntityConstructionUtils,
   IEntityMetricsAdapter,
   ReadonlyEntity,
   ViewerContext,
@@ -15,6 +15,7 @@ import type {
   EntityLoaderRowLockingModifiers,
   EntityLoaderRowLockingModifiersWithoutSkipLocked,
 } from './AuthorizationResultBasedKnexEntityLoader.ts';
+import { applyDiscriminatorToLoadPageArgs } from './AuthorizationResultBasedKnexEntityLoader.ts';
 import type { FieldEqualityCondition } from './BasePostgresEntityDatabaseAdapter.ts';
 import { BaseSQLQueryBuilder } from './BaseSQLQueryBuilder.ts';
 import type { SQLFragment } from './SQLOperator.ts';
@@ -28,15 +29,9 @@ export class EnforcingKnexEntityLoader<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
   TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
-  >,
-  TSelectedFields extends keyof TFields,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
+  TSelectedFields extends keyof TFields = keyof TFields,
 > {
   constructor(
     private readonly knexEntityLoader: AuthorizationResultBasedKnexEntityLoader<
@@ -50,14 +45,7 @@ export class EnforcingKnexEntityLoader<
     private readonly queryContext: EntityQueryContext,
     private readonly knexDataManager: EntityKnexDataManager<TFields, TIDField>,
     protected readonly metricsAdapter: IEntityMetricsAdapter,
-    private readonly constructionUtils: EntityConstructionUtils<
-      TFields,
-      TIDField,
-      TViewerContext,
-      TEntity,
-      TPrivacyPolicy,
-      TSelectedFields
-    >,
+    private readonly constructionUtils: IEntityConstructionUtils<TFields, TEntity, TSelectedFields>,
   ) {}
 
   /**
@@ -150,6 +138,9 @@ export class EnforcingKnexEntityLoader<
   /**
    * Load an entity where uniqueFieldName equals fieldValue directly from the database, or null if no entity matches.
    * See {@link loadByIDFromDatabaseAsync} for how this differs from the standard loader.
+   * For polymorphic loaders, discriminator pushdown is intentionally omitted so table-wide uniqueness
+   * is checked on raw rows before classification or authorization; row locks therefore cover all rows
+   * returned by this query, including unmapped subtypes.
    *
    * @param uniqueFieldName - entity field being queried
    * @param fieldValue - uniqueFieldName field value being queried
@@ -310,23 +301,37 @@ export class EnforcingKnexEntityLoader<
   async loadPageAsync(
     args: EntityLoaderLoadPageArgs<TFields, TSelectedFields>,
   ): Promise<Connection<TEntity>> {
-    const pageResult = await this.knexDataManager.loadPageAsync(this.queryContext, args);
-    const edges = await Promise.all(
+    const pageResult = await this.knexDataManager.loadPageAsync(
+      this.queryContext,
+      applyDiscriminatorToLoadPageArgs(args, this.knexEntityLoader.discriminatorFilter),
+    );
+    const edgeResults = await Promise.all(
       pageResult.edges.map(async (edge) => {
         const entityResult = await this.constructionUtils.constructAndAuthorizeEntityAsync(
           edge.node,
         );
-        const entity = entityResult.enforceValue();
+        if (!entityResult) {
+          return null;
+        }
         return {
           ...edge,
-          node: entity,
+          node: entityResult.enforceValue(),
         };
       }),
     );
+    const edges = edgeResults.filter((edge) => edge !== null);
+    const pageInfo =
+      edges.length === pageResult.edges.length
+        ? pageResult.pageInfo
+        : {
+            ...pageResult.pageInfo,
+            startCursor: edges[0]?.cursor ?? null,
+            endCursor: edges[edges.length - 1]?.cursor ?? null,
+          };
 
     return {
       edges,
-      pageInfo: pageResult.pageInfo,
+      pageInfo,
     };
   }
 
@@ -351,15 +356,9 @@ export class EnforcingSQLQueryBuilder<
   TFields extends Record<string, any>,
   TIDField extends keyof NonNullable<Pick<TFields, TSelectedFields>>,
   TViewerContext extends ViewerContext,
-  TEntity extends ReadonlyEntity<TFields, TIDField, TViewerContext, TSelectedFields>,
-  TPrivacyPolicy extends EntityPrivacyPolicy<
-    TFields,
-    TIDField,
-    TViewerContext,
-    TEntity,
-    TSelectedFields
-  >,
-  TSelectedFields extends keyof TFields,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+  TPrivacyPolicy extends EntityPrivacyPolicy<any, any, any, any, any>,
+  TSelectedFields extends keyof TFields = keyof TFields,
 > extends BaseSQLQueryBuilder<TFields, TSelectedFields, TEntity> {
   constructor(
     private readonly knexEntityLoader: AuthorizationResultBasedKnexEntityLoader<
