@@ -22,7 +22,7 @@ permissions: {}
 
 env:
   # renovate: datasource=github-releases depName=jdx/mise
-  MISE_VERSION: v2026.10.19
+  MISE_VERSION: v2026.12.22
 
 jobs:
   verify:
