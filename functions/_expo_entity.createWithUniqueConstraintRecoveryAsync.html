@@ -18,6 +18,27 @@
 <div class="tsd-description">
 <div class="tsd-comment tsd-typography"><p>Account for concurrent requests that may try to create the same entity.
 Return the existing entity if we get a Unique Constraint error.</p>
+<p>On conflict, recovery reads the existing entity from the database despite any miss cached in
+<code>entityClass</code>'s primary caches and then invalidates the returned entity's known keys. Outside of
+a transaction, recovery opens no additional database transaction and temporarily bypasses primary
+caches for concurrent loads through <code>entityClass</code>'s data manager. Invalidation failures propagate
+(including after a nested or outer transaction commits), and a delayed negative cache fill from
+an unrelated concurrent read can still repopulate the shared cache after invalidation.</p>
+<p>Requirements for callers:</p>
+<ul>
+<li><code>getAsync</code> and <code>createAsync</code> must forward the <code>queryContext</code> they receive to every
+transactional read and write, look up the same unique key through the same provider, and only
+surface <code>EntityDatabaseAdapterUniqueConstraintError</code> for the conflict <code>getAsync</code> resolves.</li>
+<li>When <code>queryContext</code> is passed, do not <code>await</code> this call from inside another nested transaction
+of <code>queryContext</code>, and do not start a nested transaction on <code>queryContext</code> itself inside
+<code>getAsync</code> or <code>createAsync</code>. With query context providers that serialize sibling nested
+transactions on a parent transaction, both shapes deadlock. Use the callback's <code>queryContext</code>
+for nested work, and wait for all parallel branches to settle (for example with
+<code>Promise.allSettled</code>) before leaving the transaction.</li>
+<li>Under <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code> isolation, a concurrent insert committed after the
+transaction's snapshot started is not visible to recovery; if <code>getAsync</code> returns <code>null</code>, this
+throws <code>EntityNotFoundError</code> (lookup errors propagate unchanged).</li>
+</ul>
 </div>
 <section class="tsd-panel">
 <h4>Type Parameters</h4>
@@ -42,7 +63,7 @@ Return the existing entity if we get a Unique Constraint error.</p>
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">queryContext</span>: <a href="../classes/_expo_entity.EntityTransactionalQueryContext.html" class="tsd-signature-type tsd-kind-class">EntityTransactionalQueryContext</a></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a class="tsd-signature-type tsd-kind-type-parameter" href="#createwithuniqueconstraintrecoveryasynctentity">TEntity</a><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/expo/entity/blob/d342418e67bce11cb38622940f37e78245337efc/packages/entity/src/utils/EntityCreationUtils.ts#L84">packages/entity/src/utils/EntityCreationUtils.ts:84</a></li></ul></aside></div></li></ul></section></div>
+<li>Defined in <a href="https://github.com/expo/entity/blob/d94ddc4b7ffa6a174c14826f45d971d83382e70b/packages/entity/src/utils/EntityCreationUtils.ts#L119">packages/entity/src/utils/EntityCreationUtils.ts:119</a></li></ul></aside></div></li></ul></section></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">
