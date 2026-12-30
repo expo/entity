@@ -1,0 +1,206 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, and pack without publishing to npm'
+        type: boolean
+        required: true
+        default: true
+
+# Real releases publish all public packages together, so they serialize and are never cancelled.
+# Dry runs use a per-run group so they never queue behind or evict a real release.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # renovate: datasource=github-releases depName=jdx/mise
+  MISE_VERSION: v2026.10.19
+
+jobs:
+  verify:
+    name: Verify release version
+    if: ${{ github.repository == 'expo/entity' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Verify release version and package manifests
+        env:
+          IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import process from 'node:process';
+
+          const { IS_DRY_RUN, REF_TYPE, REF_NAME } = process.env;
+          const isDryRun = IS_DRY_RUN === 'true';
+
+          const lernaVersion = JSON.parse(fs.readFileSync('lerna.json', 'utf8')).version;
+          const npmSemverPattern =
+            /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$/;
+          if (typeof lernaVersion !== 'string' || !npmSemverPattern.test(lernaVersion)) {
+            throw new Error(
+              `lerna.json version "${String(lernaVersion)}" is not a valid npm semver version (build metadata is not supported on npm).`,
+            );
+          }
+
+          if (!isDryRun) {
+            const expectedTag = `v${lernaVersion}`;
+            if (REF_TYPE !== 'tag' || REF_NAME !== expectedTag) {
+              throw new Error(
+                `Publishing requires tag ${expectedTag} matching lerna.json (got ${REF_TYPE} "${REF_NAME}"). Select the tag in the "Use workflow from" picker when running manually.`,
+              );
+            }
+          }
+
+          const expectedRepoUrl = 'git+https://github.com/expo/entity.git';
+          let publicPackageCount = 0;
+          for (const directory of fs.readdirSync('packages').sort()) {
+            const manifestPath = path.join('packages', directory, 'package.json');
+            if (!fs.existsSync(manifestPath)) {
+              continue;
+            }
+            const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (pkg.private) {
+              continue;
+            }
+            publicPackageCount++;
+            if (pkg.version !== lernaVersion) {
+              throw new Error(
+                `${pkg.name} (${manifestPath}) has version ${pkg.version}, expected ${lernaVersion} from lerna.json.`,
+              );
+            }
+            if (
+              pkg.repository?.type !== 'git' ||
+              pkg.repository?.url !== expectedRepoUrl ||
+              pkg.repository?.directory !== `packages/${directory}`
+            ) {
+              throw new Error(
+                `${pkg.name} (${manifestPath}) must set repository to { type: "git", url: "${expectedRepoUrl}", directory: "packages/${directory}" } for npm provenance.`,
+              );
+            }
+            if (pkg.publishConfig?.access !== 'public') {
+              throw new Error(
+                `${pkg.name} (${manifestPath}) must set publishConfig.access to "public".`,
+              );
+            }
+          }
+
+          if (publicPackageCount === 0) {
+            throw new Error('No non-private packages found under packages/.');
+          }
+
+          console.log(
+            `Verified ${publicPackageCount} public packages at version ${lernaVersion} (dry_run=${isDryRun}, ref=${REF_TYPE}:${REF_NAME}).`,
+          );
+          EOF
+
+  dry-run:
+    name: Pack packages (dry run)
+    runs-on: ubuntu-24.04
+    needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          github_token: ${{ github.token }}
+          version: ${{ env.MISE_VERSION }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          cache: yarn
+      - name: Install dependencies
+        run: yarn install --immutable
+      - name: Build
+        run: yarn build
+      - name: Test
+        run: yarn test
+      - name: Pack packages (dry run)
+        run: yarn package-files
+
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-24.04
+    needs: verify
+    if: >-
+      ${{
+        github.repository == 'expo/entity' &&
+        github.ref_type == 'tag' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+      }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          github_token: ${{ github.token }}
+          version: ${{ env.MISE_VERSION }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          cache: yarn
+      - name: Install dependencies
+        run: yarn install --immutable
+      - name: Build
+        run: yarn build
+      - name: Test
+        run: yarn test
+      - name: Publish packages to npm
+        env:
+          NPM_CONFIG_PROVENANCE: 'true'
+          TAG: ${{ github.ref_name }}
+        run: |
+          dist_tag="latest"
+          if [[ "$TAG" == *-* ]]; then
+            dist_tag="next"
+          fi
+          yarn lerna publish from-package --yes --dist-tag "$dist_tag" --concurrency 1
+
+  github-release:
+    name: Create GitHub release
+    runs-on: ubuntu-24.04
+    needs: publish
+    if: >-
+      ${{
+        github.repository == 'expo/entity' &&
+        github.ref_type == 'tag' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+      }}
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}"

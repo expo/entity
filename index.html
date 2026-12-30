@@ -59,13 +59,14 @@
 </ul>
 <p>If you don't have <code>mise</code> installed, <a href="https://mise.jdx.dev/installing-mise.html#https-mise-run">you can install it</a> as easily as running <code>curl https://mise.run/zsh | sh</code>.</p>
 <h2 id="releasing" class="tsd-anchor-link">Releasing<a href="#releasing" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
+<p>Packages are published to npm from GitHub Actions using <a href="https://docs.npmjs.com/trusted-publishers">npm trusted publishing (OIDC)</a> via <a href="media/release.yml"><code>.github/workflows/release.yml</code></a>.</p>
 <p>To release a new version:</p>
 <ol>
-<li><code>git checkout main</code></li>
-<li><code>npm login</code> (to refresh token)</li>
-<li><code>yarn lerna publish [patch|minor|major] --conventional-commits  --force-publish</code></li>
-<li>In GitHub release interface, create a new release from the tag, copy changelog changes to release description.</li>
+<li><code>git checkout main &amp;&amp; git pull</code></li>
+<li><code>yarn lerna version [patch|minor|major] --conventional-commits --force-publish</code></li>
 </ol>
+<p>Pushing the <code>vX.Y.Z</code> tag triggers the <code>release</code> workflow, which builds and tests the workspace, publishes all public packages to npm with provenance, and creates the GitHub release. If a publish fails partway through, re-run the failed job (or run <code>release</code> via <code>workflow_dispatch</code> against the tag with <code>dry_run</code> set to <code>false</code>); <code>lerna publish from-package</code> skips versions already on npm.</p>
+<p>New public packages must set <code>repository</code> (<code>type</code>, <code>url</code>, and <code>directory</code>) and <code>publishConfig.access</code> in <code>package.json</code>, be published to npm once so the package exists on the registry, and configure <code>release.yml</code> as a trusted publisher (<code>npm trust github &lt;package&gt; --file release.yml --repo expo/entity --allow-publish --yes</code>).</p>
 <h2 id="license" class="tsd-anchor-link">License<a href="#license" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
 <p>The Entity source code is made available under the <a href="media/LICENSE">MIT license</a>.</p>
 </div></div>
