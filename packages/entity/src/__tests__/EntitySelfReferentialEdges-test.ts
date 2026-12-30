@@ -4,7 +4,7 @@ import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { EntityEdgeDeletionBehavior } from '../EntityFieldDefinition.ts';
-import { UUIDField } from '../EntityFields.ts';
+import { StringField, UUIDField } from '../EntityFields.ts';
 import { EntityMutationTrigger } from '../EntityMutationTriggerConfiguration.ts';
 import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
 import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts';
@@ -488,6 +488,7 @@ describe('cascades through several edges', () => {
     nonUpdatableIDs?: readonly string[];
     cacheCascadeField?: boolean;
     cacheSetNullField?: boolean;
+    primeTableWithOtherConfiguration?: boolean;
   }
 
   /**
@@ -502,6 +503,7 @@ describe('cascades through several edges', () => {
       nonUpdatableIDs = [],
       cacheCascadeField = false,
       cacheSetNullField = false,
+      primeTableWithOtherConfiguration = false,
     } = options;
     const triggeredIDs: string[] = [];
     const updateTriggeredIDs: string[] = [];
@@ -575,6 +577,20 @@ describe('cascades through several edges', () => {
       );
 
     const companionProvider = createUnitTestEntityCompanionProvider();
+    if (primeTableWithOtherConfiguration) {
+      // Prime the table coordinator with a distinct configuration before NodeEntity uses the table
+      const plainSchema = Object.fromEntries(
+        Array.from(nodeEntityConfiguration.schema.keys())
+          .filter((key) => key !== 'id')
+          .map((key) => [key, new StringField({ columnName: key })]),
+      );
+      const otherConfig = createTestEntityConfiguration<NodeFields>('nodes', plainSchema as any);
+      const OtherNodeEntity = defineTestEntityClass<NodeFields>(
+        'OtherNodeEntity',
+        () => otherConfig,
+      );
+      companionProvider.getCompanionForEntity(OtherNodeEntity);
+    }
     const databaseAdapter = companionProvider.getCompanionForEntity(NodeEntity).tableDataCoordinator
       .databaseAdapter as StubDatabaseAdapter<NodeFields, 'id'>;
     const rows = databaseAdapter.getObjectCollectionForTable('nodes');
@@ -792,5 +808,156 @@ describe('cascades through several edges', () => {
         NodeEntity.loader(viewerContext).loadManyByFieldEqualingAsync(fieldName, 'org'),
       ).resolves.toEqual([]);
     }
+  });
+
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+  const setupSlimDelete = async (rows: readonly NodeRow[], options?: NodeOptions) => {
+    const result = await makeNodes(rows, options);
+    const SlimNodeEntity = defineTestEntityClass<NodeFields, 'id'>(
+      'SlimNodeEntity',
+      () => result.nodeEntityConfiguration,
+      { entitySelectedFields: ['id'] },
+    );
+    const slimOrg = await SlimNodeEntity.loader(result.viewerContext).loadByIDAsync('org');
+    return { ...result, SlimNodeEntity, slimOrg };
+  };
+
+  it('skips update rules and triggers for rows deleted through another class sharing a configuration', async () => {
+    const selfSetNull = await setupSlimDelete([{ id: 'org', set_null_id: 'org' }], {
+      nonUpdatableIDs: ['org'],
+    });
+    await selfSetNull.SlimNodeEntity.deleter(selfSetNull.slimOrg).deleteAsync();
+    expect(selfSetNull.rows).toEqual([]);
+    expect(selfSetNull.updateSpy).not.toHaveBeenCalled();
+    expect(selfSetNull.updateTriggeredIDs).toEqual([]);
+  });
+
+  it('recognizes deleted rows when separate configurations share a table', async () => {
+    const { NodeEntity, org, rows, updateTriggeredIDs } = await makeNodes(
+      [{ id: 'org' }, { id: 'child', cascade_id: 'org', set_null_id: 'org' }],
+      { nonUpdatableIDs: ['child'], primeTableWithOtherConfiguration: true },
+    );
+    await NodeEntity.deleter(org).deleteAsync();
+    expect(rows).toEqual([]);
+    expect(updateTriggeredIDs).toEqual([]);
+  });
+
+  it('tells apart rows of different configurations with the same ID', async () => {
+    interface ParentFields {
+      id: string;
+    }
+    interface ChildFields {
+      id: string;
+      parent_id: string | null;
+    }
+    class NoUpdatesPrivacyPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly updateRules = [new DenyIDsTestPrivacyPolicyRule(['1'])];
+    }
+    const ParentEntity = defineTestEntityClass<ParentFields>('ParentEntity', () => parentConfig);
+    const ChildEntity = defineTestEntityClass<ChildFields>('ChildEntity', () => childConfig, {
+      privacyPolicyClass: NoUpdatesPrivacyPolicy,
+    });
+    const parentConfig: EntityConfiguration<ParentFields, 'id'> =
+      createTestEntityConfiguration<ParentFields>('parents', {}, [ChildEntity]);
+    const childConfig: EntityConfiguration<ChildFields, 'id'> =
+      createTestEntityConfiguration<ChildFields>('children', {
+        parent_id: createTestEdgeField(
+          'parent_id',
+          ParentEntity,
+          EntityEdgeDeletionBehavior.SET_NULL,
+        ),
+      });
+    const viewerContext = new TestViewerContext(createUnitTestEntityCompanionProvider());
+    const parent = await ParentEntity.creator(viewerContext).setField('id', '1').createAsync();
+    await ChildEntity.creator(viewerContext)
+      .setField('id', '1')
+      .setField('parent_id', '1')
+      .createAsync();
+    await expect(ParentEntity.deleter(parent).deleteAsync()).rejects.toThrow(
+      EntityNotAuthorizedError,
+    );
+  });
+
+  it('nullifies a SET_NULL column when the referencing row is deleted through another class without an ordering wait', async () => {
+    interface BranchFields {
+      id: string;
+      parent_id: string | null;
+    }
+    interface LeafFields {
+      id: string;
+      y_id: string | null;
+      x_id: string | null;
+    }
+
+    const XEntity = defineTestEntityClass<BranchFields>('XEntity', () => xConfig);
+    const YEntity = defineTestEntityClass<BranchFields>('YEntity', () => yConfig);
+    const SlimLeafEntity = defineTestEntityClass<LeafFields, 'id'>(
+      'SlimLeafEntity',
+      () => leafConfig,
+      {
+        entitySelectedFields: ['id'],
+        mutationTriggers: {
+          beforeDelete: [
+            createTestMutationTrigger(async () => {
+              await new Promise((resolve) => setImmediate(resolve));
+            }),
+          ],
+        },
+      },
+    );
+    const LeafEntity = defineTestEntityClass<LeafFields>('LeafEntity', () => leafConfig);
+
+    const cascadeTo = (
+      col: string,
+      target: typeof XEntity,
+    ): ReturnType<typeof createTestEdgeField> =>
+      createTestEdgeField(col, target, EntityEdgeDeletionBehavior.CASCADE_DELETE);
+
+    const xConfig: EntityConfiguration<BranchFields, 'id'> =
+      createTestEntityConfiguration<BranchFields>(
+        'xs',
+        { parent_id: cascadeTo('parent_id', XEntity) },
+        [YEntity, XEntity, LeafEntity],
+      );
+    const yConfig: EntityConfiguration<BranchFields, 'id'> =
+      createTestEntityConfiguration<BranchFields>(
+        'ys',
+        { parent_id: cascadeTo('parent_id', XEntity) },
+        [SlimLeafEntity],
+      );
+    const leafConfig: EntityConfiguration<LeafFields, 'id'> =
+      createTestEntityConfiguration<LeafFields>('leaves', {
+        y_id: cascadeTo('y_id', YEntity),
+        x_id: createTestEdgeField('x_id', XEntity, EntityEdgeDeletionBehavior.SET_NULL),
+      });
+
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const xAdapter = companionProvider.getCompanionForEntity(XEntity).tableDataCoordinator
+      .databaseAdapter as StubDatabaseAdapter<BranchFields, 'id'>;
+    const yAdapter = companionProvider.getCompanionForEntity(YEntity).tableDataCoordinator
+      .databaseAdapter as StubDatabaseAdapter<BranchFields, 'id'>;
+    const leafRows = (
+      companionProvider.getCompanionForEntity(LeafEntity).tableDataCoordinator
+        .databaseAdapter as StubDatabaseAdapter<LeafFields, 'id'>
+    ).getObjectCollectionForTable('leaves');
+    xAdapter
+      .getObjectCollectionForTable('xs')
+      .push({ id: 'root', parent_id: null }, { id: 'x', parent_id: 'root' });
+    yAdapter.getObjectCollectionForTable('ys').push({ id: 'y', parent_id: 'root' });
+    leafRows.push({ id: 'b', y_id: 'y', x_id: 'x' });
+
+    // Enforce foreign key on x_id when x is deleted while SlimLeafEntity[b] is still in its trigger
+    const deleteXAsync = xAdapter.deleteAsync.bind(xAdapter);
+    jest.spyOn(xAdapter, 'deleteAsync').mockImplementation(async (qc, idField, id) => {
+      await deleteXAsync(qc, idField, id);
+      if (leafRows.some((row) => row['x_id'] === id)) {
+        throw new Error(`leaf.x_id still references deleted row ${id}`);
+      }
+    });
+
+    const viewerContext = new TestViewerContext(companionProvider);
+    const root = await XEntity.loader(viewerContext).loadByIDAsync('root');
+    await XEntity.deleter(root).deleteAsync();
+    expect(leafRows).toEqual([]);
   });
 });
