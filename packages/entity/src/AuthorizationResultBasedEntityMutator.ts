@@ -29,11 +29,11 @@ import type { EntityQueryContext, EntityTransactionalQueryContext } from './Enti
 import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
+import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
 import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
-import { mapMapAsync } from './utils/collections/maps.ts';
 
 /**
  * Base class for entity mutators. Mutators are builder-like class instances that are
@@ -1030,126 +1030,88 @@ export class AuthorizationResultBasedDeleteMutator<
     queryContext: EntityTransactionalQueryContext,
     processedEntityIdentifiers: Set<string>,
   ): Promise<void> {
-    const companionDefinition = this.companionProvider.getCompanionForEntity(
-      entity.constructor as IEntityClass<
-        TFields,
-        TIDField,
-        TViewerContext,
-        TEntity,
-        TPrivacyPolicy,
-        TSelectedFields
-      >,
-    ).entityCompanionDefinition;
-    const entityConfiguration = companionDefinition.entityConfiguration;
-    const inboundEdges = entityConfiguration.inboundEdges;
-
     const newCascadingDeleteCause = {
       entity,
       cascadingDeleteCause: this.cascadingDeleteCause,
     };
 
+    const inboundEdges = getInboundEdges(this.companionProvider, this.entityClass, entity);
     await Promise.all(
-      inboundEdges.map(async (entityClass) => {
-        const loaderFactory = entity
+      inboundEdges.map(async (edge) => {
+        const companion = entity
           .getViewerContext()
-          .getViewerScopedEntityCompanionForClass(entityClass)
-          .getLoaderFactory();
-        const mutatorFactory = entity
-          .getViewerContext()
-          .getViewerScopedEntityCompanionForClass(entityClass)
-          .getMutatorFactory();
+          .getViewerScopedEntityCompanionForClass(edge.entityClass);
+        const loaderFactory = companion.getLoaderFactory();
+        const mutatorFactory = companion.getMutatorFactory();
 
-        return await mapMapAsync(
-          this.companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition
-            .entityConfiguration.schema,
-          async (fieldDefinition, fieldName) => {
-            const association = fieldDefinition.association;
-            if (!association) {
-              return;
-            }
-
-            const associatedConfiguration = this.companionProvider.getCompanionForEntity(
-              association.associatedEntityClass,
-            ).entityCompanionDefinition.entityConfiguration;
-            if (associatedConfiguration !== entityConfiguration) {
-              return;
-            }
-
-            const inboundReferenceEntities = await enforceResultsAsync(
-              loaderFactory
-                .forLoad(queryContext, {
-                  previousValue: null,
-                  cascadingDeleteCause: newCascadingDeleteCause,
-                })
-                .loadManyByFieldEqualingAsync(
-                  fieldName,
-                  association.associatedEntityLookupByField
-                    ? entity.getField(association.associatedEntityLookupByField)
-                    : entity.getID(),
-                ),
-            );
-
-            switch (association.edgeDeletionBehavior) {
-              case EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .deleteInTransactionAsync(
-                          processedEntityIdentifiers,
-                          /* skipDatabaseDeletion */ true, // deletion is handled by DB
-                        ),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .setField(fieldName, null)
-                        // eslint-disable-next-line no-unexpected-multiline
-                        ['updateInTransactionAsync'](/* skipDatabaseUpdate */ true),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.SET_NULL: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .setField(fieldName, null)
-                        // eslint-disable-next-line no-unexpected-multiline
-                        ['updateInTransactionAsync'](/* skipDatabaseUpdate */ false),
-                    ),
-                  ),
-                );
-                break;
-              }
-              case EntityEdgeDeletionBehavior.CASCADE_DELETE: {
-                await Promise.all(
-                  inboundReferenceEntities.map((inboundReferenceEntity) =>
-                    enforceAsyncResult(
-                      mutatorFactory
-                        .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
-                        .deleteInTransactionAsync(
-                          processedEntityIdentifiers,
-                          /* skipDatabaseDeletion */ false,
-                        ),
-                    ),
-                  ),
-                );
-              }
-            }
-          },
+        const inboundReferenceEntities = await enforceResultsAsync(
+          loaderFactory
+            .forLoad(queryContext, {
+              previousValue: null,
+              cascadingDeleteCause: newCascadingDeleteCause,
+            })
+            .loadManyByFieldEqualingAsync(edge.fieldName, edge.fieldValue),
         );
+
+        switch (edge.association.edgeDeletionBehavior) {
+          case EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY: {
+            await Promise.all(
+              inboundReferenceEntities.map((inboundReferenceEntity) =>
+                enforceAsyncResult(
+                  mutatorFactory
+                    .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
+                    .deleteInTransactionAsync(
+                      processedEntityIdentifiers,
+                      /* skipDatabaseDeletion */ true, // deletion is handled by DB
+                    ),
+                ),
+              ),
+            );
+            break;
+          }
+          case EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY: {
+            await Promise.all(
+              inboundReferenceEntities.map((inboundReferenceEntity) =>
+                enforceAsyncResult(
+                  mutatorFactory
+                    .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
+                    .setField(edge.fieldName, null)
+                    // eslint-disable-next-line no-unexpected-multiline
+                    ['updateInTransactionAsync'](/* skipDatabaseUpdate */ true),
+                ),
+              ),
+            );
+            break;
+          }
+          case EntityEdgeDeletionBehavior.SET_NULL: {
+            await Promise.all(
+              inboundReferenceEntities.map((inboundReferenceEntity) =>
+                enforceAsyncResult(
+                  mutatorFactory
+                    .forUpdate(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
+                    .setField(edge.fieldName, null)
+                    // eslint-disable-next-line no-unexpected-multiline
+                    ['updateInTransactionAsync'](/* skipDatabaseUpdate */ false),
+                ),
+              ),
+            );
+            break;
+          }
+          case EntityEdgeDeletionBehavior.CASCADE_DELETE: {
+            await Promise.all(
+              inboundReferenceEntities.map((inboundReferenceEntity) =>
+                enforceAsyncResult(
+                  mutatorFactory
+                    .forDelete(inboundReferenceEntity, queryContext, newCascadingDeleteCause)
+                    .deleteInTransactionAsync(
+                      processedEntityIdentifiers,
+                      /* skipDatabaseDeletion */ false,
+                    ),
+                ),
+              ),
+            );
+          }
+        }
       }),
     );
   }
