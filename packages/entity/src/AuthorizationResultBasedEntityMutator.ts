@@ -1254,9 +1254,9 @@ export class AuthorizationResultBasedDeleteMutator<
     deletions: ReadonlyMap<string, CascadeDeletion>,
   ): Promise<void> {
     // Key deleted rows by the class definition's entity configuration and ID (matching
-    // getInboundEdges) so polymorphic entity types and projections sharing a configuration
-    // recognize each other while classes with separate configurations on the same table stay
-    // separate
+    // getInboundEdges and canViewerDeleteAsync) so polymorphic entity types and projections sharing
+    // a configuration recognize each other while classes with separate configurations on the same
+    // table stay separate
     const rowDeletions = new Map<
       EntityConfiguration<any, any>,
       Map<unknown, { readonly identifier: string; readonly deletion: CascadeDeletion }[]>
