@@ -3,7 +3,10 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
-import { EntityEdgeDeletionBehavior } from '../EntityFieldDefinition.ts';
+import {
+  EntityEdgeDeletionAuthorizationInferenceBehavior,
+  EntityEdgeDeletionBehavior,
+} from '../EntityFieldDefinition.ts';
 import { StringField, UUIDField } from '../EntityFields.ts';
 import { EntityMutationTrigger } from '../EntityMutationTriggerConfiguration.ts';
 import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
@@ -471,6 +474,7 @@ describe('cascades through several edges', () => {
     cache_only_cascade_id: string | null;
     set_null_id: string | null;
     cache_only_set_null_id: string | null;
+    sampled_set_null_id: string | null;
   }
   type NodeRow = Pick<NodeFields, 'id'> & Partial<NodeFields>;
 
@@ -479,6 +483,7 @@ describe('cascades through several edges', () => {
     'other_cascade_id',
     'cache_only_cascade_id',
     'set_null_id',
+    'sampled_set_null_id',
   ] as const;
 
   interface NodeOptions {
@@ -585,6 +590,12 @@ describe('cascades through several edges', () => {
             'cache_only_set_null_id',
             EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY,
           ),
+          sampled_set_null_id: edge('sampled_set_null_id', EntityEdgeDeletionBehavior.SET_NULL, {
+            association: {
+              edgeDeletionAuthorizationInferenceBehavior:
+                EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL,
+            },
+          }),
         },
         [NodeEntity],
       );
@@ -725,6 +736,7 @@ describe('cascades through several edges', () => {
               nonUpdatableIDs: ids,
             });
 
+          await expect(canViewerDeleteAsync(NodeEntity, org)).resolves.toBe(true);
           await NodeEntity.deleter(org).deleteAsync();
 
           expect(rows).toEqual([]);
@@ -786,16 +798,16 @@ describe('cascades through several edges', () => {
       ],
       options: { slowID: 'undeletable', undeletableIDs: ['undeletable'] },
     },
-    {
-      description: 'a non-updatable surviving SET_NULL entity',
+    ...(['set_null_id', 'sampled_set_null_id'] as const).map((field) => ({
+      description: `a non-updatable surviving ${field} entity`,
       rows: [
         { id: 'org' },
-        { id: 'deleted', cascade_id: 'org', set_null_id: 'org' },
-        { id: 'non_updatable', set_null_id: 'org' },
-        { id: 'updatable', set_null_id: 'org' },
+        { id: 'deleted', cascade_id: 'org', [field]: 'org' },
+        { id: 'non_updatable', [field]: 'org' },
+        { id: 'updatable', [field]: 'org' },
       ],
       options: { slowID: 'non_updatable', nonUpdatableIDs: ['deleted', 'non_updatable'] },
-    },
+    })),
   ])(
     'authorizes every deletion and surviving SET_NULL update before running triggers or writing ($description)',
     async ({ rows: initialRows, options }) => {
@@ -853,6 +865,9 @@ describe('cascades through several edges', () => {
     const selfSetNull = await setupSlimDelete([{ id: 'org', set_null_id: 'org' }], {
       nonUpdatableIDs: ['org'],
     });
+    await expect(
+      canViewerDeleteAsync(selfSetNull.SlimNodeEntity, selfSetNull.slimOrg),
+    ).resolves.toBe(true);
     await selfSetNull.SlimNodeEntity.deleter(selfSetNull.slimOrg).deleteAsync();
     expect(selfSetNull.rows).toEqual([]);
     expect(selfSetNull.updateSpy).not.toHaveBeenCalled();
@@ -865,6 +880,9 @@ describe('cascades through several edges', () => {
       ],
       { nonUpdatableIDs: ['org'] },
     );
+    await expect(
+      canViewerDeleteAsync(crossClassSetNull.SlimNodeEntity, crossClassSetNull.slimOrg),
+    ).resolves.toBe(true);
     await crossClassSetNull.SlimNodeEntity.deleter(crossClassSetNull.slimOrg).deleteAsync();
     expect(crossClassSetNull.rows).toEqual([]);
     expect(crossClassSetNull.updateTriggeredIDs).toEqual([]);
@@ -875,6 +893,7 @@ describe('cascades through several edges', () => {
       [{ id: 'org' }, { id: 'child', cascade_id: 'org', set_null_id: 'org' }],
       { nonUpdatableIDs: ['child'], primeTableWithOtherConfiguration: true },
     );
+    await expect(canViewerDeleteAsync(NodeEntity, org)).resolves.toBe(true);
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows).toEqual([]);
     expect(updateTriggeredIDs).toEqual([]);
@@ -911,6 +930,7 @@ describe('cascades through several edges', () => {
       .setField('id', '1')
       .setField('parent_id', '1')
       .createAsync();
+    await expect(canViewerDeleteAsync(ParentEntity, parent)).resolves.toBe(false);
     await expect(ParentEntity.deleter(parent).deleteAsync()).rejects.toThrow(
       EntityNotAuthorizedError,
     );
