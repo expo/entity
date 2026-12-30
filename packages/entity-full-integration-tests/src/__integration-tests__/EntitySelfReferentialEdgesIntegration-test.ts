@@ -173,7 +173,7 @@ const makeEntityClasses = async (knex: Knex, edgeDeletionBehavior: EntityEdgeDel
 
   return { CategoryEntity, OtherEntity };
 };
-describe('EntityMutator.processEntityDeletionForInboundEdgesAsync', () => {
+describe('cascading deletions', () => {
   let knexInstance: Knex;
   const redisClient = new Redis(new URL(process.env['REDIS_URL']!).toString());
   let genericRedisCacheContext: GenericRedisCacheContext;

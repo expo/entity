@@ -34,7 +34,7 @@ async function dropPostgresTableAsync(knex: Knex): Promise<void> {
   }
 }
 
-describe('EntityMutator.processEntityDeletionForInboundEdgesAsync', () => {
+describe('cascading deletions', () => {
   let knexInstance: Knex;
   const redisClient = new Redis(new URL(process.env['REDIS_URL']!).toString());
   let genericRedisCacheContext: GenericRedisCacheContext;

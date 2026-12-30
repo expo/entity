@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
@@ -7,13 +7,23 @@ import { EntityEdgeDeletionBehavior } from '../EntityFieldDefinition.ts';
 import { UUIDField } from '../EntityFields.ts';
 import { EntityMutationTrigger } from '../EntityMutationTriggerConfiguration.ts';
 import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
+import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts';
 import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from '../internal/SingleFieldHolder.ts';
 import { AlwaysAllowPrivacyPolicyRule } from '../rules/AlwaysAllowPrivacyPolicyRule.ts';
 import { canViewerDeleteAsync } from '../utils/EntityPrivacyUtils.ts';
 import type { InMemoryFullCacheStubCacheAdapter } from '../utils/__testfixtures__/StubCacheAdapter.ts';
+import type { StubDatabaseAdapter } from '../utils/__testfixtures__/StubDatabaseAdapter.ts';
 import { TestViewerContext } from '../utils/__testfixtures__/TestViewerContext.ts';
 import { createUnitTestEntityCompanionProvider } from '../utils/__testfixtures__/createUnitTestEntityCompanionProvider.ts';
+import {
+  AllowAllTestPrivacyPolicy,
+  DenyIDsTestPrivacyPolicyRule,
+  createTestEdgeField,
+  createTestEntityConfiguration,
+  createTestMutationTrigger,
+  defineTestEntityClass,
+} from '../utils/__testfixtures__/defineTestEntityClass.ts';
 
 interface CategoryFields {
   id: string;
@@ -449,5 +459,338 @@ describe('EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE', () => {
     expect(
       categoriesCachedAfter.get(new SingleFieldValueHolder(categoryB.getID()))?.status,
     ).toEqual(CacheStatus.MISS);
+  });
+});
+
+describe('cascades through several edges', () => {
+  interface NodeFields {
+    id: string;
+    cascade_id: string | null;
+    other_cascade_id: string | null;
+    cache_only_cascade_id: string | null;
+    set_null_id: string | null;
+  }
+  type NodeRow = Pick<NodeFields, 'id'> & Partial<NodeFields>;
+
+  const foreignKeyFields = [
+    'cascade_id',
+    'other_cascade_id',
+    'cache_only_cascade_id',
+    'set_null_id',
+  ] as const;
+
+  interface NodeOptions {
+    /**
+     * Node whose authorization and triggers finish after all other work that can proceed.
+     */
+    slowID?: string;
+    undeletableIDs?: readonly string[];
+    nonUpdatableIDs?: readonly string[];
+    cacheCascadeField?: boolean;
+    cacheSetNullField?: boolean;
+  }
+
+  /**
+   * Create an entity class whose table holds the specified rows, enforces foreign keys, and deletes
+   * rows that reference a deleted row through cache_only_cascade_id.
+   */
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+  const makeNodes = async (initialRows: readonly NodeRow[], options: NodeOptions = {}) => {
+    const {
+      slowID,
+      undeletableIDs = [],
+      nonUpdatableIDs = [],
+      cacheCascadeField = false,
+      cacheSetNullField = false,
+    } = options;
+    const triggeredIDs: string[] = [];
+    const updateTriggeredIDs: string[] = [];
+
+    const waitIfSlowAsync = async (id: string): Promise<void> => {
+      if (id === slowID) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+
+    class NodePrivacyPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly updateRules = [
+        new DenyIDsTestPrivacyPolicyRule(nonUpdatableIDs, waitIfSlowAsync),
+      ];
+      protected override readonly deleteRules = [
+        new DenyIDsTestPrivacyPolicyRule(undeletableIDs, waitIfSlowAsync),
+      ];
+    }
+
+    const NodeEntity = defineTestEntityClass<NodeFields>(
+      'NodeEntity',
+      () => nodeEntityConfiguration,
+      {
+        privacyPolicyClass: NodePrivacyPolicy,
+        mutationTriggers: {
+          beforeUpdate: [
+            createTestMutationTrigger(async (_vc, _qc, entity) => {
+              updateTriggeredIDs.push(entity.getID());
+            }),
+          ],
+          beforeDelete: [
+            createTestMutationTrigger(async (viewerContext, queryContext, entity) => {
+              triggeredIDs.push(entity.getID());
+              const referencingNodes = await NodeEntity.loader(
+                viewerContext,
+                queryContext,
+              ).loadManyByFieldEqualingAsync('set_null_id', entity.getID());
+              expect(
+                referencingNodes.map((node) => node.getID()).filter((id) => id !== entity.getID()),
+              ).toEqual([]);
+              await waitIfSlowAsync(entity.getID());
+            }),
+          ],
+        },
+      },
+    );
+
+    const edge = (
+      col: string,
+      beh: EntityEdgeDeletionBehavior,
+      opts?: Parameters<typeof createTestEdgeField>[3],
+    ): ReturnType<typeof createTestEdgeField> => createTestEdgeField(col, NodeEntity, beh, opts);
+
+    const nodeEntityConfiguration: EntityConfiguration<NodeFields, 'id'> =
+      createTestEntityConfiguration<NodeFields>(
+        'nodes',
+        {
+          cascade_id: edge('cascade_id', EntityEdgeDeletionBehavior.CASCADE_DELETE, {
+            cache: cacheCascadeField,
+          }),
+          other_cascade_id: edge('other_cascade_id', EntityEdgeDeletionBehavior.CASCADE_DELETE),
+          cache_only_cascade_id: edge(
+            'cache_only_cascade_id',
+            EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY,
+          ),
+          set_null_id: edge('set_null_id', EntityEdgeDeletionBehavior.SET_NULL, {
+            cache: cacheSetNullField,
+          }),
+        },
+        [NodeEntity],
+      );
+
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const databaseAdapter = companionProvider.getCompanionForEntity(NodeEntity).tableDataCoordinator
+      .databaseAdapter as StubDatabaseAdapter<NodeFields, 'id'>;
+    const rows = databaseAdapter.getObjectCollectionForTable('nodes');
+    rows.push(...initialRows.map((row) => ({ ...row })));
+
+    const deleteRowAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
+    jest
+      .spyOn(databaseAdapter, 'deleteAsync')
+      .mockImplementation(async (queryContext, idField, id) => {
+        const deletedIDs = [id];
+        for (let index = 0; index < deletedIDs.length; index++) {
+          const deletedID = deletedIDs[index]!;
+          await deleteRowAsync(queryContext, idField, deletedID);
+          for (const row of rows.filter((row) => row['cache_only_cascade_id'] === deletedID)) {
+            deletedIDs.push(row['id']);
+          }
+        }
+        const deletedIDSet = new Set(deletedIDs);
+        for (const row of rows) {
+          const violatedField = foreignKeyFields.find((field) =>
+            deletedIDSet.has(row[field] as string),
+          );
+          if (violatedField) {
+            throw new Error(
+              `${row['id']}.${violatedField} references deleted row ${row[violatedField]}`,
+            );
+          }
+        }
+      });
+
+    const updateSpy = jest.spyOn(databaseAdapter, 'updateAsync');
+    const viewerContext = new TestViewerContext(companionProvider);
+    const org = await NodeEntity.loader(viewerContext).loadByIDAsync('org');
+    return {
+      NodeEntity,
+      nodeEntityConfiguration,
+      viewerContext,
+      org,
+      rows,
+      triggeredIDs,
+      updateTriggeredIDs,
+      updateSpy,
+    };
+  };
+
+  it.each<{ description: string; rows: readonly NodeRow[] }>([
+    {
+      description: 'an entity that several deleted entities reference',
+      rows: [
+        { id: 'org' },
+        { id: 'build', cascade_id: 'org', other_cascade_id: 'project' },
+        { id: 'project', cascade_id: 'org' },
+      ],
+    },
+    {
+      description: 'an entity that references its parent through CASCADE_DELETE and SET_NULL',
+      rows: [{ id: 'org' }, { id: 'project', cascade_id: 'org', set_null_id: 'org' }],
+    },
+    {
+      description: 'an entity that references a deleted entity in another branch through SET_NULL',
+      rows: [
+        { id: 'org' },
+        { id: 'user', cascade_id: 'org' },
+        { id: 'project', cascade_id: 'org' },
+        { id: 'build', cascade_id: 'project', set_null_id: 'user' },
+      ],
+    },
+    {
+      description: 'an entity that references itself through SET_NULL',
+      rows: [{ id: 'org', set_null_id: 'org' }],
+    },
+    {
+      description: 'an entity that only some edges leave to the database to delete',
+      rows: [
+        { id: 'org' },
+        { id: 'build', cache_only_cascade_id: 'org', cascade_id: 'project' },
+        { id: 'project', cascade_id: 'org' },
+      ],
+    },
+    {
+      description: 'entities in a cycle that one edge leaves to the database to delete',
+      rows: [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+        { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+      ],
+    },
+  ])('deletes $description without updating deleted rows', async ({ rows: orderedRows }) => {
+    const ids = orderedRows.map((row) => row.id);
+    for (const initialRows of [orderedRows, orderedRows.toReversed()]) {
+      for (const slowID of ids) {
+        const { NodeEntity, org, rows, triggeredIDs, updateTriggeredIDs, updateSpy } =
+          await makeNodes(initialRows, {
+            slowID,
+            nonUpdatableIDs: ids,
+          });
+
+        await NodeEntity.deleter(org).deleteAsync();
+
+        expect(rows).toEqual([]);
+        expect(triggeredIDs.toSorted()).toEqual(ids.toSorted());
+        expect(updateTriggeredIDs).toEqual([]);
+        expect(updateSpy).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('deletes the root of a cascade cycle after the entities that cascade from it', async () => {
+    const mutual = await makeNodes([
+      { id: 'org', cascade_id: 'build' },
+      { id: 'project', cache_only_cascade_id: 'org' },
+      { id: 'build', cache_only_cascade_id: 'project' },
+    ]);
+    await mutual.NodeEntity.deleter(mutual.org).deleteAsync();
+    expect(mutual.triggeredIDs).toEqual(['build', 'project', 'org']);
+
+    // The database cascades from org to project, which build still references until it is deleted
+    const withChild = await makeNodes(
+      [
+        { id: 'org', cache_only_cascade_id: 'project' },
+        { id: 'project', cache_only_cascade_id: 'org' },
+        { id: 'build', cascade_id: 'project' },
+      ],
+      { slowID: 'build' },
+    );
+    await withChild.NodeEntity.deleter(withChild.org).deleteAsync();
+    expect(withChild.rows).toEqual([]);
+    expect(withChild.triggeredIDs).toEqual(['build', 'project', 'org']);
+  });
+
+  it('runs triggers for entities before the entities that they cascade from', async () => {
+    const orderedRows = [
+      { id: 'org' },
+      { id: 'project', cascade_id: 'org', set_null_id: 'build' },
+      { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+    ];
+    for (const initialRows of [orderedRows, orderedRows.toReversed()]) {
+      const { NodeEntity, org, triggeredIDs } = await makeNodes(initialRows, { slowID: 'build' });
+      await NodeEntity.deleter(org).deleteAsync();
+      expect(triggeredIDs).toEqual(['build', 'project', 'org']);
+    }
+  });
+
+  it.each<{ description: string; rows: readonly NodeRow[]; options: NodeOptions }>([
+    {
+      description: 'an undeletable cascaded entity',
+      rows: [
+        { id: 'org' },
+        { id: 'deletable', cascade_id: 'org' },
+        { id: 'undeletable', cascade_id: 'org' },
+      ],
+      options: { slowID: 'undeletable', undeletableIDs: ['undeletable'] },
+    },
+    {
+      description: 'a non-updatable surviving SET_NULL entity',
+      rows: [
+        { id: 'org' },
+        { id: 'deleted', cascade_id: 'org', set_null_id: 'org' },
+        { id: 'non_updatable', set_null_id: 'org' },
+        { id: 'updatable', set_null_id: 'org' },
+      ],
+      options: { slowID: 'non_updatable', nonUpdatableIDs: ['deleted', 'non_updatable'] },
+    },
+  ])(
+    'authorizes every deletion and surviving SET_NULL update before running triggers or writing ($description)',
+    async ({ rows: initialRows, options }) => {
+      const { NodeEntity, org, rows, triggeredIDs, updateTriggeredIDs, updateSpy } =
+        await makeNodes(initialRows, options);
+
+      await expect(canViewerDeleteAsync(NodeEntity, org)).resolves.toBe(false);
+      await expect(NodeEntity.deleter(org).deleteAsync()).rejects.toThrow(EntityNotAuthorizedError);
+      expect(rows).toHaveLength(initialRows.length);
+      expect(triggeredIDs).toEqual([]);
+      expect(updateTriggeredIDs).toEqual([]);
+      expect(updateSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('nullifies deleted rows in cycles or cache-only cascades and invalidates stale cache entries', async () => {
+    for (const initialRows of [
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', set_null_id: 'build' },
+        { id: 'build', cascade_id: 'org', other_cascade_id: 'project' },
+      ],
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org' },
+        { id: 'user', cascade_id: 'org' },
+        { id: 'build', cache_only_cascade_id: 'project', set_null_id: 'user' },
+      ],
+    ]) {
+      const { NodeEntity, org, rows, updateSpy } = await makeNodes(initialRows);
+      await NodeEntity.deleter(org).deleteAsync();
+      expect(rows).toEqual([]);
+      expect(updateSpy).toHaveBeenCalled();
+    }
+
+    for (const fieldName of ['set_null_id', 'cascade_id'] as const) {
+      const { NodeEntity, org, viewerContext, rows } = await makeNodes([{ id: 'org' }], {
+        cacheCascadeField: fieldName === 'cascade_id',
+        cacheSetNullField: fieldName === 'set_null_id',
+      });
+      await NodeEntity.updater(org).setField(fieldName, 'org').updateAsync();
+      const cached = await NodeEntity.loader(viewerContext).loadManyByFieldEqualingAsync(
+        fieldName,
+        'org',
+      );
+      expect(cached.map((node) => node.getID())).toEqual(['org']);
+
+      // Delete using the stale `org` loaded when the cached reference field was null
+      await NodeEntity.deleter(org).deleteAsync();
+      expect(rows).toEqual([]);
+      await expect(
+        NodeEntity.loader(viewerContext).loadManyByFieldEqualingAsync(fieldName, 'org'),
+      ).resolves.toEqual([]);
+    }
   });
 });
