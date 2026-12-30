@@ -53,7 +53,7 @@ describe(measureScenarioAsync, () => {
       ],
       'delete (cascades to 5 rows, nulls 5)': [
         '10× DEL 1, DEL 2',
-        'BEGIN, 2× SELECT 1 (5), 5× DELETE 1, 5× UPDATE 1, 5× SELECT 1 (1), DELETE 1, COMMIT',
+        'BEGIN, 2× SELECT 1 (5), 5× UPDATE 1, 5× SELECT 1 (1), 6× DELETE 1, COMMIT',
       ],
       'secondary cache (local hit)': ['—', '—'],
       'SQL builder (IN, ANY, COALESCE)': ['—', '—'],

@@ -9,8 +9,12 @@ import type {
 } from '../../EntityFieldDefinition.ts';
 import { StringField } from '../../EntityFields.ts';
 import type { EntityMutationTriggerConfiguration } from '../../EntityMutationTriggerConfiguration.ts';
+import { EntityMutationTrigger } from '../../EntityMutationTriggerConfiguration.ts';
 import { EntityPrivacyPolicy } from '../../EntityPrivacyPolicy.ts';
-import type { EntityQueryContext } from '../../EntityQueryContext.ts';
+import type {
+  EntityQueryContext,
+  EntityTransactionalQueryContext,
+} from '../../EntityQueryContext.ts';
 import { AlwaysAllowPrivacyPolicyRule } from '../../rules/AlwaysAllowPrivacyPolicyRule.ts';
 import { PrivacyPolicyRule, RuleEvaluationResult } from '../../rules/PrivacyPolicyRule.ts';
 import type { TestViewerContext } from './TestViewerContext.ts';
@@ -70,6 +74,18 @@ export class DenyIDsTestPrivacyPolicyRule extends PrivacyPolicyRule<
       ? RuleEvaluationResult.DENY
       : RuleEvaluationResult.ALLOW;
   }
+}
+
+export function createTestMutationTrigger(
+  executeAsync: (
+    viewerContext: TestViewerContext,
+    queryContext: EntityTransactionalQueryContext,
+    entity: Entity<any, 'id', TestViewerContext, any>,
+  ) => Promise<void>,
+): EntityMutationTrigger<any, 'id', TestViewerContext, any, any> {
+  return new (class extends EntityMutationTrigger<any, 'id', TestViewerContext, any, any> {
+    override executeAsync = executeAsync;
+  })();
 }
 
 export function createTestEdgeField(
