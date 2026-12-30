@@ -31,10 +31,12 @@ import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
 import type { InboundEdge } from './internal/EntityEdgeUtils.ts';
 import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
+import { SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
 import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
+import { computeIfAbsent } from './utils/collections/maps.ts';
 
 /**
  * Base class for entity mutators. Mutators are builder-like class instances that are
@@ -1249,6 +1251,23 @@ export class AuthorizationResultBasedDeleteMutator<
     queryContext: EntityTransactionalQueryContext,
     deletions: ReadonlyMap<string, CascadeDeletion>,
   ): Promise<void> {
+    // Key deleted rows by the class definition's entity configuration and ID (matching
+    // getInboundEdges) so polymorphic entity types and projections sharing a configuration
+    // recognize each other while classes with separate configurations on the same table stay
+    // separate
+    const rowDeletions = new Map<
+      EntityConfiguration<any, any>,
+      Map<unknown, { readonly identifier: string; readonly deletion: CascadeDeletion }[]>
+    >();
+    for (const [identifier, deletion] of deletions) {
+      const { entityConfiguration } = this.companionProvider.getCompanionForEntity(
+        deletion.mutator.entityClass,
+      ).entityCompanionDefinition;
+      const serializedID = SingleFieldValueHolder.serializeValue(deletion.mutator.entity.getID());
+      const deletionsByID = computeIfAbsent(rowDeletions, entityConfiguration, () => new Map());
+      computeIfAbsent(deletionsByID, serializedID, () => []).push({ identifier, deletion });
+    }
+
     const pendingUpdates: {
       readonly updater: AuthorizationResultBasedUpdateMutator<any, any, any, any, any, any>;
       readonly skipDatabaseUpdate: boolean;
@@ -1264,15 +1283,20 @@ export class AuthorizationResultBasedDeleteMutator<
         ) {
           continue;
         }
-        const referencingDeletion = deletions.get(reference.referencingEntityIdentifier);
-        if (
-          referencingDeletion?.deletesDatabaseRow &&
-          (referencingDeletion === deletion ||
-            precedingIdentifiers.has(reference.referencingEntityIdentifier))
-        ) {
+        const referencingRowDeletions = rowDeletions
+          .get(reference.edge.entityConfiguration)
+          ?.get(SingleFieldValueHolder.serializeValue(reference.referencingEntity.getID()));
+        const safeRowDeletion = referencingRowDeletions?.find(
+          ({ identifier: rowIdentifier, deletion: rowDeletion }) =>
+            rowDeletion.deletesDatabaseRow &&
+            (rowDeletion === deletion ||
+              (rowIdentifier === reference.referencingEntityIdentifier &&
+                precedingIdentifiers.has(rowIdentifier))),
+        );
+        if (safeRowDeletion) {
           // Record the fresher planning copy so deleting a stale entity still evicts current
           // SET_NULL cache entries when the deletion executes
-          referencingDeletion.additionalFieldsToInvalidate.push(
+          safeRowDeletion.deletion.additionalFieldsToInvalidate.push(
             reference.referencingEntity.getAllDatabaseFields(),
           );
         } else {
