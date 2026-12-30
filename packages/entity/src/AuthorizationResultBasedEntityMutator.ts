@@ -1093,7 +1093,8 @@ export class AuthorizationResultBasedDeleteMutator<
    * The cascade is planned before it writes anything, so which entities it deletes doesn't depend
    * on which of its branches runs first:
    * 1. Authorize every deletion in the cascade and load the entities that reference each entity.
-   * 2. Authorize every SET_NULL update that still needs to run, then nullify those references.
+   * 2. Authorize every SET_NULL update for entities that the cascade doesn't delete, then nullify
+   *    SET_NULL references.
    * 3. Delete each entity after the entities that reference it. If cascading edges form a cycle,
    *    an entity in the cycle can be deleted while another still references it.
    *
@@ -1244,8 +1245,9 @@ export class AuthorizationResultBasedDeleteMutator<
   }
 
   /**
-   * Authorize and execute SET_NULL updates, except for rows that the cascade is sure to delete no
-   * later than the row they reference.
+   * Authorize and execute SET_NULL updates for entities that the cascade doesn't delete, and clear
+   * SET_NULL columns on rows that it does delete, unless the row is known to be deleted no later
+   * than the row it references.
    */
   private async nullifyReferencesAsync(
     queryContext: EntityTransactionalQueryContext,
@@ -1272,6 +1274,11 @@ export class AuthorizationResultBasedDeleteMutator<
       readonly updater: AuthorizationResultBasedUpdateMutator<any, any, any, any, any, any>;
       readonly skipDatabaseUpdate: boolean;
     }[] = [];
+    const pendingDeletedRowClears: {
+      readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
+      readonly reference: InboundReference;
+      readonly skipDatabaseUpdate: boolean;
+    }[] = [];
     const precedingIdentifiers = new Set<string>();
     for (const [identifier, deletion] of deletions) {
       precedingIdentifiers.add(identifier);
@@ -1286,34 +1293,35 @@ export class AuthorizationResultBasedDeleteMutator<
         const referencingRowDeletions = rowDeletions
           .get(reference.edge.entityConfiguration)
           ?.get(SingleFieldValueHolder.serializeValue(reference.referencingEntity.getID()));
-        const safeRowDeletion = referencingRowDeletions?.find(
-          ({ identifier: rowIdentifier, deletion: rowDeletion }) =>
-            rowDeletion.deletesDatabaseRow &&
-            (rowDeletion === deletion ||
-              (rowIdentifier === reference.referencingEntityIdentifier &&
-                precedingIdentifiers.has(rowIdentifier))),
-        );
-        if (safeRowDeletion) {
-          // Record the fresher planning copy so deleting a stale entity still evicts current
-          // SET_NULL cache entries when the deletion executes
-          safeRowDeletion.deletion.additionalFieldsToInvalidate.push(
-            reference.referencingEntity.getAllDatabaseFields(),
-          );
-        } else {
+        if (!referencingRowDeletions) {
           pendingUpdates.push({
             updater: deletion.mutator.createNullificationUpdater(queryContext, reference),
             skipDatabaseUpdate:
               edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY,
           });
+        } else {
+          // Classes that share a configuration share its table and caches, so any of the row's
+          // deletions can clear the column and invalidate the copy loaded during planning
+          const { mutator, additionalFieldsToInvalidate } = referencingRowDeletions[0]!.deletion;
+          additionalFieldsToInvalidate.push(reference.referencingEntity.getAllDatabaseFields());
+          // The column needs no update if this deletion deletes the row itself or waits for the
+          // deletion that does
+          const isDeletedNoLaterThanReferenced = referencingRowDeletions.some(
+            ({ identifier: rowIdentifier, deletion: rowDeletion }) =>
+              rowDeletion.deletesDatabaseRow &&
+              (rowDeletion === deletion ||
+                (rowIdentifier === reference.referencingEntityIdentifier &&
+                  precedingIdentifiers.has(rowIdentifier))),
+          );
+          const skipDatabaseUpdate =
+            edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY ||
+            isDeletedNoLaterThanReferenced;
+          pendingDeletedRowClears.push({ mutator, reference, skipDatabaseUpdate });
         }
       }
     }
 
-    if (pendingUpdates.length === 0) {
-      return;
-    }
-
-    // Authorize every SET_NULL update before running any triggers or writes
+    // Authorize every surviving SET_NULL update before running any triggers or writes
     const authorizedUpdates = await Promise.all(
       pendingUpdates.map(async ({ updater, skipDatabaseUpdate }) => ({
         updater,
@@ -1324,8 +1332,8 @@ export class AuthorizationResultBasedDeleteMutator<
       })),
     );
 
-    await Promise.all(
-      authorizedUpdates.map(({ updater, entityAboutToBeUpdated, skipDatabaseUpdate }) =>
+    await Promise.all([
+      ...authorizedUpdates.map(({ updater, entityAboutToBeUpdated, skipDatabaseUpdate }) =>
         enforceAsyncResult(
           updater['executeAuthorizedUpdateAsync'](
             queryContext,
@@ -1334,11 +1342,14 @@ export class AuthorizationResultBasedDeleteMutator<
           ),
         ),
       ),
-    );
+      ...pendingDeletedRowClears.map(({ mutator, reference, skipDatabaseUpdate }) =>
+        mutator.clearFieldBeforeDeletionAsync(queryContext, reference, skipDatabaseUpdate),
+      ),
+    ]);
   }
 
   /**
-   * Build the update mutator that nullifies a referencing entity's reference to this mutator's
+   * Build the update mutator that nullifies a surviving entity's reference to this mutator's
    * entity.
    */
   private createNullificationUpdater(
@@ -1353,6 +1364,29 @@ export class AuthorizationResultBasedDeleteMutator<
         cascadingDeleteCause: this.cascadingDeleteCause,
       })
       .setField(edge.fieldName, null);
+  }
+
+  /**
+   * Set a reference from this mutator's row to null, in the database unless skipped, and in the
+   * transaction's DataLoaders. The entity's deletion is already authorized and covers this write, so
+   * update privacy rules, validators, and triggers don't run.
+   */
+  private async clearFieldBeforeDeletionAsync(
+    queryContext: EntityTransactionalQueryContext,
+    { edge, referencingEntity }: InboundReference,
+    skipDatabaseUpdate: boolean,
+  ): Promise<void> {
+    if (!skipDatabaseUpdate) {
+      await this.databaseAdapter.updateAsync(
+        queryContext,
+        this.entityConfiguration.idField,
+        this.entity.getID(),
+        { [edge.fieldName]: null } as Partial<TFields>,
+      );
+    }
+    this.entityLoaderFactory
+      .invalidationUtils()
+      .invalidateFieldsForTransaction(queryContext, referencingEntity.getAllDatabaseFields());
   }
 
   private async executeDeletionAsync(
