@@ -17,6 +17,7 @@ import type { Pipeline, Redis } from 'ioredis';
 import { anything, instance, mock, verify, when } from 'ts-mockito';
 
 import { GenericRedisCacher, RedisCacheInvalidationStrategy } from '../GenericRedisCacher.ts';
+import { DOES_NOT_EXIST_REDIS } from '../index.ts';
 
 type BlahFields = {
   id: string;
@@ -77,7 +78,7 @@ describe(GenericRedisCacher, () => {
       );
 
       redisResults.set(cacheKeyWat, JSON.stringify({ id: 'wat' }));
-      redisResults.set(cacheKeyWho, '');
+      redisResults.set(cacheKeyWho, DOES_NOT_EXIST_REDIS);
 
       const results = await genericCacher.loadManyAsync([cacheKeyWat, cacheKeyWho, cacheKeyWhy]);
 
@@ -162,8 +163,9 @@ describe(GenericRedisCacher, () => {
         code: 'EX',
         ttl: 1,
       });
+      expect(DOES_NOT_EXIST_REDIS).toBe('');
       expect(redisResults.get(missKey)).toMatchObject({
-        value: '',
+        value: DOES_NOT_EXIST_REDIS,
         code: 'EX',
         ttl: 2,
       });

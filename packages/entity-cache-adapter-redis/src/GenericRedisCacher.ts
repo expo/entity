@@ -15,9 +15,11 @@ import { redisTransformerMap } from './RedisCommon.ts';
 import { wrapNativeRedisCallAsync } from './errors/wrapNativeRedisCallAsync.ts';
 import { getSurroundingCacheKeyVersionsForInvalidation } from './utils/getSurroundingCacheKeyVersionsForInvalidation.ts';
 
-// Sentinel value we store in Redis to negatively cache a database miss.
-// The sentinel value is distinct from any (positively) cached value.
-const DOES_NOT_EXIST_REDIS = '';
+/**
+ * Sentinel value stored in Redis to negatively cache a database miss.
+ * Distinct from any positively cached JSON-serialized entity object.
+ */
+export const DOES_NOT_EXIST_REDIS = '';
 
 export interface IRedisTransaction {
   set(key: string, value: string, secondsToken: 'EX', seconds: number): this;
