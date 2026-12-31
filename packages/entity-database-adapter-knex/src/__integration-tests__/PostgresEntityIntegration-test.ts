@@ -1,13 +1,17 @@
 import {
+  EntityConfiguration,
   EntityDatabaseAdapterEmptyUpdateResultError,
   EntityNotFoundError,
+  StringField,
   TransactionIsolationLevel,
+  UUIDField,
   ViewerContext,
 } from '@expo/entity';
 import { createUnitTestEntityCompanionProvider } from '@expo/entity-testing-utils';
 import nullthrows from '@expo/nullthrows';
 import { enforceAsyncResult } from '@expo/results';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from '@jest/globals';
+import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import knex from 'knex';
 import { setTimeout } from 'timers/promises';
@@ -15,6 +19,8 @@ import { setTimeout } from 'timers/promises';
 import type { PaginationSpecification } from '../AuthorizationResultBasedKnexEntityLoader.ts';
 import { NullsOrdering, OrderByOrdering } from '../BasePostgresEntityDatabaseAdapter.ts';
 import { PaginationStrategy } from '../PaginationStrategy.ts';
+import { PostgresEntityDatabaseAdapter } from '../PostgresEntityDatabaseAdapter.ts';
+import { PostgresEntityQueryContextProvider } from '../PostgresEntityQueryContextProvider.ts';
 import type { SQLFragment } from '../SQLOperator.ts';
 import { entityField, sql, SQLExpression, unsafeRaw } from '../SQLOperator.ts';
 import {
@@ -22,7 +28,10 @@ import {
   postgresDateIDTestEntityConfiguration,
 } from '../__testfixtures__/PostgresDateIDTestEntity.ts';
 import type { PostgresTestEntityFields } from '../__testfixtures__/PostgresTestEntity.ts';
-import { PostgresTestEntity } from '../__testfixtures__/PostgresTestEntity.ts';
+import {
+  PostgresTestEntity,
+  postgresTestEntityConfiguration,
+} from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTriggerTestEntity } from '../__testfixtures__/PostgresTriggerTestEntity.ts';
 import { PostgresValidatorTestEntity } from '../__testfixtures__/PostgresValidatorTestEntity.ts';
 import { createKnexIntegrationTestEntityCompanionProvider } from '../__testfixtures__/createKnexIntegrationTestEntityCompanionProvider.ts';
@@ -87,6 +96,215 @@ describe('postgres entity integration', () => {
     await expect(
       PostgresTestEntity.updater(entity).setField('hasACat', true).updateAsync(),
     ).rejects.toThrow(EntityDatabaseAdapterEmptyUpdateResultError);
+  });
+
+  describe('columns returned by updates and deletes', () => {
+    const adapter = new PostgresEntityDatabaseAdapter(postgresTestEntityConfiguration);
+
+    const createEntityAsync = async (): Promise<PostgresTestEntity> => {
+      const vc = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
+      return await PostgresTestEntity.creator(vc)
+        .setField('name', 'before')
+        .setField('jsonArrayField', ['one'])
+        .createAsync();
+    };
+    const getQueryContextProvider = (): PostgresEntityQueryContextProvider =>
+      new PostgresEntityQueryContextProvider(knexInstance);
+
+    it('returns pre-update and deleted column values, including nulls and transformed fields', async () => {
+      const id = (await createEntityAsync()).getID();
+      const columns = ['name', 'has_a_dog', 'json_array_field'];
+      await expect(
+        adapter.updateAsync(
+          getQueryContextProvider().getQueryContext(),
+          'id',
+          id,
+          { name: 'after', jsonArrayField: ['two'] },
+          columns,
+        ),
+      ).resolves.toEqual({ name: 'before', hasADog: null, jsonArrayField: ['one'] });
+      await expect(
+        adapter.deleteAsync(getQueryContextProvider().getQueryContext(), 'id', id, columns),
+      ).resolves.toEqual({ name: 'after', hasADog: null, jsonArrayField: ['two'] });
+    });
+
+    it('returns the value that a concurrent transaction commits while the update waits for its row lock', async () => {
+      const id = (await createEntityAsync()).getID();
+      const holder = await knexInstance.transaction();
+      try {
+        await holder('postgres_test_entities').where('id', id).update({ name: 'concurrent' });
+        await getQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+          const waiterPID = await getBackendPIDAsync(queryContext.getQueryInterface());
+          const update = adapter.updateAsync(queryContext, 'id', id, { name: 'after' }, ['name']);
+          try {
+            await waitUntilBlockedAsync(holder, waiterPID, update);
+            await holder.commit();
+          } finally {
+            if (!holder.isCompleted()) {
+              await holder.rollback();
+            }
+            await Promise.allSettled([update]);
+          }
+          await expect(update).resolves.toEqual({ name: 'concurrent' });
+        });
+      } finally {
+        if (!holder.isCompleted()) {
+          await holder.rollback();
+        }
+      }
+    }, 20_000);
+
+    it('throws on missing row update and returns empty object on missing row delete', async () => {
+      const id = (await createEntityAsync()).getID();
+      await adapter.deleteAsync(getQueryContextProvider().getQueryContext(), 'id', id);
+      await expect(
+        adapter.updateAsync(
+          getQueryContextProvider().getQueryContext(),
+          'id',
+          id,
+          { name: 'after' },
+          ['name'],
+        ),
+      ).rejects.toThrow(EntityDatabaseAdapterEmptyUpdateResultError);
+      await expect(
+        adapter.deleteAsync(getQueryContextProvider().getQueryContext(), 'id', id, ['name']),
+      ).resolves.toEqual({});
+    });
+
+    it.each(['old', 'pg_temp.old as old'])(
+      'preserves qualified write expressions and special quoted columns on temp table %s',
+      async (tableName) => {
+        type SpecialColumnFields = {
+          id: string;
+          name: string;
+          camelCol: string;
+          hyphenCol: string;
+          utf8Col: string;
+          quotedCol: string;
+        };
+        const tempAdapter = new PostgresEntityDatabaseAdapter(
+          new EntityConfiguration<SpecialColumnFields, 'id'>({
+            idField: 'id',
+            tableName,
+            schema: {
+              id: new UUIDField({ columnName: 'id', cache: true }),
+              name: new StringField({ columnName: 'name', cache: true }),
+              camelCol: new StringField({ columnName: 'camelCol', cache: true }),
+              hyphenCol: new StringField({ columnName: 'my-col', cache: true }),
+              utf8Col: new StringField({ columnName: 'café', cache: true }),
+              quotedCol: new StringField({ columnName: 'we"ird', cache: true }),
+            },
+            databaseAdapterFlavor: 'postgres',
+            cacheAdapterFlavor: 'redis',
+          }),
+        );
+        const columns = ['name', 'camelCol', 'my-col', 'café', 'we"ird'];
+        const id = randomUUID();
+        await getQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+          const trx = queryContext.getQueryInterface() as Knex;
+          await trx.raw(
+            'create temp table "old" (id uuid primary key, name text, "camelCol" text, "my-col" text, "café" text, "we""ird" text) on commit drop',
+          );
+          await trx.raw(
+            'insert into "old" (id, name, "camelCol", "my-col", "café", "we""ird") values (?, ?, ?, ?, ?, ?)',
+            [id, 'before', 'camel', 'hyphen', 'coffee', 'quote'],
+          );
+          await expect(
+            tempAdapter.updateAsync(
+              queryContext,
+              'id',
+              id,
+              { name: trx.raw('?? || ?', ['old.name', '-after']) as any },
+              columns,
+            ),
+          ).resolves.toEqual({
+            name: 'before',
+            camelCol: 'camel',
+            hyphenCol: 'hyphen',
+            utf8Col: 'coffee',
+            quotedCol: 'quote',
+          });
+          await expect(tempAdapter.deleteAsync(queryContext, 'id', id, columns)).resolves.toEqual({
+            name: 'before-after',
+            camelCol: 'camel',
+            hyphenCol: 'hyphen',
+            utf8Col: 'coffee',
+            quotedCol: 'quote',
+          });
+        });
+      },
+    );
+
+    it('supports PostgreSQL client subclasses overriding _query and still fails fast on custom hooks', async () => {
+      const connection = {
+        user: nullthrows(process.env['PGUSER']),
+        password: nullthrows(process.env['PGPASSWORD']),
+        host: 'localhost',
+        port: parseInt(nullthrows(process.env['PGPORT']), 10),
+        database: nullthrows(process.env['PGDATABASE']),
+      };
+      class DelegatingPgClient extends (knexInstance.client.constructor as new (
+        config: Knex.Config,
+      ) => any) {
+        _query(conn: any, obj: any): Promise<any> {
+          return super._query(conn, obj);
+        }
+      }
+
+      const subclassKnex = knex({ connection, client: DelegatingPgClient as any });
+      try {
+        const id = (await createEntityAsync()).getID();
+        await new PostgresEntityQueryContextProvider(subclassKnex).runInTransactionAsync(
+          async (txQueryContext) => {
+            await expect(
+              adapter.updateAsync(txQueryContext, 'id', id, { name: 'after' }, ['name']),
+            ).resolves.toEqual({ name: 'before' });
+            await expect(adapter.deleteAsync(txQueryContext, 'id', id, ['name'])).resolves.toEqual({
+              name: 'after',
+            });
+          },
+        );
+      } finally {
+        await subclassKnex.destroy();
+      }
+
+      for (const [expectedError, config] of [
+        [
+          'custom wrapIdentifier hook',
+          {
+            client: DelegatingPgClient as any,
+            wrapIdentifier: (value: string, origImpl: (v: string) => string) => origImpl(value),
+          },
+        ],
+        [
+          'custom postProcessResponse hook',
+          { client: 'pg', postProcessResponse: (result: unknown) => result },
+        ],
+      ] as const) {
+        const hookedKnex = knex({ connection, ...config });
+        try {
+          const id = (await createEntityAsync()).getID();
+          await new PostgresEntityQueryContextProvider(hookedKnex).runInTransactionAsync(
+            async (txQueryContext) => {
+              await expect(
+                adapter.updateAsync(txQueryContext, 'id', id, { name: 'after' }, ['name']),
+              ).rejects.toThrow(expectedError);
+              await expect(adapter.deleteAsync(txQueryContext, 'id', id, ['name'])).rejects.toThrow(
+                expectedError,
+              );
+              const rows = await (txQueryContext.getQueryInterface() as Knex)(
+                'postgres_test_entities',
+              )
+                .select('name')
+                .where('id', id);
+              expect(rows).toEqual([{ name: 'before' }]);
+            },
+          );
+        } finally {
+          await hookedKnex.destroy();
+        }
+      }
+    });
   });
 
   describe('empty creates and updates', () => {
@@ -4366,3 +4584,45 @@ describe('postgres entity integration', () => {
     });
   });
 });
+
+async function getBackendPIDAsync(queryInterface: Knex): Promise<number> {
+  const result = await queryInterface.raw<{ rows: { pid: number }[] }>(
+    'select pg_backend_pid() as pid',
+  );
+  return result.rows[0]!.pid;
+}
+
+/**
+ * Wait until the holder's transaction blocks the waiter's backend. Fail as soon as the waiter's
+ * statement settles first, since it then did not wait for the holder.
+ */
+async function waitUntilBlockedAsync(
+  holder: Knex.Transaction,
+  waiterPID: number,
+  waiter: Promise<unknown>,
+): Promise<void> {
+  let isWaiterSettled = false;
+  void waiter.then(
+    () => {
+      isWaiterSettled = true;
+    },
+    () => {
+      isWaiterSettled = true;
+    },
+  );
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const result = await holder.raw<{ rows: { isBlocking: boolean }[] }>(
+      'select pg_backend_pid() = any(pg_blocking_pids(?)) as "isBlocking"',
+      [waiterPID],
+    );
+    if (result.rows[0]!.isBlocking) {
+      return;
+    }
+    if (isWaiterSettled) {
+      throw new Error('The statement finished without waiting for the row lock');
+    }
+    await setTimeout(50);
+  }
+  throw new Error('Timed out waiting for the statement to wait for the row lock');
+}
