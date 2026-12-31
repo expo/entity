@@ -4,13 +4,17 @@ import { Redis } from 'ioredis';
 import { URL } from 'url';
 
 import type { GenericRedisCacheContext } from '../GenericRedisCacher.ts';
-import { GenericRedisCacher, RedisCacheInvalidationStrategy } from '../GenericRedisCacher.ts';
 import type { RedisTestEntityFields } from '../__testfixtures__/RedisTestEntity.ts';
 import {
   RedisTestEntity,
   redisTestEntityConfiguration,
 } from '../__testfixtures__/RedisTestEntity.ts';
 import { createRedisIntegrationTestEntityCompanionProvider } from '../__testfixtures__/createRedisIntegrationTestEntityCompanionProvider.ts';
+import {
+  DOES_NOT_EXIST_REDIS,
+  GenericRedisCacher,
+  RedisCacheInvalidationStrategy,
+} from '../index.ts';
 
 class TestViewerContext extends ViewerContext {}
 
@@ -82,6 +86,9 @@ describe(GenericRedisCacher, () => {
 
     const testKey = `test-id-key-non-existent-id`;
     await genericRedisCacher.cacheHitsAndMissesAsync(new Map(), [testKey]);
+    expect(await (genericRedisCacheContext.redisClient as Redis).get(testKey)).toBe(
+      DOES_NOT_EXIST_REDIS,
+    );
     const loadedObjectMap = await genericRedisCacher.loadManyAsync([testKey]);
     const cacheLoadResult = loadedObjectMap.get(testKey)!;
     expect(cacheLoadResult.status).toBe(CacheStatus.NEGATIVE);
