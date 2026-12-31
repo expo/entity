@@ -80,10 +80,7 @@ export class TestMutationTrigger extends EntityMutationTrigger<
   TestEntityWithMutationTriggers,
   keyof TestMTFields
 > {
-  constructor(
-    // @ts-expect-error key is never used but is helpful for debugging
-    private readonly key: string,
-  ) {
+  constructor(readonly key: string) {
     super();
   }
 
@@ -108,10 +105,7 @@ export class NonTransactionalTestMutationTrigger extends EntityNonTransactionalM
   TestEntityWithMutationTriggers,
   keyof TestMTFields
 > {
-  constructor(
-    // @ts-expect-error key is never used but is helpful for debugging
-    private readonly key: string,
-  ) {
+  constructor(readonly key: string) {
     super();
   }
 

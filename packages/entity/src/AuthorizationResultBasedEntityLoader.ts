@@ -180,6 +180,7 @@ export class AuthorizationResultBasedEntityLoader<
    */
   // eslint-disable-next-line @typescript-eslint/ban-ts-comment
   // @ts-expect-error -- this method is used in EntityPrivacyUtils, but is not intended to be part of the public API of this class, so it is marked as private.
+  // eslint-disable-next-line no-unused-private-class-members
   private async loadOneByFieldEqualingAsync<N extends keyof Pick<TFields, TSelectedFields>>(
     fieldName: N,
     fieldValue: NonNullable<TFields[N]>,

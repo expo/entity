@@ -304,13 +304,11 @@ export class PolymorphicEntityLoader<
         coordinatorConfiguration!.tableName,
       );
     }
-    if (
-      !(
-        discriminatorFieldDefinition instanceof StringField ||
-        discriminatorFieldDefinition instanceof IntField ||
-        discriminatorFieldDefinition instanceof EnumField
-      )
-    ) {
+    if (!(
+      discriminatorFieldDefinition instanceof StringField ||
+      discriminatorFieldDefinition instanceof IntField ||
+      discriminatorFieldDefinition instanceof EnumField
+    )) {
       invariant(
         false,
         'PolymorphicEntityLoader.byField discriminator field "%s" (%s) must be a StringField, IntField, or EnumField',
