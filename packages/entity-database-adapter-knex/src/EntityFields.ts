@@ -1,12 +1,14 @@
 import { EntityFieldDefinition } from '@expo/entity';
 
 /**
- * EntityFieldDefinition for a Postres column with a JS JSON array type.
+ * EntityFieldDefinition for a Postgres column with a JS JSON array type.
  */
 export class JSONArrayField<TRequireExplicitCache extends boolean> extends EntityFieldDefinition<
   any[],
   TRequireExplicitCache
 > {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(value: any[]): boolean {
     return Array.isArray(value);
   }
@@ -19,6 +21,8 @@ export class JSONArrayField<TRequireExplicitCache extends boolean> extends Entit
 export class MaybeJSONArrayField<
   TRequireExplicitCache extends boolean,
 > extends EntityFieldDefinition<any | any[], TRequireExplicitCache> {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(_value: any): boolean {
     return true;
   }

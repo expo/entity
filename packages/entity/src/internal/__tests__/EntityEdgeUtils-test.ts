@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 
 import type { EntityConfiguration } from '../../EntityConfiguration.ts';
 import { EntityEdgeDeletionBehavior } from '../../EntityFieldDefinition.ts';
-import { StringField } from '../../EntityFields.ts';
+import { DateField, StringField } from '../../EntityFields.ts';
 import { EntityNotAuthorizedError } from '../../errors/EntityNotAuthorizedError.ts';
 import { canViewerDeleteAsync } from '../../utils/EntityPrivacyUtils.ts';
 import { SimpleTestEntity } from '../../utils/__testfixtures__/SimpleTestEntity.ts';
@@ -148,5 +148,89 @@ describe(getInboundEdges, () => {
     await expect(canViewerDeleteAsync(NodeEntity, org)).resolves.toBe(true);
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows.map((row) => row['id'])).toEqual(['unrelated']);
+  });
+
+  it('rejects associations targeting a mutable, unknown, empty-string, or non-string associatedEntityLookupByField on the parent', async () => {
+    type ParentFields = { id: string; slug: string; createdAt: Date };
+    type ChildFields = { id: string; parentRef: string | null };
+
+    for (const [lookupBy, expectedError] of [
+      [
+        'createdAt',
+        'cannot use mutable field "createdAt" (DateField) for association lookup field',
+      ],
+      ['missing', 'association lookup field references unknown field "missing"'],
+      ['', 'association lookup field references unknown field ""'],
+      [
+        1 as unknown as string,
+        'association lookup field must be a string field name, received number (1)',
+      ],
+    ] as const) {
+      const ParentEntity = defineTestEntityClass<ParentFields>('ParentEntity', () => parentConfig);
+      const ChildEntity = defineTestEntityClass<ChildFields>('ChildEntity', () => childConfig);
+      const parentConfig: EntityConfiguration<ParentFields, 'id'> =
+        createTestEntityConfiguration<ParentFields>(
+          'mutable_target_parents',
+          {
+            slug: new StringField({ columnName: 'slug' }),
+            createdAt: new DateField({ columnName: 'created_at' }),
+          },
+          [ChildEntity],
+        );
+      const childConfig: EntityConfiguration<ChildFields, 'id'> =
+        createTestEntityConfiguration<ChildFields>('mutable_target_children', {
+          parentRef: createTestEdgeField(
+            'parent_ref',
+            ParentEntity,
+            EntityEdgeDeletionBehavior.CASCADE_DELETE,
+            { association: { associatedEntityLookupByField: lookupBy } },
+          ),
+        });
+
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new TestViewerContext(companionProvider);
+      const parent = await ParentEntity.creator(viewerContext)
+        .setField('slug', 'distinct-slug')
+        .setField('createdAt', new Date('2026-01-01T00:00:00.000Z'))
+        .createAsync();
+
+      expect(() => getInboundEdges(companionProvider, ParentEntity, parent)).toThrow(expectedError);
+    }
+
+    // Valid non-ID immutable lookup field whose value differs from the ID succeeds and uses the
+    // lookup field value rather than the ID
+    const ValidParent = defineTestEntityClass<ParentFields>('ValidParent', () => validParentConfig);
+    const ValidChild = defineTestEntityClass<ChildFields>('ValidChild', () => validChildConfig);
+    const validParentConfig: EntityConfiguration<ParentFields, 'id'> =
+      createTestEntityConfiguration<ParentFields>(
+        'valid_target_parents',
+        {
+          slug: new StringField({ columnName: 'slug' }),
+          createdAt: new DateField({ columnName: 'created_at' }),
+        },
+        [ValidChild],
+      );
+    const validChildConfig: EntityConfiguration<ChildFields, 'id'> =
+      createTestEntityConfiguration<ChildFields>('valid_target_children', {
+        parentRef: createTestEdgeField(
+          'parent_ref',
+          ValidParent,
+          EntityEdgeDeletionBehavior.CASCADE_DELETE,
+          { association: { associatedEntityLookupByField: 'slug' } },
+        ),
+      });
+    const validProvider = createUnitTestEntityCompanionProvider();
+    const validVC = new TestViewerContext(validProvider);
+    const validParent = await ValidParent.creator(validVC)
+      .setField('id', 'parent-id')
+      .setField('slug', 'parent-slug-distinct-from-id')
+      .setField('createdAt', new Date('2026-01-01T00:00:00.000Z'))
+      .createAsync();
+    expect(
+      getInboundEdges(validProvider, ValidParent, validParent).map((e) => [
+        e.fieldName,
+        e.fieldValue,
+      ]),
+    ).toEqual([['parentRef', 'parent-slug-distinct-from-id']]);
   });
 });

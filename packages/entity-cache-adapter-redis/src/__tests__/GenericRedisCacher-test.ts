@@ -474,7 +474,7 @@ describe(GenericRedisCacher, () => {
         tableName: 'buf_test',
         schema: {
           id: new UUIDField({ columnName: 'id', cache: true }),
-          data: new BufferField({ columnName: 'data', cache: true }),
+          data: new BufferField({ columnName: 'data', cache: false }),
         },
         databaseAdapterFlavor: 'postgres',
         cacheAdapterFlavor: 'redis',

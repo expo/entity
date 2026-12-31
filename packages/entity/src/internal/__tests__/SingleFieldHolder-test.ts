@@ -24,9 +24,9 @@ const configuration = new EntityConfiguration<TestFields, 'id'>({
   schema: {
     id: new StringField({ columnName: 'id', cache: true }),
     count: new IntField({ columnName: 'count', cache: true }),
-    createdAt: new DateField({ columnName: 'created_at', cache: true }),
-    token: new BufferField({ columnName: 'token', cache: true }),
-    metadata: new JSONObjectField({ columnName: 'metadata', cache: true }),
+    createdAt: new DateField({ columnName: 'created_at', cache: false }),
+    token: new BufferField({ columnName: 'token', cache: false }),
+    metadata: new JSONObjectField({ columnName: 'metadata', cache: false }),
   },
   databaseAdapterFlavor: 'postgres',
   cacheAdapterFlavor: 'redis',

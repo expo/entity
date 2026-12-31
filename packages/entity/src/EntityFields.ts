@@ -42,6 +42,8 @@ export class DateField<TRequireExplicitCache extends boolean> extends EntityFiel
   Date,
   TRequireExplicitCache
 > {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(value: Date): boolean {
     return value instanceof Date && !Number.isNaN(value.getTime());
   }
@@ -93,6 +95,8 @@ export class StringArrayField<TRequireExplicitCache extends boolean> extends Ent
   string[],
   TRequireExplicitCache
 > {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(value: string[]): boolean {
     // Use findIndex because it visits the holes of a sparse array, which every and some skip
     return (
@@ -108,6 +112,8 @@ export class JSONObjectField<TRequireExplicitCache extends boolean> extends Enti
   object,
   TRequireExplicitCache
 > {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(value: object): boolean {
     return typeof value === 'object' && !Array.isArray(value);
   }
@@ -170,6 +176,8 @@ export class BufferField<TRequireExplicitCache extends boolean> extends EntityFi
   Buffer,
   TRequireExplicitCache
 > {
+  override readonly isMutableValue = true;
+
   protected validateInputValueInternal(value: Buffer): boolean {
     return Buffer.isBuffer(value);
   }

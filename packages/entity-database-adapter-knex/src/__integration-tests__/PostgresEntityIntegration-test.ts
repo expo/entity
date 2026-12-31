@@ -17,10 +17,6 @@ import { NullsOrdering, OrderByOrdering } from '../BasePostgresEntityDatabaseAda
 import { PaginationStrategy } from '../PaginationStrategy.ts';
 import type { SQLFragment } from '../SQLOperator.ts';
 import { entityField, sql, SQLExpression, unsafeRaw } from '../SQLOperator.ts';
-import {
-  PostgresDateIDTestEntity,
-  postgresDateIDTestEntityConfiguration,
-} from '../__testfixtures__/PostgresDateIDTestEntity.ts';
 import type { PostgresTestEntityFields } from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTestEntity } from '../__testfixtures__/PostgresTestEntity.ts';
 import { PostgresTriggerTestEntity } from '../__testfixtures__/PostgresTriggerTestEntity.ts';
@@ -4330,39 +4326,6 @@ describe('postgres entity integration', () => {
         viewerContext,
       ).loadManyByFieldEqualingAsync('binaryField', Buffer.from(bytes));
       expect(entitiesByBuffer.map((e) => e.getID())).toEqual([entity.getID()]);
-    });
-
-    it('loads entities by Date ID with loadManyByIDsFromDatabaseAsync', async () => {
-      const tableName = postgresDateIDTestEntityConfiguration.tableName;
-      await knexInstance.schema.dropTableIfExists(tableName);
-      await knexInstance.schema.createTable(tableName, (table) => {
-        table.dateTime('date_id', { useTz: true }).primary();
-        table.string('label').notNullable();
-      });
-
-      try {
-        const viewerContext = new ViewerContext(
-          createKnexIntegrationTestEntityCompanionProvider(knexInstance),
-        );
-        const timestamp = new Date('2025-07-01T00:00:00.123Z');
-        await PostgresDateIDTestEntity.creator(viewerContext)
-          .setField('dateId', timestamp)
-          .setField('label', 'by-date-id')
-          .createAsync();
-
-        const id = new Date(timestamp);
-        const entities = await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
-          'postgres',
-          async (queryContext) =>
-            await PostgresDateIDTestEntity.knexLoader(
-              viewerContext,
-              queryContext,
-            ).loadManyByIDsFromDatabaseAsync([id], { forShare: true }),
-        );
-        expect(entities.get(id)?.getField('label')).toBe('by-date-id');
-      } finally {
-        await knexInstance.schema.dropTableIfExists(tableName);
-      }
     });
   });
 });

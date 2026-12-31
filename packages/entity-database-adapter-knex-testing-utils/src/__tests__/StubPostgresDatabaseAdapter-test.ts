@@ -1,7 +1,9 @@
 import {
   CompositeFieldHolder,
   CompositeFieldValueHolder,
+  EntityConfiguration,
   EntityQueryContext,
+  FloatField,
   SingleFieldHolder,
   SingleFieldValueHolder,
 } from '@expo/entity';
@@ -11,8 +13,6 @@ import { instance, mock } from 'ts-mockito';
 import { validate, version } from 'uuid';
 
 import { StubPostgresDatabaseAdapter } from '../StubPostgresDatabaseAdapter.ts';
-import type { DateIDTestFields } from '../__testfixtures__/DateIDTestEntity.ts';
-import { dateIDTestEntityConfiguration } from '../__testfixtures__/DateIDTestEntity.ts';
 import type { SimpleTestFields } from '../__testfixtures__/SimpleTestEntity.ts';
 import { simpleTestEntityConfiguration } from '../__testfixtures__/SimpleTestEntity.ts';
 import type { TestFields } from '../__testfixtures__/TestEntity.ts';
@@ -227,17 +227,31 @@ describe(StubPostgresDatabaseAdapter, () => {
     it('matches Date values by value across database operations', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const date = new Date('2025-02-03T04:05:06.789Z');
-      const databaseAdapter = new StubPostgresDatabaseAdapter<DateIDTestFields, 'id'>(
-        dateIDTestEntityConfiguration,
+      const databaseAdapter = new StubPostgresDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
         StubPostgresDatabaseAdapter.convertFieldObjectsToDataStore(
-          dateIDTestEntityConfiguration,
-          new Map([[dateIDTestEntityConfiguration.tableName, [{ id: date }]]]),
+          testEntityConfiguration,
+          new Map([
+            [
+              testEntityConfiguration.tableName,
+              [
+                {
+                  customIdField: 'id-1',
+                  testIndexedField: 'idx-1',
+                  intField: 1,
+                  stringField: 's',
+                  dateField: date,
+                  nullableField: null,
+                },
+              ],
+            ],
+          ]),
         ),
       );
 
       const whereResults = await databaseAdapter.fetchManyWhereAsync(
         queryContext,
-        new SingleFieldHolder('id'),
+        new SingleFieldHolder('dateField'),
         [new SingleFieldValueHolder(new Date(date.getTime()))],
       );
       expect(whereResults.get(new SingleFieldValueHolder(new Date(date.getTime())))).toHaveLength(
@@ -247,24 +261,24 @@ describe(StubPostgresDatabaseAdapter, () => {
       await expect(
         databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
           queryContext,
-          [{ fieldName: 'id', fieldValue: new Date(date.getTime()) }],
+          [{ fieldName: 'dateField', fieldValue: new Date(date.getTime()) }],
           {},
         ),
       ).resolves.toHaveLength(1);
       await expect(
         databaseAdapter.fetchManyByFieldEqualityConjunctionAsync(
           queryContext,
-          [{ fieldName: 'id', fieldValues: [new Date(date.getTime())] }],
+          [{ fieldName: 'dateField', fieldValues: [new Date(date.getTime())] }],
           {},
         ),
       ).resolves.toHaveLength(1);
 
-      await databaseAdapter.updateAsync(queryContext, 'id', new Date(date.getTime()), {
-        id: new Date(date.getTime()),
+      await databaseAdapter.updateAsync(queryContext, 'dateField', new Date(date.getTime()), {
+        stringField: 'updated',
       });
-      await databaseAdapter.deleteAsync(queryContext, 'id', new Date(date.getTime()));
+      await databaseAdapter.deleteAsync(queryContext, 'dateField', new Date(date.getTime()));
       expect(
-        databaseAdapter.getObjectCollectionForTable(dateIDTestEntityConfiguration.tableName),
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
       ).toHaveLength(0);
     });
   });
@@ -906,12 +920,19 @@ describe(StubPostgresDatabaseAdapter, () => {
     const insertedObject2 = await databaseAdapter2.insertAsync(queryContext, {});
     expect(typeof insertedObject2.id).toBe('number');
 
-    const databaseAdapter3 = new StubPostgresDatabaseAdapter<DateIDTestFields, 'id'>(
-      dateIDTestEntityConfiguration,
+    const floatIDConfiguration = new EntityConfiguration<{ id: number }, 'id'>({
+      idField: 'id',
+      tableName: 'float_id_test',
+      schema: { id: new FloatField({ columnName: 'custom_id', cache: true }) },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const databaseAdapter3 = new StubPostgresDatabaseAdapter<{ id: number }, 'id'>(
+      floatIDConfiguration,
       new Map(),
     );
     await expect(databaseAdapter3.insertAsync(queryContext, {})).rejects.toThrow(
-      'Unsupported ID type for StubPostgresDatabaseAdapter: DateField',
+      'Unsupported ID type for StubPostgresDatabaseAdapter: FloatField',
     );
   });
 });

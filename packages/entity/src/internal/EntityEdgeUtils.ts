@@ -53,10 +53,21 @@ export function getInboundEdges(
     companionProvider,
     entityConfiguration,
   )) {
-    // Read the database fields since the entity's class might not select the lookup field
-    const fieldValue = declared.association.associatedEntityLookupByField
-      ? entity.getAllDatabaseFields()[declared.association.associatedEntityLookupByField]
-      : entity.getID();
+    // When no explicit lookup field is specified, read the entity ID directly (already validated
+    // by EntityConfiguration); otherwise validate the explicit selector and read from database
+    // fields since the entity's class might not select the lookup field
+    const explicitLookupField = declared.association.associatedEntityLookupByField;
+    let fieldValue: unknown;
+    if (explicitLookupField !== undefined) {
+      entityConfiguration.validateFieldSelector(
+        explicitLookupField,
+        'association lookup field',
+        true,
+      );
+      fieldValue = entity.getAllDatabaseFields()[explicitLookupField];
+    } else {
+      fieldValue = entity.getID();
+    }
     if (fieldValue === null || fieldValue === undefined) {
       continue;
     }

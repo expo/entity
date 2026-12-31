@@ -107,7 +107,9 @@ export interface EntityAssociationDefinition<
 
   /**
    * Field by which to load the instance of associatedEntityClass. If not provided, the
-   * associatedEntityClass instance is fetched by its ID.
+   * associatedEntityClass instance is fetched by its ID. When specified, must be a string field
+   * name present in the associated entity's schema with `isMutableValue === false` (validated when
+   * traversing inbound edges during deletion planning and `canViewerDeleteAsync`).
    */
   readonly associatedEntityLookupByField?: TAssociatedSelectedFields;
 
@@ -148,25 +150,30 @@ export interface EntityFieldDefinitionOptionsBase {
   columnName: string;
 
   /**
-   * Defines the association behavior for an entity that this column references.
+   * Defines the association behavior for an entity that this column references. Cannot be configured
+   * on a field with `isMutableValue === true`.
    */
   association?: EntityAssociationDefinition<any, any, any, any, any, any>;
 }
 
 export interface EntityFieldDefinitionOptionsExplicitCache extends EntityFieldDefinitionOptionsBase {
   /**
-   * Whether or not to cache loaded instances of the entity by this field. The column name is
-   * used to derive a cache key for the cache entry. If true, this column must be able uniquely
-   * identify the entity and the database must have a unique constraint on the column.
+   * Whether or not to cache loaded instances of the entity by this field in the shared cache. The
+   * column name is used to derive a cache key for the cache entry. If true, this column must
+   * uniquely identify the entity, the database must have a unique constraint on the column, and the
+   * field must have `isMutableValue === false`. Setting `cache: false` disables shared caching by
+   * this field; request and transaction DataLoaders still memoize lookups.
    */
   cache: boolean;
 }
 
 export interface EntityFieldDefinitionOptions extends EntityFieldDefinitionOptionsBase {
   /**
-   * Whether or not to cache loaded instances of the entity by this field. The column name is
-   * used to derive a cache key for the cache entry. If true, this column must be able uniquely
-   * identify the entity and the database must have a unique constraint on the column.
+   * Whether or not to cache loaded instances of the entity by this field in the shared cache. The
+   * column name is used to derive a cache key for the cache entry. If true, this column must
+   * uniquely identify the entity, the database must have a unique constraint on the column, and the
+   * field must have `isMutableValue === false`. Setting `cache: false` disables shared caching by
+   * this field; request and transaction DataLoaders still memoize lookups.
    */
   cache?: boolean;
 }
@@ -179,6 +186,15 @@ export abstract class EntityFieldDefinition<T, TRequireExplicitCache extends boo
   readonly columnName: string;
   readonly cache: boolean;
   readonly association: EntityAssociationDefinition<any, any, any, any, any, any> | undefined;
+
+  /**
+   * Whether values of this field are mutable objects (such as `Date`, `Buffer`, arrays, or plain
+   * objects). Mutable fields cannot be used as `idField`, as cached single or composite keys, or
+   * as association foreign keys because mutating a value in place after a load or mutation starts
+   * can silently change entity identity, cache keys, or cascade targets. Custom subclasses whose
+   * values are mutable objects should override this to `true`.
+   */
+  readonly isMutableValue: boolean = false;
 
   // @ts-expect-error this is to ensure that different constructor requirements produce incompatible
   // objects in the eyes of the type system

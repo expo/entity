@@ -134,6 +134,14 @@ import { computeIfAbsent } from './utils/collections/maps.ts';
  * it) and the transaction still commits, or when another concurrent update modifies a different field of the row between
  * this update's write and its reload so the reconstructed pre-update composite key misses the prior combination.
  *
+ * Built-in mutable object fields (`DateField`, `BufferField`, `StringArrayField`, `JSONObjectField`,
+ * `JSONArrayField`, and `MaybeJSONArrayField`) are disallowed as `idField`, cached keys, and
+ * associations. Setting `cache: false` disables shared caching by a field, while request and
+ * transaction DataLoaders still memoize uncached lookups and loaded mutable non-key objects remain
+ * shared across callers and hooks. Callers and mutation hooks must therefore treat both supplied
+ * and loaded mutable objects (including values of custom `EntityFieldDefinition` subclasses that
+ * omit `isMutableValue = true`) as immutable until the mutation commits.
+ *
  * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
  * solutions will be case-specific. Some fun reads on the topic:
  * - https://engineering.fb.com/2013/06/25/core-infra/tao-the-power-of-the-graph/

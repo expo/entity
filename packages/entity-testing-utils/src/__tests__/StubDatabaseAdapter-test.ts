@@ -1,7 +1,9 @@
 import {
   CompositeFieldHolder,
   CompositeFieldValueHolder,
+  EntityConfiguration,
   EntityQueryContext,
+  FloatField,
   SingleFieldHolder,
   SingleFieldValueHolder,
 } from '@expo/entity';
@@ -10,8 +12,6 @@ import { instance, mock } from 'ts-mockito';
 import { validate, version } from 'uuid';
 
 import { StubDatabaseAdapter } from '../StubDatabaseAdapter.ts';
-import type { DateIDTestFields } from '../__testfixtures__/DateIDTestEntity.ts';
-import { dateIDTestEntityConfiguration } from '../__testfixtures__/DateIDTestEntity.ts';
 import type { SimpleTestFields } from '../__testfixtures__/SimpleTestEntity.ts';
 import { simpleTestEntityConfiguration } from '../__testfixtures__/SimpleTestEntity.ts';
 import type { TestFields } from '../__testfixtures__/TestEntity.ts';
@@ -411,12 +411,19 @@ describe(StubDatabaseAdapter, () => {
     const insertedObject2 = await databaseAdapter2.insertAsync(queryContext, {});
     expect(typeof insertedObject2.id).toBe('number');
 
-    const databaseAdapter3 = new StubDatabaseAdapter<DateIDTestFields, 'id'>(
-      dateIDTestEntityConfiguration,
+    const floatIDConfiguration = new EntityConfiguration<{ id: number }, 'id'>({
+      idField: 'id',
+      tableName: 'float_id_test',
+      schema: { id: new FloatField({ columnName: 'custom_id', cache: true }) },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const databaseAdapter3 = new StubDatabaseAdapter<{ id: number }, 'id'>(
+      floatIDConfiguration,
       new Map(),
     );
     await expect(databaseAdapter3.insertAsync(queryContext, {})).rejects.toThrow(
-      'Unsupported ID type for StubDatabaseAdapter: DateField',
+      'Unsupported ID type for StubDatabaseAdapter: FloatField',
     );
   });
 });

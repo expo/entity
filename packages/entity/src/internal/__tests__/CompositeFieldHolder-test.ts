@@ -55,7 +55,7 @@ describe(CompositeFieldHolder, () => {
       },
       databaseAdapterFlavor: 'postgres',
       cacheAdapterFlavor: 'redis',
-      compositeFieldDefinitions: [{ compositeField: ['createdAt', 'token'], cache: true }],
+      compositeFieldDefinitions: [{ compositeField: ['createdAt', 'token'], cache: false }],
     });
     const compositeFieldHolder = new CompositeFieldHolder<CacheKeyTestFields, 'id'>([
       'createdAt',
@@ -93,7 +93,7 @@ describe(CompositeFieldHolder, () => {
       },
       databaseAdapterFlavor: 'postgres',
       cacheAdapterFlavor: 'redis',
-      compositeFieldDefinitions: [{ compositeField: ['metadata', 'tags'], cache: true }],
+      compositeFieldDefinitions: [{ compositeField: ['metadata', 'tags'], cache: false }],
     });
     const holder = new CompositeFieldHolder<JSONCompositeFields, 'id'>(['metadata', 'tags']);
     const first = holder.getLoadValueForObject({
@@ -163,7 +163,7 @@ describe(CompositeFieldHolder, () => {
       databaseAdapterFlavor: 'postgres',
       cacheAdapterFlavor: 'redis',
       compositeFieldDefinitions: [
-        { compositeField: ['createdAt', 'token', 'label', 'count', 'active', 'big'], cache: true },
+        { compositeField: ['createdAt', 'token', 'label', 'count', 'active', 'big'], cache: false },
       ],
     });
     const holder = new CompositeFieldHolder<AllKindsFields, 'id'>([
@@ -205,7 +205,7 @@ describe(CompositeFieldHolder, () => {
       },
       databaseAdapterFlavor: 'postgres',
       cacheAdapterFlavor: 'redis',
-      compositeFieldDefinitions: [{ compositeField: ['createdAt', 'label'], cache: true }],
+      compositeFieldDefinitions: [{ compositeField: ['createdAt', 'label'], cache: false }],
     });
     const holder = new CompositeFieldHolder<DateStringCompositeFields, 'id'>([
       'createdAt',
@@ -263,7 +263,7 @@ describe(CompositeFieldHolder, () => {
       },
       databaseAdapterFlavor: 'postgres',
       cacheAdapterFlavor: 'redis',
-      compositeFieldDefinitions: [{ compositeField: ['token', 'payload'], cache: true }],
+      compositeFieldDefinitions: [{ compositeField: ['token', 'payload'], cache: false }],
     });
     const mixedHolder = new CompositeFieldHolder<MixedCompositeFields, 'id'>(['token', 'payload']);
     const withString = mixedHolder.createCacheKeyPartsForLoadValue(
