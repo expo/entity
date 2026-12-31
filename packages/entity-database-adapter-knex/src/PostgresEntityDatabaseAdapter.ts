@@ -1,6 +1,7 @@
 import type { EntityConfiguration, FieldTransformer, FieldTransformerMap } from '@expo/entity';
 import { getDatabaseFieldForEntityField, RESERVED_ENTITY_COUNT_QUERY_ALIAS } from '@expo/entity';
 import type { Knex } from 'knex';
+import { Buffer } from 'node:buffer';
 
 import type {
   TableFieldMultiValueEqualityCondition,
@@ -282,11 +283,26 @@ export class PostgresEntityDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
-    const updatedRowCount = await wrapNativePostgresCallAsync(() =>
-      queryInterface.update(object).into(tableName).where(tableIdField, id),
+    columnsToReturn: readonly string[],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object | undefined }> {
+    const returningClause = prepareReturningOldColumns(queryInterface, tableName, columnsToReturn);
+    if (!returningClause) {
+      const updatedRowCount = await wrapNativePostgresCallAsync(() =>
+        queryInterface.update(object).into(tableName).where(tableIdField, id),
+      );
+      return { updatedRowCount };
+    }
+
+    const rows = await wrapNativePostgresCallAsync<object[]>(() =>
+      queryInterface
+        .update(object)
+        .into(tableName)
+        .where(tableIdField, id)
+        .returning(returningClause),
     );
-    return { updatedRowCount };
+    return rows.length === 1
+      ? { updatedRowCount: 1, objectBefore: rows[0] }
+      : { updatedRowCount: rows.length };
   }
 
   protected async deleteInternalAsync(
@@ -294,10 +310,105 @@ export class PostgresEntityDatabaseAdapter<
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<{ deletedRowCount: number }> {
-    const deletedRowCount = await wrapNativePostgresCallAsync(() =>
-      queryInterface.into(tableName).where(tableIdField, id).del(),
+    columnsToReturn: readonly string[],
+  ): Promise<{ deletedRowCount: number; deletedObject?: object | undefined }> {
+    const returningClause = prepareReturningOldColumns(queryInterface, tableName, columnsToReturn);
+    if (!returningClause) {
+      const deletedRowCount = await wrapNativePostgresCallAsync(() =>
+        queryInterface.into(tableName).where(tableIdField, id).del(),
+      );
+      return { deletedRowCount };
+    }
+
+    const rows = await wrapNativePostgresCallAsync<object[]>(() =>
+      queryInterface.into(tableName).where(tableIdField, id).returning(returningClause).del(),
     );
-    return { deletedRowCount };
+    return rows.length === 1
+      ? { deletedRowCount: 1, deletedObject: rows[0] }
+      : { deletedRowCount: rows.length };
   }
+}
+
+const RESERVED_ENTITY_OLD_ROW_ALIAS = '__entity_old__';
+// Match PostgreSQL's default NAMEDATALEN - 1 (63-byte UTF-8) identifier limit
+const MAX_POSTGRES_IDENTIFIER_BYTES = 63;
+
+/**
+ * Prepare a RETURNING list of prior column values using PostgreSQL 18's
+ * `RETURNING WITH (OLD AS ...)` clause: https://www.postgresql.org/docs/18/dml-returning.html.
+ * Returns `undefined` when `columns` is empty so callers keep count-only SQL. Naming the old row
+ * explicitly preserves target table names and Knex aliases (including tables or aliases named
+ * "old") for qualified write expressions. Requires a Knex client resolving to the PostgreSQL
+ * dialect (`client.dialect === 'postgresql'`) without `wrapIdentifier` or `postProcessResponse`
+ * hooks, table names not containing `__entity_old__` (case-insensitive), and dense arrays of valid
+ * UTF-8 column names (1 to 63 bytes without NUL or `?`) so literal quoting preserves names across
+ * Knex and PostgreSQL.
+ */
+function prepareReturningOldColumns(
+  queryInterface: Knex,
+  tableName: string,
+  columns: readonly string[],
+): Knex.Raw | undefined {
+  if (!Array.isArray(columns)) {
+    throw new Error(
+      `Cannot return prior columns from "${tableName}" because columnsToReturn must be a dense array of column names, received ${typeof columns}.`,
+    );
+  }
+  if (columns.length === 0) {
+    return undefined;
+  }
+
+  const { client } = queryInterface;
+  if (client?.dialect !== 'postgresql') {
+    throw new Error(
+      `Cannot return prior columns from "${tableName}" with Knex dialect ${JSON.stringify(client?.dialect)}. Use a PostgreSQL Knex client connected to PostgreSQL 18 or newer.`,
+    );
+  }
+  const clientConfig = client.config;
+  if (clientConfig?.wrapIdentifier) {
+    throw new Error(
+      `Cannot return prior columns from "${tableName}" because the Knex client configures a custom wrapIdentifier hook. Remove wrapIdentifier from the Knex client and declare exact PostgreSQL column names in EntityConfiguration instead.`,
+    );
+  }
+  if (clientConfig?.postProcessResponse) {
+    throw new Error(
+      `Cannot return prior columns from "${tableName}" because the Knex client configures a custom postProcessResponse hook. Remove postProcessResponse from the Knex client so returned column names and row shapes stay intact.`,
+    );
+  }
+  if (tableName.toLowerCase().includes(RESERVED_ENTITY_OLD_ROW_ALIAS)) {
+    throw new Error(
+      `Cannot return prior columns from table ${JSON.stringify(tableName)} because it contains the reserved RETURNING alias "${RESERVED_ENTITY_OLD_ROW_ALIAS}". Rename the table or alias so it does not include "${RESERVED_ENTITY_OLD_ROW_ALIAS}".`,
+    );
+  }
+
+  const projectedColumns: string[] = [];
+  for (let index = 0; index < columns.length; index++) {
+    const column: unknown = columns[index];
+    if (!Object.hasOwn(columns, index) || typeof column !== 'string') {
+      throw new Error(
+        `Cannot return prior columns from "${tableName}" because columnsToReturn must be a dense array of strings (invalid entry at index ${index}: ${!Object.hasOwn(columns, index) ? 'empty slot' : typeof column}).`,
+      );
+    }
+    projectedColumns.push(
+      `"${RESERVED_ENTITY_OLD_ROW_ALIAS}".${quoteReturningColumn(column, tableName, index)}`,
+    );
+  }
+  return queryInterface.raw(
+    `with (old as "${RESERVED_ENTITY_OLD_ROW_ALIAS}") ${projectedColumns.join(', ')}`,
+  );
+}
+
+function quoteReturningColumn(column: string, tableName: string, index: number): string {
+  // Reject empty names, NUL, Knex's `?` positional binding marker, unpaired UTF-16 surrogates, and
+  // names exceeding PostgreSQL's 63-byte default identifier limit
+  if (
+    column.length === 0 ||
+    /[\0?\uD800-\uDFFF]/u.test(column) ||
+    Buffer.byteLength(column, 'utf8') > MAX_POSTGRES_IDENTIFIER_BYTES
+  ) {
+    throw new Error(
+      `Cannot return column ${JSON.stringify(column)} at index ${index} from "${tableName}". Use a valid UTF-8 column name of 1 to ${MAX_POSTGRES_IDENTIFIER_BYTES} bytes without NUL or "?" so PostgreSQL and Knex preserve it.`,
+    );
+  }
+  return '"' + column.replaceAll('"', '""') + '"';
 }
