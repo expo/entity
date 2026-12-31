@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import vm from 'node:vm';
 
 import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
@@ -6,8 +7,15 @@ import { EntityConfiguration } from '../EntityConfiguration.ts';
 import {
   EntityEdgeDeletionAuthorizationInferenceBehavior,
   EntityEdgeDeletionBehavior,
+  EntityFieldDefinition,
 } from '../EntityFieldDefinition.ts';
-import { StringField, UUIDField } from '../EntityFields.ts';
+import {
+  BufferField,
+  DateField,
+  JSONObjectField,
+  StringField,
+  UUIDField,
+} from '../EntityFields.ts';
 import { EntityMutationTrigger } from '../EntityMutationTriggerConfiguration.ts';
 import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
 import type { EntityTransactionalQueryContext } from '../EntityQueryContext.ts';
@@ -15,6 +23,8 @@ import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts'
 import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from '../internal/SingleFieldHolder.ts';
 import { AlwaysAllowPrivacyPolicyRule } from '../rules/AlwaysAllowPrivacyPolicyRule.ts';
+import { AlwaysDenyPrivacyPolicyRule } from '../rules/AlwaysDenyPrivacyPolicyRule.ts';
+import { PrivacyPolicyRule, RuleEvaluationResult } from '../rules/PrivacyPolicyRule.ts';
 import { canViewerDeleteAsync } from '../utils/EntityPrivacyUtils.ts';
 import type { InMemoryFullCacheStubCacheAdapter } from '../utils/__testfixtures__/StubCacheAdapter.ts';
 import type { StubDatabaseAdapter } from '../utils/__testfixtures__/StubDatabaseAdapter.ts';
@@ -1047,5 +1057,835 @@ describe('cascades through several edges', () => {
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows).toEqual([]);
     expect(loadedInAfterDelete).toEqual([[]]);
+  });
+
+  it('distinguishes non-UTF-8 Buffer IDs during cascade deletion, mutual SET_NULL cycle clearing, and preflight', async () => {
+    interface BinaryNodeFields {
+      id: Buffer;
+      parent_id: Buffer | null;
+      peer_id: Buffer | null;
+    }
+    const bufRoot = Buffer.from([0x7f]);
+    const bufA = Buffer.from([0x80]);
+    const bufB = Buffer.from([0x81]);
+    let denyBinaryID: Buffer | null = bufB;
+    const deletedBinaryIDs: Buffer[] = [];
+    let updateTriggerCalls = 0;
+
+    class BinaryDenyRule extends PrivacyPolicyRule<
+      BinaryNodeFields,
+      'id',
+      TestViewerContext,
+      BinaryNodeEntity
+    > {
+      async evaluateAsync(
+        _vc: TestViewerContext,
+        _qc: any,
+        _ctx: any,
+        entity: BinaryNodeEntity,
+      ): Promise<RuleEvaluationResult> {
+        return denyBinaryID && entity.getID().equals(denyBinaryID)
+          ? RuleEvaluationResult.DENY
+          : RuleEvaluationResult.ALLOW;
+      }
+    }
+    class BinaryPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly updateRules = [
+        new AlwaysDenyPrivacyPolicyRule<
+          BinaryNodeFields,
+          'id',
+          TestViewerContext,
+          BinaryNodeEntity
+        >(),
+      ];
+      protected override readonly deleteRules = [new BinaryDenyRule()];
+    }
+    class BinaryNodeEntity extends Entity<BinaryNodeFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        BinaryNodeFields,
+        'id',
+        TestViewerContext,
+        BinaryNodeEntity,
+        BinaryPolicy
+      > {
+        return {
+          entityClass: BinaryNodeEntity,
+          entityConfiguration: binaryConfig,
+          privacyPolicyClass: BinaryPolicy,
+          mutationTriggers: {
+            beforeUpdate: [
+              createTestMutationTrigger(async () => {
+                updateTriggerCalls++;
+              }),
+            ],
+            afterDelete: [
+              createTestMutationTrigger(async (_vc, _qc, entity) => {
+                deletedBinaryIDs.push(entity.getID());
+              }),
+            ],
+          },
+        };
+      }
+    }
+    const binaryConfig: EntityConfiguration<BinaryNodeFields, 'id'> = new EntityConfiguration<
+      BinaryNodeFields,
+      'id'
+    >({
+      idField: 'id',
+      tableName: 'binary_nodes',
+      inboundEdges: [BinaryNodeEntity],
+      schema: {
+        id: new BufferField({ columnName: 'id', cache: true }),
+        parent_id: new BufferField({
+          columnName: 'parent_id',
+          association: {
+            associatedEntityClass: BinaryNodeEntity,
+            edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+          },
+        }),
+        peer_id: new BufferField({
+          columnName: 'peer_id',
+          association: {
+            associatedEntityClass: BinaryNodeEntity,
+            edgeDeletionBehavior: EntityEdgeDeletionBehavior.SET_NULL,
+          },
+        }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+
+    const binaryProvider = createUnitTestEntityCompanionProvider();
+    const binaryAdapter = binaryProvider.getCompanionForEntity(BinaryNodeEntity)
+      .tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<BinaryNodeFields, 'id'>;
+    const binaryRows = binaryAdapter.getObjectCollectionForTable('binary_nodes');
+    // bufA and bufB both decode to U+FFFD as UTF-8 and mutually reference each other via SET_NULL
+    binaryRows.push(
+      { id: Buffer.from(bufRoot), parent_id: null, peer_id: null },
+      { id: Buffer.from(bufA), parent_id: Buffer.from(bufRoot), peer_id: Buffer.from(bufB) },
+      { id: Buffer.from(bufB), parent_id: Buffer.from(bufRoot), peer_id: Buffer.from(bufA) },
+    );
+
+    const deleteBinaryAsync = binaryAdapter.deleteAsync.bind(binaryAdapter);
+    jest.spyOn(binaryAdapter, 'deleteAsync').mockImplementation(async (qc, idField, id) => {
+      await deleteBinaryAsync(qc, idField, id);
+      for (const row of binaryRows) {
+        if (
+          (row['parent_id'] && SingleFieldValueHolder.areValuesEqual(row['parent_id'], id)) ||
+          (row['peer_id'] && SingleFieldValueHolder.areValuesEqual(row['peer_id'], id))
+        ) {
+          throw new Error(`binary_nodes FK violated after deleting ${id.toString('hex')}`);
+        }
+      }
+    });
+    const updateBinarySpy = jest.spyOn(binaryAdapter, 'updateAsync');
+
+    const binaryVC = new TestViewerContext(binaryProvider);
+    const rootBinary = await BinaryNodeEntity.loader(binaryVC).loadByIDAsync(bufRoot);
+
+    // Denying bufB must not be bypassed by bufA having the same UTF-8 stringification
+    await expect(canViewerDeleteAsync(BinaryNodeEntity, rootBinary)).resolves.toBe(false);
+    await expect(BinaryNodeEntity.deleter(rootBinary).deleteAsync()).rejects.toThrow(
+      EntityNotAuthorizedError,
+    );
+    expect(binaryRows).toHaveLength(3);
+    expect(updateBinarySpy).not.toHaveBeenCalled();
+
+    denyBinaryID = null;
+    await expect(canViewerDeleteAsync(BinaryNodeEntity, rootBinary)).resolves.toBe(true);
+    await BinaryNodeEntity.deleter(rootBinary).deleteAsync();
+    expect(binaryRows).toEqual([]);
+    expect(deletedBinaryIDs.map((id) => id.toString('hex')).toSorted()).toEqual(['7f', '80', '81']);
+    // Exactly one peer column is cleared to break the mutual SET_NULL cycle without running update triggers
+    expect(updateBinarySpy).toHaveBeenCalledTimes(1);
+    expect(updateTriggerCalls).toBe(0);
+  });
+
+  it('distinguishes sub-second and cross-realm Date IDs during cascade deletion and preflight', async () => {
+    interface DateNodeFields {
+      id: Date;
+      parent_id: Date | null;
+    }
+    const dateRoot = new Date('2025-01-01T00:00:00.000Z');
+    const dateA = new Date('2025-01-01T00:00:00.001Z');
+    const dateB = new Date('2025-01-01T00:00:00.002Z');
+    let denyDateMs: number | null = dateB.getTime();
+    const deletedDateMs: number[] = [];
+
+    class DateDenyRule extends PrivacyPolicyRule<
+      DateNodeFields,
+      'id',
+      TestViewerContext,
+      DateNodeEntity
+    > {
+      async evaluateAsync(
+        _vc: TestViewerContext,
+        _qc: any,
+        _ctx: any,
+        entity: DateNodeEntity,
+      ): Promise<RuleEvaluationResult> {
+        return denyDateMs !== null && Date.prototype.getTime.call(entity.getID()) === denyDateMs
+          ? RuleEvaluationResult.DENY
+          : RuleEvaluationResult.ALLOW;
+      }
+    }
+    class DatePolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new DateDenyRule()];
+    }
+    class DateNodeEntity extends Entity<DateNodeFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        DateNodeFields,
+        'id',
+        TestViewerContext,
+        DateNodeEntity,
+        DatePolicy
+      > {
+        return {
+          entityClass: DateNodeEntity,
+          entityConfiguration: dateConfig,
+          privacyPolicyClass: DatePolicy,
+          mutationTriggers: {
+            afterDelete: [
+              createTestMutationTrigger(async (_vc, _qc, entity) => {
+                deletedDateMs.push(Date.prototype.getTime.call(entity.getID()));
+              }),
+            ],
+          },
+        };
+      }
+    }
+    const dateConfig: EntityConfiguration<DateNodeFields, 'id'> = new EntityConfiguration<
+      DateNodeFields,
+      'id'
+    >({
+      idField: 'id',
+      tableName: 'date_nodes',
+      inboundEdges: [DateNodeEntity],
+      schema: {
+        id: new DateField({ columnName: 'id', cache: true }),
+        parent_id: new DateField({
+          columnName: 'parent_id',
+          association: {
+            associatedEntityClass: DateNodeEntity,
+            edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+          },
+        }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+
+    const dateProvider = createUnitTestEntityCompanionProvider();
+    const dateRows = (
+      dateProvider.getCompanionForEntity(DateNodeEntity).tableDataCoordinator
+        .databaseAdapter as StubDatabaseAdapter<DateNodeFields, 'id'>
+    ).getObjectCollectionForTable('date_nodes');
+    dateRows.push(
+      { id: new Date(dateRoot), parent_id: null },
+      { id: new Date(dateA), parent_id: new Date(dateRoot) },
+      { id: new Date(dateB), parent_id: new Date(dateRoot) },
+    );
+    const dateVC = new TestViewerContext(dateProvider);
+    const rootDateEntity = await DateNodeEntity.loader(dateVC).loadByIDAsync(dateRoot);
+
+    await expect(canViewerDeleteAsync(DateNodeEntity, rootDateEntity)).resolves.toBe(false);
+    await expect(DateNodeEntity.deleter(rootDateEntity).deleteAsync()).rejects.toThrow(
+      EntityNotAuthorizedError,
+    );
+    expect(dateRows).toHaveLength(3);
+
+    denyDateMs = null;
+    await expect(canViewerDeleteAsync(DateNodeEntity, rootDateEntity)).resolves.toBe(true);
+    await DateNodeEntity.deleter(rootDateEntity).deleteAsync();
+    expect(dateRows).toEqual([]);
+    expect(deletedDateMs.toSorted((a, b) => a - b)).toEqual([
+      dateRoot.getTime(),
+      dateA.getTime(),
+      dateB.getTime(),
+    ]);
+
+    // Cross-realm Date IDs read via a scalar lookup field deduplicate across reads
+    interface CrossRealmDateFields {
+      id: Date;
+      slug: string;
+      parent_slug: string | null;
+    }
+    let crossRealmAuthCount = 0;
+    class CrossRealmDateRule extends PrivacyPolicyRule<
+      CrossRealmDateFields,
+      'id',
+      TestViewerContext,
+      CrossRealmDateEntity
+    > {
+      async evaluateAsync(): Promise<RuleEvaluationResult> {
+        if (++crossRealmAuthCount > 1) {
+          throw new Error('duplicate delete authorization for cross-realm Date ID');
+        }
+        return RuleEvaluationResult.ALLOW;
+      }
+    }
+    class CrossRealmDatePolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new CrossRealmDateRule()];
+    }
+    class CrossRealmDateEntity extends Entity<CrossRealmDateFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        CrossRealmDateFields,
+        'id',
+        TestViewerContext,
+        CrossRealmDateEntity,
+        CrossRealmDatePolicy
+      > {
+        return {
+          entityClass: CrossRealmDateEntity,
+          entityConfiguration: crossRealmDateConfig,
+          privacyPolicyClass: CrossRealmDatePolicy,
+        };
+      }
+    }
+    const crossRealmDateConfig: EntityConfiguration<CrossRealmDateFields, 'id'> =
+      new EntityConfiguration<CrossRealmDateFields, 'id'>({
+        idField: 'id',
+        tableName: 'cross_realm_date_nodes',
+        inboundEdges: [CrossRealmDateEntity],
+        schema: {
+          id: new DateField({ columnName: 'id', cache: false }),
+          slug: new StringField({ columnName: 'slug', cache: true }),
+          parent_slug: new StringField({
+            columnName: 'parent_slug',
+            association: {
+              associatedEntityClass: CrossRealmDateEntity,
+              associatedEntityLookupByField: 'slug',
+              edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+              edgeDeletionAuthorizationInferenceBehavior:
+                EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL,
+            },
+          }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+    const crossRealmProvider = createUnitTestEntityCompanionProvider();
+    const crossRealmAdapter = crossRealmProvider.getCompanionForEntity(CrossRealmDateEntity)
+      .tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<CrossRealmDateFields, 'id'>;
+    crossRealmAdapter
+      .getObjectCollectionForTable('cross_realm_date_nodes')
+      .push({ id: new Date(dateA), slug: 'self', parent_slug: 'self' });
+    const origCrossRealmFetch =
+      crossRealmAdapter['fetchManyWhereInternalAsync'].bind(crossRealmAdapter);
+    jest
+      .spyOn(crossRealmAdapter as any, 'fetchManyWhereInternalAsync')
+      .mockImplementation(async (...args: any[]) => {
+        const fetched = await (origCrossRealmFetch as (...a: any[]) => Promise<any[]>)(...args);
+        return fetched.map((row) => ({
+          ...row,
+          id: vm.runInNewContext(`new Date(${Date.prototype.getTime.call(row.id)})`),
+        }));
+      });
+    const crossRealmVC = new TestViewerContext(crossRealmProvider);
+    const selfCrossRealm = await CrossRealmDateEntity.loader(crossRealmVC).loadByFieldEqualingAsync(
+      'slug',
+      'self',
+    );
+    await expect(canViewerDeleteAsync(CrossRealmDateEntity, selfCrossRealm!)).resolves.toBe(true);
+    expect(crossRealmAuthCount).toBe(1);
+  });
+
+  it('terminates self-referencing cycles and visits distinct rows when a JSONObjectField ID returns fresh objects per read', async () => {
+    interface JSONNodeFields {
+      id: { n: number };
+      slug: string;
+      parent_slug: string | null;
+    }
+    const authCountsByN = new Map<number, number>();
+    const afterDeleteByN: number[] = [];
+
+    class BoundedJSONDeleteRule extends PrivacyPolicyRule<
+      JSONNodeFields,
+      'id',
+      TestViewerContext,
+      JSONNodeEntity
+    > {
+      async evaluateAsync(
+        _vc: TestViewerContext,
+        _qc: any,
+        _ctx: any,
+        entity: JSONNodeEntity,
+      ): Promise<RuleEvaluationResult> {
+        const n = entity.getID().n;
+        const count = (authCountsByN.get(n) ?? 0) + 1;
+        authCountsByN.set(n, count);
+        if (count > 1) {
+          throw new Error(`duplicate delete authorization for JSON ID { n: ${n} }`);
+        }
+        return RuleEvaluationResult.ALLOW;
+      }
+    }
+    class JSONPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new BoundedJSONDeleteRule()];
+    }
+    class JSONNodeEntity extends Entity<JSONNodeFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        JSONNodeFields,
+        'id',
+        TestViewerContext,
+        JSONNodeEntity,
+        JSONPolicy
+      > {
+        return {
+          entityClass: JSONNodeEntity,
+          entityConfiguration: jsonConfig,
+          privacyPolicyClass: JSONPolicy,
+          mutationTriggers: {
+            afterDelete: [
+              createTestMutationTrigger(async (_vc, _qc, entity) => {
+                afterDeleteByN.push((entity.getID() as { n: number }).n);
+              }),
+            ],
+          },
+        };
+      }
+    }
+    const jsonConfig: EntityConfiguration<JSONNodeFields, 'id'> = new EntityConfiguration<
+      JSONNodeFields,
+      'id'
+    >({
+      idField: 'id',
+      tableName: 'json_nodes',
+      inboundEdges: [JSONNodeEntity],
+      schema: {
+        id: new JSONObjectField({ columnName: 'id', cache: false }),
+        slug: new StringField({ columnName: 'slug', cache: true }),
+        parent_slug: new StringField({
+          columnName: 'parent_slug',
+          association: {
+            associatedEntityClass: JSONNodeEntity,
+            associatedEntityLookupByField: 'slug',
+            edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+            edgeDeletionAuthorizationInferenceBehavior:
+              EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL,
+          },
+        }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+
+    const jsonProvider = createUnitTestEntityCompanionProvider();
+    const jsonAdapter = jsonProvider.getCompanionForEntity(JSONNodeEntity).tableDataCoordinator
+      .databaseAdapter as StubDatabaseAdapter<JSONNodeFields, 'id'>;
+    const jsonRows = jsonAdapter.getObjectCollectionForTable('json_nodes');
+    // Row 1 self-references via parent_slug = 'a'; row 2 is a distinct JSON ID referencing 'a'
+    jsonRows.push(
+      { id: { n: 1 }, slug: 'a', parent_slug: 'a' },
+      { id: { n: 2 }, slug: 'b', parent_slug: 'a' },
+    );
+
+    // Clone the JSON ID on every database read to match drivers that parse jsonb anew per query
+    const origFetchMany = jsonAdapter['fetchManyWhereInternalAsync'].bind(jsonAdapter);
+    jest
+      .spyOn(jsonAdapter as any, 'fetchManyWhereInternalAsync')
+      .mockImplementation(async (...args: any[]) => {
+        const fetched = await (origFetchMany as (...a: any[]) => Promise<any[]>)(...args);
+        return fetched.map((row) => ({ ...row, id: { ...row.id } }));
+      });
+    jest.spyOn(jsonAdapter, 'deleteAsync').mockImplementation(async (_qc, _idField, id) => {
+      const idx = jsonRows.findIndex((row) => (row['id'] as { n: number }).n === id.n);
+      if (idx >= 0) {
+        jsonRows.splice(idx, 1);
+      }
+    });
+
+    const jsonVC = new TestViewerContext(jsonProvider);
+    const rootJSON = await JSONNodeEntity.loader(jsonVC).loadByFieldEqualingAsync('slug', 'a');
+
+    // Preflight with ONE_IMPLIES_ALL fetches row 1 fresh every time and must terminate after 1 visit
+    authCountsByN.clear();
+    await expect(canViewerDeleteAsync(JSONNodeEntity, rootJSON!)).resolves.toBe(true);
+    expect(authCountsByN.get(1)).toBe(1);
+
+    // Cascade delete must authorize and execute row 1 once AND also delete distinct row 2
+    authCountsByN.clear();
+    await JSONNodeEntity.deleter(rootJSON!).deleteAsync();
+    expect(jsonRows).toEqual([]);
+    expect(authCountsByN.get(1)).toBe(1);
+    expect(authCountsByN.get(2)).toBe(1);
+    expect(afterDeleteByN.toSorted((a, b) => a - b)).toEqual([1, 2]);
+  });
+
+  it('ignores entity toString() overrides during cascade deletion and preflight', async () => {
+    interface CustomToStringFields {
+      id: string;
+      parent_id: string | null;
+    }
+    let denyCustomID: string | null = 'child-b';
+    class CustomToStringDenyRule extends PrivacyPolicyRule<
+      CustomToStringFields,
+      'id',
+      TestViewerContext,
+      CustomToStringEntity
+    > {
+      async evaluateAsync(
+        _vc: TestViewerContext,
+        _qc: any,
+        _ctx: any,
+        entity: CustomToStringEntity,
+      ): Promise<RuleEvaluationResult> {
+        return entity.getID() === denyCustomID
+          ? RuleEvaluationResult.DENY
+          : RuleEvaluationResult.ALLOW;
+      }
+    }
+    class CustomToStringPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new CustomToStringDenyRule()];
+    }
+    class CustomToStringEntity extends Entity<CustomToStringFields, 'id', TestViewerContext> {
+      override toString(): string {
+        return 'same-string';
+      }
+
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        CustomToStringFields,
+        'id',
+        TestViewerContext,
+        CustomToStringEntity,
+        CustomToStringPolicy
+      > {
+        return {
+          entityClass: CustomToStringEntity,
+          entityConfiguration: customToStringConfig,
+          privacyPolicyClass: CustomToStringPolicy,
+        };
+      }
+    }
+    const customToStringConfig: EntityConfiguration<CustomToStringFields, 'id'> =
+      createTestEntityConfiguration<CustomToStringFields>(
+        'custom_to_string_nodes',
+        {
+          parent_id: createTestEdgeField(
+            'parent_id',
+            CustomToStringEntity,
+            EntityEdgeDeletionBehavior.CASCADE_DELETE,
+          ),
+        },
+        [CustomToStringEntity],
+      );
+
+    const customProvider = createUnitTestEntityCompanionProvider();
+    const customRows = (
+      customProvider.getCompanionForEntity(CustomToStringEntity).tableDataCoordinator
+        .databaseAdapter as StubDatabaseAdapter<CustomToStringFields, 'id'>
+    ).getObjectCollectionForTable('custom_to_string_nodes');
+    customRows.push(
+      { id: 'root', parent_id: null },
+      { id: 'child-a', parent_id: 'root' },
+      { id: 'child-b', parent_id: 'root' },
+    );
+    const customVC = new TestViewerContext(customProvider);
+    const rootCustom = await CustomToStringEntity.loader(customVC).loadByIDAsync('root');
+
+    await expect(canViewerDeleteAsync(CustomToStringEntity, rootCustom)).resolves.toBe(false);
+    await expect(CustomToStringEntity.deleter(rootCustom).deleteAsync()).rejects.toThrow(
+      EntityNotAuthorizedError,
+    );
+    denyCustomID = null;
+    await expect(canViewerDeleteAsync(CustomToStringEntity, rootCustom)).resolves.toBe(true);
+    await CustomToStringEntity.deleter(rootCustom).deleteAsync();
+    expect(customRows).toEqual([]);
+  });
+
+  it('distinguishes distinct entity classes sharing constructor.name and ID during cascade deletion and preflight', async () => {
+    interface SameNameParentFields {
+      id: string;
+    }
+    interface SameNameChildFields {
+      id: string;
+      parent_id: string | null;
+    }
+    let denySameNameChild = true;
+    class SameNameChildDenyRule extends PrivacyPolicyRule<
+      SameNameChildFields,
+      'id',
+      TestViewerContext,
+      any
+    > {
+      async evaluateAsync(): Promise<RuleEvaluationResult> {
+        return denySameNameChild ? RuleEvaluationResult.DENY : RuleEvaluationResult.ALLOW;
+      }
+    }
+    class SameNameChildPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new SameNameChildDenyRule()];
+    }
+    const SameNameParent = defineTestEntityClass<SameNameParentFields>(
+      'SameNameEntity',
+      () => sameNameParentConfig,
+    );
+    const SameNameChild = defineTestEntityClass<SameNameChildFields>(
+      'SameNameEntity',
+      () => sameNameChildConfig,
+      { privacyPolicyClass: SameNameChildPolicy },
+    );
+    const sameNameParentConfig: EntityConfiguration<SameNameParentFields, 'id'> =
+      createTestEntityConfiguration<SameNameParentFields>('same_name_parents', {}, [SameNameChild]);
+    const sameNameChildConfig: EntityConfiguration<SameNameChildFields, 'id'> =
+      createTestEntityConfiguration<SameNameChildFields>('same_name_children', {
+        parent_id: createTestEdgeField(
+          'parent_id',
+          SameNameParent,
+          EntityEdgeDeletionBehavior.CASCADE_DELETE,
+        ),
+      });
+
+    const sameNameProvider = createUnitTestEntityCompanionProvider();
+    const sameNameVC = new TestViewerContext(sameNameProvider);
+    const parentRow = await SameNameParent.creator(sameNameVC).setField('id', '1').createAsync();
+    const childRow = await SameNameChild.creator(sameNameVC)
+      .setField('id', '1')
+      .setField('parent_id', '1')
+      .createAsync();
+    expect(parentRow.getUniqueIdentifier()).toBe(childRow.getUniqueIdentifier());
+
+    await expect(canViewerDeleteAsync(SameNameParent, parentRow)).resolves.toBe(false);
+    await expect(SameNameParent.deleter(parentRow).deleteAsync()).rejects.toThrow(
+      EntityNotAuthorizedError,
+    );
+    denySameNameChild = false;
+    await expect(canViewerDeleteAsync(SameNameParent, parentRow)).resolves.toBe(true);
+    await SameNameParent.deleter(parentRow).deleteAsync();
+    await expect(SameNameParent.loader(sameNameVC).loadByIDNullableAsync('1')).resolves.toBeNull();
+    await expect(SameNameChild.loader(sameNameVC).loadByIDNullableAsync('1')).resolves.toBeNull();
+  });
+
+  it('rejects unsupported custom object IDs (lossy toJSON or fresh opaque wrappers) before traversal or writes', async () => {
+    class RedactedCustomID {
+      constructor(public readonly key: string) {}
+      toString(): string {
+        return this.key;
+      }
+      toPostgres(): string {
+        return this.key;
+      }
+      toJSON(): string {
+        return 'redacted';
+      }
+    }
+    class OpaqueCustomID {
+      constructor(public readonly key: string) {}
+      toString(): string {
+        return this.key;
+      }
+      toPostgres(): string {
+        return this.key;
+      }
+    }
+    class CustomWrapperIDField<
+      T,
+      TRequireExplicitCache extends boolean,
+    > extends EntityFieldDefinition<T, TRequireExplicitCache> {
+      protected validateInputValueInternal(value: T): boolean {
+        return typeof value === 'object' && value !== null;
+      }
+    }
+
+    // 1. Lossy toJSON() wrapper on children (both sibling orders) must throw before any writes
+    interface ParentFields {
+      id: string;
+    }
+    interface RedactedChildFields {
+      id: RedactedCustomID;
+      parent_id: string | null;
+    }
+    class DenyKeyBRule extends PrivacyPolicyRule<
+      RedactedChildFields,
+      'id',
+      TestViewerContext,
+      RedactedChildEntity
+    > {
+      async evaluateAsync(
+        _vc: TestViewerContext,
+        _qc: any,
+        _ctx: any,
+        entity: RedactedChildEntity,
+      ): Promise<RuleEvaluationResult> {
+        return entity.getID().key === 'b' ? RuleEvaluationResult.DENY : RuleEvaluationResult.ALLOW;
+      }
+    }
+    class RedactedChildPolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new DenyKeyBRule()];
+    }
+    const CustomParent = defineTestEntityClass<ParentFields>(
+      'CustomIDParentEntity',
+      () => customParentConfig,
+    );
+    class RedactedChildEntity extends Entity<RedactedChildFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        RedactedChildFields,
+        'id',
+        TestViewerContext,
+        RedactedChildEntity,
+        RedactedChildPolicy
+      > {
+        return {
+          entityClass: RedactedChildEntity,
+          entityConfiguration: redactedChildConfig,
+          privacyPolicyClass: RedactedChildPolicy,
+        };
+      }
+    }
+    const customParentConfig: EntityConfiguration<ParentFields, 'id'> =
+      createTestEntityConfiguration<ParentFields>('custom_id_parents', {}, [RedactedChildEntity]);
+    const redactedChildConfig: EntityConfiguration<RedactedChildFields, 'id'> =
+      new EntityConfiguration<RedactedChildFields, 'id'>({
+        idField: 'id',
+        tableName: 'redacted_custom_children',
+        schema: {
+          id: new CustomWrapperIDField<RedactedCustomID, true>({ columnName: 'id', cache: false }),
+          parent_id: new StringField({
+            columnName: 'parent_id',
+            association: {
+              associatedEntityClass: CustomParent,
+              edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY,
+              edgeDeletionAuthorizationInferenceBehavior:
+                EntityEdgeDeletionAuthorizationInferenceBehavior.NONE,
+            },
+          }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+
+    const makeNonEnumerableCustomID = (key: string): RedactedCustomID =>
+      Object.defineProperties(
+        {},
+        {
+          key: { value: key },
+          toString: { value: () => key },
+          toPostgres: { value: () => key },
+          toJSON: { value: () => 'redacted' },
+        },
+      ) as RedactedCustomID;
+
+    for (const [makeChildID, expectedType] of [
+      [(key: string) => new RedactedCustomID(key), 'RedactedCustomID'],
+      [makeNonEnumerableCustomID, 'Object'],
+    ] as const) {
+      for (const childKeys of [
+        ['a', 'b'],
+        ['b', 'a'],
+      ] as const) {
+        const provider = createUnitTestEntityCompanionProvider();
+        const parentAdapter = provider.getCompanionForEntity(CustomParent).tableDataCoordinator
+          .databaseAdapter as StubDatabaseAdapter<ParentFields, 'id'>;
+        const parentDeleteSpy = jest.spyOn(parentAdapter, 'deleteAsync');
+        const childRows = (
+          provider.getCompanionForEntity(RedactedChildEntity).tableDataCoordinator
+            .databaseAdapter as StubDatabaseAdapter<RedactedChildFields, 'id'>
+        ).getObjectCollectionForTable('redacted_custom_children');
+
+        const vc = new TestViewerContext(provider);
+        const parent = await CustomParent.creator(vc).setField('id', 'p1').createAsync();
+        for (const key of childKeys) {
+          childRows.push({ id: makeChildID(key), parent_id: 'p1' });
+        }
+
+        await expect(canViewerDeleteAsync(CustomParent, parent)).rejects.toThrow(
+          `Unsupported entity ID value of type ${expectedType} during cascade deletion`,
+        );
+        await expect(CustomParent.deleter(parent).deleteAsync()).rejects.toThrow(
+          `Unsupported entity ID value of type ${expectedType} during cascade deletion`,
+        );
+        expect(parentDeleteSpy).not.toHaveBeenCalled();
+      }
+    }
+
+    // 2. Fresh opaque wrapper without toJSON() on a self-referencing ONE_IMPLIES_ALL cycle
+    // must fail immediately instead of looping infinitely
+    interface OpaqueNodeFields {
+      id: OpaqueCustomID;
+      slug: string;
+      parent_slug: string | null;
+    }
+    let opaqueAuthCalls = 0;
+    class BoundedOpaqueRule extends PrivacyPolicyRule<
+      OpaqueNodeFields,
+      'id',
+      TestViewerContext,
+      OpaqueNodeEntity
+    > {
+      async evaluateAsync(): Promise<RuleEvaluationResult> {
+        opaqueAuthCalls++;
+        throw new Error('unexpected delete authorization for opaque wrapper ID');
+      }
+    }
+    class OpaqueNodePolicy extends AllowAllTestPrivacyPolicy {
+      protected override readonly deleteRules = [new BoundedOpaqueRule()];
+    }
+    class OpaqueNodeEntity extends Entity<OpaqueNodeFields, 'id', TestViewerContext> {
+      static defineCompanionDefinition(): EntityCompanionDefinition<
+        OpaqueNodeFields,
+        'id',
+        TestViewerContext,
+        OpaqueNodeEntity,
+        OpaqueNodePolicy
+      > {
+        return {
+          entityClass: OpaqueNodeEntity,
+          entityConfiguration: opaqueNodeConfig,
+          privacyPolicyClass: OpaqueNodePolicy,
+        };
+      }
+    }
+    const opaqueNodeConfig: EntityConfiguration<OpaqueNodeFields, 'id'> = new EntityConfiguration<
+      OpaqueNodeFields,
+      'id'
+    >({
+      idField: 'id',
+      tableName: 'opaque_custom_nodes',
+      inboundEdges: [OpaqueNodeEntity],
+      schema: {
+        id: new CustomWrapperIDField<OpaqueCustomID, true>({ columnName: 'id', cache: false }),
+        slug: new StringField({ columnName: 'slug', cache: true }),
+        parent_slug: new StringField({
+          columnName: 'parent_slug',
+          association: {
+            associatedEntityClass: OpaqueNodeEntity,
+            associatedEntityLookupByField: 'slug',
+            edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+            edgeDeletionAuthorizationInferenceBehavior:
+              EntityEdgeDeletionAuthorizationInferenceBehavior.ONE_IMPLIES_ALL,
+          },
+        }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+
+    const opaqueProvider = createUnitTestEntityCompanionProvider();
+    const opaqueAdapter = opaqueProvider.getCompanionForEntity(OpaqueNodeEntity)
+      .tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<OpaqueNodeFields, 'id'>;
+    opaqueAdapter
+      .getObjectCollectionForTable('opaque_custom_nodes')
+      .push({ id: new OpaqueCustomID('a'), slug: 'a', parent_slug: 'a' });
+    const origOpaqueFetch = opaqueAdapter['fetchManyWhereInternalAsync'].bind(opaqueAdapter);
+    jest
+      .spyOn(opaqueAdapter as any, 'fetchManyWhereInternalAsync')
+      .mockImplementation(async (...args: any[]) => {
+        const fetched = await (origOpaqueFetch as (...a: any[]) => Promise<any[]>)(...args);
+        return fetched.map((row) => ({ ...row, id: new OpaqueCustomID(row.id.key) }));
+      });
+    const opaqueDeleteSpy = jest.spyOn(opaqueAdapter, 'deleteAsync');
+
+    const opaqueVC = new TestViewerContext(opaqueProvider);
+    const opaqueNode = await OpaqueNodeEntity.loader(opaqueVC).loadByFieldEqualingAsync(
+      'slug',
+      'a',
+    );
+    await expect(canViewerDeleteAsync(OpaqueNodeEntity, opaqueNode!)).rejects.toThrow(
+      'Unsupported entity ID value of type OpaqueCustomID during cascade deletion',
+    );
+    await expect(OpaqueNodeEntity.deleter(opaqueNode!).deleteAsync()).rejects.toThrow(
+      'Unsupported entity ID value of type OpaqueCustomID during cascade deletion',
+    );
+    expect(opaqueAuthCalls).toBe(0);
+    expect(opaqueDeleteSpy).not.toHaveBeenCalled();
   });
 });

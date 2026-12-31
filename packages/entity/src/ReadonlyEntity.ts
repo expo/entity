@@ -1,4 +1,5 @@
 import invariant from 'invariant';
+import { types } from 'node:util';
 
 import type { AuthorizationResultBasedEntityAssociationLoader } from './AuthorizationResultBasedEntityAssociationLoader.ts';
 import type { AuthorizationResultBasedEntityLoader } from './AuthorizationResultBasedEntityLoader.ts';
@@ -11,6 +12,10 @@ import { EntityLoader } from './EntityLoader.ts';
 import type { EntityPrivacyPolicy } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext } from './EntityQueryContext.ts';
 import type { ViewerContext } from './ViewerContext.ts';
+import {
+  canonicalizePlainJSONValue,
+  UNSUPPORTED_PLAIN_JSON_VALUE,
+} from './internal/EntityEdgeUtils.ts';
 
 /**
  * A readonly entity exposes only the read functionality of an Entity. Used as the base
@@ -68,8 +73,18 @@ export abstract class ReadonlyEntity<
     return `${this.constructor.name}[${this.getID()}]`;
   }
 
+  /**
+   * Returns a string identifier combining this entity's class name and ID, independent of
+   * `toString()` overrides. Encodes `Date` IDs with millisecond precision (`Class:Date[ms]`),
+   * `Buffer` and `Uint8Array` IDs as base64 (`Class:Buffer[b64]` / `Class:Uint8Array[b64]`), and
+   * pure JSON objects and arrays as canonical JSON (`Class:JSON[...]`) so those built-in
+   * non-primitive ID types do not collide with each other or with literal string IDs. Primitive
+   * IDs and custom class instances format as `Class[${String(id)}]`; distinct classes sharing the
+   * same `constructor.name` or custom objects with colliding `toString()` output can still produce
+   * the same public identifier.
+   */
   getUniqueIdentifier(): string {
-    return this.toString();
+    return formatUniqueIdentifier(this.constructor.name, this.getID());
   }
 
   /**
@@ -263,4 +278,26 @@ export abstract class ReadonlyEntity<
       .getLoaderFactory()
       .invalidationUtils();
   }
+}
+
+function formatUniqueIdentifier(className: string, id: unknown): string {
+  if (typeof id === 'object' && id !== null) {
+    if (types.isDate(id)) {
+      return `${className}:Date[${Date.prototype.getTime.call(id)}]`;
+    }
+    if (Buffer.isBuffer(id)) {
+      return `${className}:Buffer[${id.toString('base64')}]`;
+    }
+    if (types.isUint8Array(id)) {
+      return `${className}:Uint8Array[${Buffer.from(id.buffer, id.byteOffset, id.byteLength).toString('base64')}]`;
+    }
+    const canonicalJSON = canonicalizePlainJSONValue(id, new Set());
+    if (canonicalJSON !== UNSUPPORTED_PLAIN_JSON_VALUE) {
+      return `${className}:JSON[${JSON.stringify(canonicalJSON)}]`;
+    }
+    if (Object.getPrototypeOf(id) === null) {
+      return `${className}[${Object.prototype.toString.call(id)}]`;
+    }
+  }
+  return `${className}[${String(id)}]`;
 }

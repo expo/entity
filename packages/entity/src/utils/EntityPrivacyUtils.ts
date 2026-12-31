@@ -1,7 +1,7 @@
 import type { Result } from '@expo/results';
 import { asyncResult } from '@expo/results';
 
-import type { Entity, IEntityClass } from '../Entity.ts';
+import type { AnyEntityClass, Entity, IEntityClass } from '../Entity.ts';
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import {
   EntityEdgeDeletionAuthorizationInferenceBehavior,
@@ -16,8 +16,8 @@ import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
 import { failedResults, partitionArray } from '../entityUtils.ts';
 import { EntityNotAuthorizedError } from '../errors/EntityNotAuthorizedError.ts';
-import { getInboundEdges } from '../internal/EntityEdgeUtils.ts';
-import { SingleFieldValueHolder } from '../internal/SingleFieldHolder.ts';
+import type { SerializedCascadeEntityID } from '../internal/EntityEdgeUtils.ts';
+import { getInboundEdges, serializeEntityIDForCascade } from '../internal/EntityEdgeUtils.ts';
 import { computeIfAbsent } from './collections/maps.ts';
 
 export type EntityPrivacyEvaluationResultSuccess = {
@@ -281,15 +281,18 @@ export async function getCanViewerDeleteResultAsync<
     .getQueryContextProvider()
     .getQueryContext(),
 ): Promise<EntityPrivacyEvaluationResult> {
-  const processedEntityIdentifiers = new Set<string>();
-  const deletedRowsByConfiguration = new Map<EntityConfiguration<any, any>, Set<unknown>>();
+  const processedEntityIDsByClass = new Map<AnyEntityClass, Set<SerializedCascadeEntityID>>();
+  const deletedRowsByConfiguration = new Map<
+    EntityConfiguration<any, any>,
+    Set<SerializedCascadeEntityID>
+  >();
   const nullificationChecks: NullificationCheck[] = [];
   const deleteEvaluationResult = await canViewerDeleteInternalAsync(
     entityClass,
     sourceEntity,
     { previousValue: null, cascadingDeleteCause: null },
     queryContext,
-    processedEntityIdentifiers,
+    processedEntityIDsByClass,
     deletedRowsByConfiguration,
     nullificationChecks,
   );
@@ -314,7 +317,7 @@ export async function getCanViewerDeleteResultAsync<
 interface NullificationCheck {
   readonly entityConfiguration: EntityConfiguration<any, any>;
 
-  readonly serializedID: unknown;
+  readonly serializedID: SerializedCascadeEntityID;
 
   /**
    * Whether the entity stands in for every entity at the end of a ONE_IMPLIES_ALL edge.
@@ -359,16 +362,22 @@ async function canViewerDeleteInternalAsync<
     TSelectedFields
   >,
   queryContext: EntityQueryContext,
-  processedEntityIdentifiers: Set<string>,
-  deletedRowsByConfiguration: Map<EntityConfiguration<any, any>, Set<unknown>>,
+  processedEntityIDsByClass: Map<AnyEntityClass, Set<SerializedCascadeEntityID>>,
+  deletedRowsByConfiguration: Map<EntityConfiguration<any, any>, Set<SerializedCascadeEntityID>>,
   nullificationChecks: NullificationCheck[],
 ): Promise<EntityPrivacyEvaluationResult> {
-  // prevent infinite reference cycles by short-circuiting on entities already being checked
+  // Prevent infinite reference cycles by short-circuiting on entities already being checked
   // higher up in the recursion; their authorization is determined by the in-progress check
-  if (processedEntityIdentifiers.has(sourceEntity.getUniqueIdentifier())) {
+  const serializedID = serializeEntityIDForCascade(sourceEntity.getID());
+  const processedEntityIDs = computeIfAbsent(
+    processedEntityIDsByClass,
+    entityClass,
+    () => new Set(),
+  );
+  if (processedEntityIDs.has(serializedID)) {
     return { allowed: true };
   }
-  processedEntityIdentifiers.add(sourceEntity.getUniqueIdentifier());
+  processedEntityIDs.add(serializedID);
 
   const viewerContext = sourceEntity.getViewerContext();
   const viewerScopedCompanion = sourceEntity
@@ -377,7 +386,7 @@ async function canViewerDeleteInternalAsync<
   const sourceEntityConfiguration =
     viewerScopedCompanion.entityCompanion.entityCompanionDefinition.entityConfiguration;
   computeIfAbsent(deletedRowsByConfiguration, sourceEntityConfiguration, () => new Set()).add(
-    SingleFieldValueHolder.serializeValue(sourceEntity.getID()),
+    serializedID,
   );
 
   const privacyPolicy = viewerScopedCompanion.entityCompanion.privacyPolicy;
@@ -468,7 +477,7 @@ async function canViewerDeleteInternalAsync<
               entity,
               { previousValue: null, cascadingDeleteCause: newCascadingDeleteCause },
               queryContext,
-              processedEntityIdentifiers,
+              processedEntityIDsByClass,
               deletedRowsByConfiguration,
               nullificationChecks,
             ),
@@ -492,7 +501,7 @@ async function canViewerDeleteInternalAsync<
         for (const entity of entitiesForInboundEdge) {
           nullificationChecks.push({
             entityConfiguration: edge.entityConfiguration,
-            serializedID: SingleFieldValueHolder.serializeValue(entity.getID()),
+            serializedID: serializeEntityIDForCascade(entity.getID()),
             isSample,
             evaluateAsync: async () =>
               await canViewerUpdateInternalAsync(

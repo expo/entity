@@ -2,7 +2,7 @@ import type { Result } from '@expo/results';
 import { asyncResult, enforceAsyncResult, result } from '@expo/results';
 import invariant from 'invariant';
 
-import type { Entity, IEntityClass } from './Entity.ts';
+import type { AnyEntityClass, Entity, IEntityClass } from './Entity.ts';
 import type { EntityCompanionProvider } from './EntityCompanionProvider.ts';
 import type { EntityConfiguration } from './EntityConfiguration.ts';
 import type { EntityDatabaseAdapter } from './EntityDatabaseAdapter.ts';
@@ -29,9 +29,8 @@ import type { EntityQueryContext, EntityTransactionalQueryContext } from './Enti
 import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
-import type { InboundEdge } from './internal/EntityEdgeUtils.ts';
-import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
-import { SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
+import type { InboundEdge, SerializedCascadeEntityID } from './internal/EntityEdgeUtils.ts';
+import { getInboundEdges, serializeEntityIDForCascade } from './internal/EntityEdgeUtils.ts';
 import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
@@ -831,6 +830,8 @@ export class AuthorizationResultBasedUpdateMutator<
 interface CascadeDeletion {
   readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
 
+  readonly serializedID: SerializedCascadeEntityID;
+
   readonly inboundReferences: InboundReference[];
 
   /**
@@ -846,19 +847,35 @@ interface CascadeDeletion {
   deletesDatabaseRow: boolean;
 }
 
+type CascadeDeletionLookup = ReadonlyMap<
+  AnyEntityClass,
+  ReadonlyMap<SerializedCascadeEntityID, CascadeDeletion>
+>;
+
+interface CascadeDeletionPlan {
+  readonly byClass: Map<AnyEntityClass, Map<SerializedCascadeEntityID, CascadeDeletion>>;
+  readonly deletions: CascadeDeletion[];
+}
+
 interface InboundReference {
   readonly edge: InboundEdge;
   readonly referencingEntity: Entity<any, any, any, any>;
-  readonly referencingEntityIdentifier: string;
+  readonly referencingSerializedID: SerializedCascadeEntityID;
 }
 
 interface DeletionOrderingNode {
-  readonly identifier: string;
   readonly deletion: CascadeDeletion;
   readonly index: number;
   lowLink: number;
   nextReferenceIndex: number;
   isOrdered: boolean;
+}
+
+function getPlannedDeletionForReference(
+  deletionsByClass: CascadeDeletionLookup,
+  reference: InboundReference,
+): CascadeDeletion | undefined {
+  return deletionsByClass.get(reference.edge.entityClass)?.get(reference.referencingSerializedID);
 }
 
 /**
@@ -886,51 +903,52 @@ const ORDERING_EDGE_FILTERS: readonly ((
  * edges, the entity that the cascade reaches first is deleted last.
  */
 function orderReferencingEntitiesFirst(
-  deletions: ReadonlyMap<string, CascadeDeletion>,
+  deletions: readonly CascadeDeletion[],
+  deletionsByClass: CascadeDeletionLookup,
   filterIndex: number = 0,
-): ReadonlyMap<string, CascadeDeletion> {
+  allowedDeletions?: ReadonlySet<CascadeDeletion>,
+): readonly CascadeDeletion[] {
   const includesEdge = ORDERING_EDGE_FILTERS[filterIndex];
   if (!includesEdge) {
     return deletions;
   }
-  const orderedDeletions = new Map<string, CascadeDeletion>();
-  let positions: Map<string, number> | undefined;
-  const nodes = new Map<string, DeletionOrderingNode>();
+  const orderedDeletions: CascadeDeletion[] = [];
+  let positions: Map<CascadeDeletion, number> | undefined;
+  const nodes = new Map<CascadeDeletion, DeletionOrderingNode>();
   const componentStack: DeletionOrderingNode[] = [];
   // Traverse with an explicit stack so that a long chain of references can't overflow the call stack
   const traversalStack: DeletionOrderingNode[] = [];
-  const enter = (identifier: string, deletion: CascadeDeletion): void => {
+  const enter = (deletion: CascadeDeletion): void => {
     const index = nodes.size;
     const node: DeletionOrderingNode = {
-      identifier,
       deletion,
       index,
       lowLink: index,
       nextReferenceIndex: 0,
       isOrdered: false,
     };
-    nodes.set(identifier, node);
+    nodes.set(deletion, node);
     componentStack.push(node);
     traversalStack.push(node);
   };
 
-  for (const [firstIdentifier, firstDeletion] of deletions) {
-    if (!nodes.has(firstIdentifier)) {
-      enter(firstIdentifier, firstDeletion);
+  for (const firstDeletion of deletions) {
+    if (!nodes.has(firstDeletion)) {
+      enter(firstDeletion);
     }
     while (traversalStack.length > 0) {
       const node = traversalStack[traversalStack.length - 1]!;
       const reference = node.deletion.inboundReferences[node.nextReferenceIndex++];
       if (reference) {
-        const identifier = reference.referencingEntityIdentifier;
-        const deletion = deletions.get(identifier);
+        const deletion = getPlannedDeletionForReference(deletionsByClass, reference);
         if (
           deletion &&
+          (!allowedDeletions || allowedDeletions.has(deletion)) &&
           includesEdge(reference.edge.association.edgeDeletionBehavior, node.deletion)
         ) {
-          const visitedNode = nodes.get(identifier);
+          const visitedNode = nodes.get(deletion);
           if (!visitedNode) {
-            enter(identifier, deletion);
+            enter(deletion);
           } else if (!visitedNode.isOrdered) {
             node.lowLink = Math.min(node.lowLink, visitedNode.index);
           }
@@ -946,25 +964,29 @@ function orderReferencingEntitiesFirst(
         if (componentStack[componentStack.length - 1] === node) {
           componentStack.pop();
           node.isOrdered = true;
-          orderedDeletions.set(node.identifier, node.deletion);
+          orderedDeletions.push(node.deletion);
         } else {
-          positions ??= new Map(Array.from(deletions.keys(), (identifier, i) => [identifier, i]));
+          positions ??= new Map(deletions.map((deletion, i) => [deletion, i]));
           const deletionPositions = positions;
           const component = componentStack
             .splice(componentStack.lastIndexOf(node))
             .sort(
-              (a, b) => deletionPositions.get(a.identifier)! - deletionPositions.get(b.identifier)!,
+              (a, b) => deletionPositions.get(a.deletion)! - deletionPositions.get(b.deletion)!,
             );
-          const members = new Map<string, CascadeDeletion>();
+          const memberDeletions: CascadeDeletion[] = [];
+          const memberSet = new Set<CascadeDeletion>();
           for (const member of component) {
             member.isOrdered = true;
-            members.set(member.identifier, member.deletion);
+            memberDeletions.push(member.deletion);
+            memberSet.add(member.deletion);
           }
-          for (const [identifier, deletion] of orderReferencingEntitiesFirst(
-            members,
+          for (const deletion of orderReferencingEntitiesFirst(
+            memberDeletions,
+            deletionsByClass,
             filterIndex + 1,
+            memberSet,
           )) {
-            orderedDeletions.set(identifier, deletion);
+            orderedDeletions.push(deletion);
           }
         }
       }
@@ -973,8 +995,8 @@ function orderReferencingEntitiesFirst(
   return orderedDeletions;
 }
 
-function hasSetNullReferences(deletions: ReadonlyMap<string, CascadeDeletion>): boolean {
-  for (const deletion of deletions.values()) {
+function hasSetNullReferences(deletions: readonly CascadeDeletion[]): boolean {
+  for (const deletion of deletions) {
     for (const reference of deletion.inboundReferences) {
       const { edgeDeletionBehavior } = reference.edge.association;
       if (
@@ -1104,7 +1126,10 @@ export class AuthorizationResultBasedDeleteMutator<
   private async deleteInternalAsync(
     queryContext: EntityTransactionalQueryContext,
   ): Promise<Result<void>> {
-    const plan = new Map<string, CascadeDeletion>();
+    const plan: CascadeDeletionPlan = {
+      byClass: new Map(),
+      deletions: [],
+    };
     const planResult = await this.planDeletionAsync(queryContext, plan, true);
     if (!planResult.ok) {
       return planResult;
@@ -1112,18 +1137,21 @@ export class AuthorizationResultBasedDeleteMutator<
 
     // Cascades reach the entity being deleted first, so reversing keeps it last if it is in a cycle
     const deletions =
-      plan.size > 1 ? orderReferencingEntitiesFirst(new Map([...plan].reverse())) : plan;
+      plan.deletions.length > 1
+        ? orderReferencingEntitiesFirst([...plan.deletions].reverse(), plan.byClass)
+        : plan.deletions;
 
     if (hasSetNullReferences(deletions)) {
-      await this.nullifyReferencesAsync(queryContext, deletions);
+      await this.nullifyReferencesAsync(queryContext, deletions, plan.byClass);
     }
 
-    const startedDeletions = new Map<string, Promise<void>>();
-    for (const [identifier, deletion] of deletions) {
+    const startedDeletions = new Map<CascadeDeletion, Promise<void>>();
+    for (const deletion of deletions) {
       // Wait only for deletions earlier in the order so that waits can't form a cycle
       let earlierDeletions: Promise<void>[] | undefined;
       for (const reference of deletion.inboundReferences) {
-        const earlier = startedDeletions.get(reference.referencingEntityIdentifier);
+        const referencingDeletion = getPlannedDeletionForReference(plan.byClass, reference);
+        const earlier = referencingDeletion ? startedDeletions.get(referencingDeletion) : undefined;
         if (earlier) {
           earlierDeletions ??= [];
           earlierDeletions.push(earlier);
@@ -1136,7 +1164,7 @@ export class AuthorizationResultBasedDeleteMutator<
           deletion.additionalFieldsToInvalidate,
         );
       startedDeletions.set(
-        identifier,
+        deletion,
         earlierDeletions ? Promise.all(earlierDeletions).then(runDeletion) : runDeletion(),
       );
     }
@@ -1151,23 +1179,28 @@ export class AuthorizationResultBasedDeleteMutator<
    */
   private async planDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
-    plan: Map<string, CascadeDeletion>,
+    plan: CascadeDeletionPlan,
     deletesDatabaseRow: boolean,
   ): Promise<Result<void>> {
-    const entityIdentifier = this.entity.getUniqueIdentifier();
-    const existingDeletion = plan.get(entityIdentifier);
+    const serializedID = serializeEntityIDForCascade(this.entity.getID());
+    const deletionsForClass = computeIfAbsent(plan.byClass, this.entityClass, () => new Map());
+    const existingDeletion = deletionsForClass.get(serializedID);
     if (existingDeletion) {
-      existingDeletion.deletesDatabaseRow ||= deletesDatabaseRow;
+      if (deletesDatabaseRow) {
+        existingDeletion.deletesDatabaseRow = true;
+      }
       existingDeletion.additionalFieldsToInvalidate.push(this.entity.getAllDatabaseFields());
       return result();
     }
     const deletion: CascadeDeletion = {
       mutator: this,
+      serializedID,
       inboundReferences: [],
       additionalFieldsToInvalidate: [],
       deletesDatabaseRow,
     };
-    plan.set(entityIdentifier, deletion);
+    deletionsForClass.set(serializedID, deletion);
+    plan.deletions.push(deletion);
 
     const authorizeDeleteResult = await asyncResult(
       this.privacyPolicy.authorizeDeleteAsync(
@@ -1214,7 +1247,7 @@ export class AuthorizationResultBasedDeleteMutator<
           deletion.inboundReferences.push({
             edge,
             referencingEntity,
-            referencingEntityIdentifier: referencingEntity.getUniqueIdentifier(),
+            referencingSerializedID: serializeEntityIDForCascade(referencingEntity.getID()),
           });
         }
 
@@ -1251,7 +1284,8 @@ export class AuthorizationResultBasedDeleteMutator<
    */
   private async nullifyReferencesAsync(
     queryContext: EntityTransactionalQueryContext,
-    deletions: ReadonlyMap<string, CascadeDeletion>,
+    deletions: readonly CascadeDeletion[],
+    deletionsByClass: CascadeDeletionLookup,
   ): Promise<void> {
     // Key deleted rows by the class definition's entity configuration and ID (matching
     // getInboundEdges and canViewerDeleteAsync) so polymorphic entity types and projections sharing
@@ -1259,15 +1293,14 @@ export class AuthorizationResultBasedDeleteMutator<
     // table stay separate
     const rowDeletions = new Map<
       EntityConfiguration<any, any>,
-      Map<unknown, { readonly identifier: string; readonly deletion: CascadeDeletion }[]>
+      Map<SerializedCascadeEntityID, CascadeDeletion[]>
     >();
-    for (const [identifier, deletion] of deletions) {
+    for (const deletion of deletions) {
       const { entityConfiguration } = this.companionProvider.getCompanionForEntity(
         deletion.mutator.entityClass,
       ).entityCompanionDefinition;
-      const serializedID = SingleFieldValueHolder.serializeValue(deletion.mutator.entity.getID());
       const deletionsByID = computeIfAbsent(rowDeletions, entityConfiguration, () => new Map());
-      computeIfAbsent(deletionsByID, serializedID, () => []).push({ identifier, deletion });
+      computeIfAbsent(deletionsByID, deletion.serializedID, () => []).push(deletion);
     }
 
     const pendingUpdates: {
@@ -1279,9 +1312,8 @@ export class AuthorizationResultBasedDeleteMutator<
       readonly reference: InboundReference;
       readonly skipDatabaseUpdate: boolean;
     }[] = [];
-    const precedingIdentifiers = new Set<string>();
-    for (const [identifier, deletion] of deletions) {
-      precedingIdentifiers.add(identifier);
+    const precedingDeletions = new Set<CascadeDeletion>();
+    for (const deletion of deletions) {
       for (const reference of deletion.inboundReferences) {
         const { edgeDeletionBehavior } = reference.edge.association;
         if (
@@ -1292,7 +1324,7 @@ export class AuthorizationResultBasedDeleteMutator<
         }
         const referencingRowDeletions = rowDeletions
           .get(reference.edge.entityConfiguration)
-          ?.get(SingleFieldValueHolder.serializeValue(reference.referencingEntity.getID()));
+          ?.get(reference.referencingSerializedID);
         if (!referencingRowDeletions) {
           pendingUpdates.push({
             updater: deletion.mutator.createNullificationUpdater(queryContext, reference),
@@ -1302,16 +1334,16 @@ export class AuthorizationResultBasedDeleteMutator<
         } else {
           // Classes that share a configuration share its table and caches, so any of the row's
           // deletions can clear the column and invalidate the copy loaded during planning
-          const { mutator, additionalFieldsToInvalidate } = referencingRowDeletions[0]!.deletion;
+          const { mutator, additionalFieldsToInvalidate } = referencingRowDeletions[0]!;
           additionalFieldsToInvalidate.push(reference.referencingEntity.getAllDatabaseFields());
+          const referencingDeletion = getPlannedDeletionForReference(deletionsByClass, reference);
           // The column needs no update if this deletion deletes the row itself or waits for the
           // deletion that does
           const isDeletedNoLaterThanReferenced = referencingRowDeletions.some(
-            ({ identifier: rowIdentifier, deletion: rowDeletion }) =>
+            (rowDeletion) =>
               rowDeletion.deletesDatabaseRow &&
               (rowDeletion === deletion ||
-                (rowIdentifier === reference.referencingEntityIdentifier &&
-                  precedingIdentifiers.has(rowIdentifier))),
+                (rowDeletion === referencingDeletion && precedingDeletions.has(rowDeletion))),
           );
           const skipDatabaseUpdate =
             edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY ||
@@ -1319,6 +1351,7 @@ export class AuthorizationResultBasedDeleteMutator<
           pendingDeletedRowClears.push({ mutator, reference, skipDatabaseUpdate });
         }
       }
+      precedingDeletions.add(deletion);
     }
 
     // Authorize every surviving SET_NULL update before running any triggers or writes

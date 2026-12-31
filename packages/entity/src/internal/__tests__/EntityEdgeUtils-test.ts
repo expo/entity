@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import vm from 'node:vm';
 
 import type { EntityConfiguration } from '../../EntityConfiguration.ts';
 import { EntityEdgeDeletionBehavior } from '../../EntityFieldDefinition.ts';
@@ -16,7 +17,7 @@ import {
   createTestEntityConfiguration,
   defineTestEntityClass,
 } from '../../utils/__testfixtures__/defineTestEntityClass.ts';
-import { getInboundEdges } from '../EntityEdgeUtils.ts';
+import { getInboundEdges, serializeEntityIDForCascade } from '../EntityEdgeUtils.ts';
 
 interface NodeFields {
   id: string;
@@ -148,5 +149,144 @@ describe(getInboundEdges, () => {
     await expect(canViewerDeleteAsync(NodeEntity, org)).resolves.toBe(true);
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows.map((row) => row['id'])).toEqual(['unrelated']);
+  });
+});
+
+describe(serializeEntityIDForCascade, () => {
+  it('serializes primitives, Dates, Buffers, Uint8Arrays, and pure JSON values without collisions', () => {
+    // Plain strings and primitives stay unallocated; NUL-prefixed strings stay disjoint from tags
+    expect(serializeEntityIDForCascade('plain')).toBe('plain');
+    expect(serializeEntityIDForCascade(42)).toBe(42);
+    expect(serializeEntityIDForCascade(42n)).toBe(42n);
+    expect(serializeEntityIDForCascade(true)).toBe(true);
+    expect(serializeEntityIDForCascade('\0D:0')).toBe('\0s:\0D:0');
+    expect(serializeEntityIDForCascade('\0B:gA==')).toBe('\0s:\0B:gA==');
+    expect(serializeEntityIDForCascade('\0J:{"a":1}')).toBe('\0s:\0J:{"a":1}');
+
+    // Cross-realm Dates, Buffers, and Uint8Arrays
+    const d1 = new Date('2025-01-01T00:00:00.001Z');
+    const d1CrossRealm = vm.runInNewContext('new Date("2025-01-01T00:00:00.001Z")');
+    const d2 = new Date('2025-01-01T00:00:00.002Z');
+    expect(serializeEntityIDForCascade(d1)).toBe(serializeEntityIDForCascade(d1CrossRealm));
+    expect(serializeEntityIDForCascade(d1)).not.toBe(serializeEntityIDForCascade(d2));
+
+    expect(serializeEntityIDForCascade(Buffer.from([0x80]))).toBe(
+      serializeEntityIDForCascade(Buffer.from([0x80])),
+    );
+    expect(serializeEntityIDForCascade(Buffer.from([0x80]))).not.toBe(
+      serializeEntityIDForCascade(Buffer.from([0x81])),
+    );
+    expect(serializeEntityIDForCascade(new Uint8Array([0x80]))).toBe(
+      serializeEntityIDForCascade(new Uint8Array([0x80])),
+    );
+    expect(serializeEntityIDForCascade(new Uint8Array([0x80]))).not.toBe(
+      serializeEntityIDForCascade(Buffer.from([0x80])),
+    );
+
+    // Pure JSON objects (including "__proto__" and literal "toJSON" data keys), null-prototype
+    // objects, cross-realm arrays, and shared DAG sub-objects
+    expect(serializeEntityIDForCascade({ b: 2, a: 1 })).toBe(
+      serializeEntityIDForCascade({ a: 1, b: 2 }),
+    );
+    expect(serializeEntityIDForCascade({ a: 1 })).not.toBe(serializeEntityIDForCascade({ a: 2 }));
+    expect(serializeEntityIDForCascade(Object.assign(Object.create(null), { a: 1 }))).toBe(
+      serializeEntityIDForCascade({ a: 1 }),
+    );
+    const protoAndToJSONKeyObj = JSON.parse('{"__proto__":1,"toJSON":"literal","a":2}');
+    expect(serializeEntityIDForCascade(protoAndToJSONKeyObj)).toBe(
+      '\0J:{"__proto__":1,"a":2,"toJSON":"literal"}',
+    );
+    const crossRealmArr = vm.runInNewContext('[1, "two"]');
+    expect(serializeEntityIDForCascade(crossRealmArr)).toBe('\0J:[1,"two"]');
+    const sharedLeaf = { x: null, ok: true, label: 'v' };
+    expect(serializeEntityIDForCascade([sharedLeaf, sharedLeaf])).toBe(
+      serializeEntityIDForCascade([
+        { label: 'v', ok: true, x: null },
+        { ok: true, label: 'v', x: null },
+      ]),
+    );
+  });
+
+  it('rejects custom classes, non-enumerable/accessor/symbol descriptors, array subclasses/extras, and non-JSON values', () => {
+    class CustomWrapper {
+      constructor(private readonly key: string) {}
+      toString(): string {
+        return this.key;
+      }
+      toJSON(): string {
+        return 'redacted';
+      }
+    }
+    class OpaqueWrapper {
+      readonly #secret: number;
+      constructor(secret: number) {
+        this.#secret = secret;
+      }
+      read(): number {
+        return this.#secret;
+      }
+    }
+    class SubArray extends Array {}
+    const AnonClass = ((): new () => object => class {})();
+    const opaque = new OpaqueWrapper(1);
+    expect(opaque.read()).toBe(1);
+
+    const cyclicObj: Record<string, unknown> = {};
+    cyclicObj['self'] = cyclicObj;
+    const sparseArr: unknown[] = [];
+    sparseArr[1] = 'x';
+    const sparseWithExtra: Record<string, unknown> = [] as unknown as Record<string, unknown>;
+    (sparseWithExtra as unknown as unknown[])[1] = 'x';
+    sparseWithExtra['extra'] = 1;
+    const arrWithExtra = Object.assign([1], { tag: 'x' });
+    const arrWithNonEnumElem = Object.defineProperty([1], 0, { value: 1, enumerable: false });
+    const arrWithGetterElem = Object.defineProperty([1], 0, {
+      get: () => 1,
+      enumerable: true,
+    });
+    const arrWithCustomProto = Object.setPrototypeOf([1], [2]);
+    const nullProtoNonJSON = Object.assign(Object.create(null), { a: NaN });
+    const nonEnumerableDescriptorID = Object.defineProperties(
+      {},
+      {
+        key: { value: 'a' },
+        toString: { value: () => 'a' },
+        toPostgres: { value: () => 'a' },
+        toJSON: { value: () => 'redacted' },
+      },
+    );
+    const getterRecord = {
+      get a(): number {
+        return 1;
+      },
+    };
+    const symbolRecord = { [Symbol('tag')]: 'a' };
+
+    for (const [unsupported, expectedType] of [
+      [new CustomWrapper('a'), 'CustomWrapper'],
+      [opaque, 'OpaqueWrapper'],
+      [new AnonClass(), '[object Object]'],
+      [SubArray.from([1, 2]), 'SubArray'],
+      [arrWithCustomProto, 'Array'],
+      [arrWithExtra, 'Array'],
+      [sparseWithExtra, 'Array'],
+      [arrWithNonEnumElem, 'Array'],
+      [arrWithGetterElem, 'Array'],
+      [nullProtoNonJSON, '[object Object]'],
+      [nonEnumerableDescriptorID, 'Object'],
+      [getterRecord, 'Object'],
+      [symbolRecord, 'Object'],
+      [{ a: 1, toJSON: () => 'redacted' }, 'Object'],
+      [{ a: NaN }, 'Object'],
+      [{ a: Infinity }, 'Object'],
+      [{ a: undefined }, 'Object'],
+      [[NaN], 'Array'],
+      [sparseArr, 'Array'],
+      [cyclicObj, 'Object'],
+    ] as const) {
+      expect(() => serializeEntityIDForCascade(unsupported)).toThrow(
+        `Unsupported entity ID value of type ${expectedType} during cascade deletion`,
+      );
+    }
   });
 });
