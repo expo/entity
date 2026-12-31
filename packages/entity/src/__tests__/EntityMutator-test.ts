@@ -306,6 +306,13 @@ const createEntityMutatorFactory = (
     TestEntity,
     keyof TestFields
   >,
+  mutationValidatorOverrides?: EntityMutationValidatorConfiguration<
+    TestFields,
+    'customIdField',
+    ViewerContext,
+    TestEntity,
+    keyof TestFields
+  >,
 ): {
   privacyPolicy: TestEntityPrivacyPolicy;
   entityLoaderFactory: EntityLoaderFactory<
@@ -348,6 +355,7 @@ const createEntityMutatorFactory = (
   > = {
     beforeCreateAndUpdate: [new TestMutationValidator()],
     beforeDelete: [new TestMutationValidator()],
+    ...mutationValidatorOverrides,
   };
   const mutationTriggers: EntityMutationTriggerConfiguration<
     TestFields,
@@ -2189,5 +2197,88 @@ describe(EntityMutatorFactory, () => {
         type: EntityMutationType.CREATE,
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it('drains started validators and preserves chronological first rejection on async and sync throws', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    const viewerContext = instance(mock<ViewerContext>());
+
+    // 1. Faster validator at index 1 wins chronologically over slower validator at index 0 while
+    // draining index 0 before rejecting
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let slowSettled = false;
+    const fastError = new Error('fast validator failed first');
+    const slowError = new Error('slow validator failed later');
+    const { entityMutatorFactory: asyncFactory } = createEntityMutatorFactory(
+      [],
+      {},
+      {
+        beforeCreateAndUpdate: [
+          {
+            async executeAsync(): Promise<void> {
+              await slowGate;
+              slowSettled = true;
+              throw slowError;
+            },
+          },
+          {
+            async executeAsync(): Promise<void> {
+              throw fastError;
+            },
+          },
+        ],
+      },
+    );
+    const asyncPromise = asyncFactory
+      .forCreate(viewerContext, queryContextProvider.getQueryContext())
+      .setField('stringField', 'hello')
+      .createAsync();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(slowSettled).toBe(false);
+    releaseSlow();
+    await expect(asyncPromise).rejects.toBe(fastError);
+    expect(slowSettled).toBe(true);
+
+    // 2. Synchronous throw stops starting later validators and drains already-started ones
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstSettled = false;
+    const thirdSpy = jest.fn(async (): Promise<void> => {});
+    const syncError = new Error('validator threw synchronously');
+    const { entityMutatorFactory: syncFactory } = createEntityMutatorFactory(
+      [],
+      {},
+      {
+        beforeCreateAndUpdate: [
+          {
+            async executeAsync(): Promise<void> {
+              await firstGate;
+              firstSettled = true;
+            },
+          },
+          {
+            executeAsync(): Promise<void> {
+              throw syncError;
+            },
+          },
+          { executeAsync: thirdSpy },
+        ],
+      },
+    );
+    const syncPromise = syncFactory
+      .forCreate(viewerContext, queryContextProvider.getQueryContext())
+      .setField('stringField', 'hello')
+      .createAsync();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(firstSettled).toBe(false);
+    releaseFirst();
+    await expect(syncPromise).rejects.toBe(syncError);
+    expect(firstSettled).toBe(true);
+    expect(thirdSpy).not.toHaveBeenCalled();
   });
 });

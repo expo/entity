@@ -33,7 +33,11 @@ import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueEr
 import type { InboundEdge } from './internal/EntityEdgeUtils.ts';
 import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
 import { SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
-import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
+import {
+  allOrDrainOnRejectionAsync,
+  runAllCallbacksAsync,
+  settleInInputOrderAsync,
+} from './internal/promiseUtils.ts';
 import { timeAndLogMutationEventAsync } from './metrics/EntityMetricsUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { EntityMetricsMutationType } from './metrics/IEntityMetricsAdapter.ts';
@@ -230,11 +234,20 @@ export abstract class AuthorizationResultBasedBaseMutator<
       return;
     }
 
-    await Promise.all(
-      validators.map((validator) =>
-        validator.executeAsync(this.viewerContext, queryContext, entity, mutationInfo),
-      ),
-    );
+    // Don't start later validators after a synchronous throw, and drain every started validator
+    // before rethrowing the first rejection observed by the join
+    const started: Promise<void>[] = [];
+    try {
+      for (const validator of validators) {
+        started.push(
+          validator.executeAsync(this.viewerContext, queryContext, entity, mutationInfo),
+        );
+      }
+    } catch (e) {
+      await Promise.allSettled(started);
+      throw e;
+    }
+    await allOrDrainOnRejectionAsync(started);
   }
 
   protected async executeMutationTriggersAsync(
@@ -260,7 +273,8 @@ export abstract class AuthorizationResultBasedBaseMutator<
     if (!triggers) {
       return;
     }
-    // Wait for the triggers in this group to settle before propagating a failure
+    // Don't start later triggers after a synchronous throw, and wait for every started trigger in
+    // this group to settle before rethrowing the first failure in registration order
     const started: Promise<void>[] = [];
     try {
       for (const trigger of triggers) {
@@ -269,11 +283,7 @@ export abstract class AuthorizationResultBasedBaseMutator<
     } catch (e) {
       started.push(Promise.reject(e));
     }
-    const results = await Promise.allSettled(started);
-    const firstRejection = results.find((result) => result.status === 'rejected');
-    if (firstRejection) {
-      throw firstRejection.reason;
-    }
+    await settleInInputOrderAsync(started);
   }
 
   protected async executeNonTransactionalMutationTriggersAsync(
@@ -298,7 +308,7 @@ export abstract class AuthorizationResultBasedBaseMutator<
     if (!triggers) {
       return;
     }
-    await settleAllThenRethrowFirstAsync(
+    await runAllCallbacksAsync(
       triggers.map(
         (trigger) => () => trigger.executeAsync(this.viewerContext, entity, mutationInfo),
       ),
@@ -1195,6 +1205,18 @@ export class AuthorizationResultBasedDeleteMutator<
       await this.nullifyReferencesAsync(queryContext, deletions);
     }
 
+    // Fast path for a single deletion with no other node to wait for
+    if (deletions.size === 1) {
+      const deletion = deletions.values().next().value!;
+      await deletion.mutator.executeDeletionAsync(
+        queryContext,
+        deletion.deletesDatabaseRow,
+        deletion.additionalFieldsToInvalidate,
+      );
+      return result();
+    }
+
+    let hasFailure = false;
     const startedDeletions = new Map<string, Promise<void>>();
     for (const [identifier, deletion] of deletions) {
       // Wait only for deletions earlier in the order so that waits can't form a cycle
@@ -1206,18 +1228,31 @@ export class AuthorizationResultBasedDeleteMutator<
           earlierDeletions.push(earlier);
         }
       }
-      const runDeletion = (): Promise<void> =>
-        deletion.mutator.executeDeletionAsync(
-          queryContext,
-          deletion.deletesDatabaseRow,
-          deletion.additionalFieldsToInvalidate,
-        );
+      const runDeletion = async (): Promise<void> => {
+        // Skip unstarted downstream deletions once a sibling fails to avoid extra DELETEs or
+        // aborted-transaction errors
+        if (hasFailure) {
+          return;
+        }
+        try {
+          await deletion.mutator.executeDeletionAsync(
+            queryContext,
+            deletion.deletesDatabaseRow,
+            deletion.additionalFieldsToInvalidate,
+          );
+        } catch (e) {
+          hasFailure = true;
+          throw e;
+        }
+      };
       startedDeletions.set(
         identifier,
         earlierDeletions ? Promise.all(earlierDeletions).then(runDeletion) : runDeletion(),
       );
     }
-    await Promise.all(startedDeletions.values());
+    // Wait for started sibling deletions to settle before returning control to a caller that may
+    // catch the error and commit or roll back the transaction
+    await allOrDrainOnRejectionAsync(Array.from(startedDeletions.values()));
 
     return result();
   }
@@ -1269,7 +1304,7 @@ export class AuthorizationResultBasedDeleteMutator<
       cascadingDeleteCause: this.cascadingDeleteCause,
     };
 
-    await Promise.all(
+    await allOrDrainOnRejectionAsync(
       inboundEdges.map(async (edge) => {
         const companion = this.viewerContext.getViewerScopedEntityCompanionForClass(
           edge.entityClass,
@@ -1301,9 +1336,9 @@ export class AuthorizationResultBasedDeleteMutator<
           edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY
         ) {
           const mutatorFactory = companion.getMutatorFactory();
-          await Promise.all(
-            referencingEntities.map((referencingEntity) =>
-              enforceAsyncResult(
+          await allOrDrainOnRejectionAsync(
+            referencingEntities.map(async (referencingEntity) => {
+              await enforceAsyncResult(
                 mutatorFactory
                   .forDelete(referencingEntity, queryContext, newCascadingDeleteCause)
                   .planDeletionAsync(
@@ -1311,8 +1346,8 @@ export class AuthorizationResultBasedDeleteMutator<
                     plan,
                     edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE,
                   ),
-              ),
-            ),
+              );
+            }),
           );
         }
       }),
@@ -1399,7 +1434,7 @@ export class AuthorizationResultBasedDeleteMutator<
     }
 
     // Authorize every surviving SET_NULL update before running any triggers or writes
-    const authorizedUpdates = await Promise.all(
+    const authorizedUpdates = await allOrDrainOnRejectionAsync(
       pendingUpdates.map(async ({ updater, skipDatabaseUpdate }) => ({
         updater,
         skipDatabaseUpdate,
@@ -1407,7 +1442,9 @@ export class AuthorizationResultBasedDeleteMutator<
       })),
     );
 
-    await Promise.all([
+    // Drain all started writes before rethrowing the first rejection observed by this join, so
+    // none stay in flight when the caller handles the failure
+    await allOrDrainOnRejectionAsync([
       ...authorizedUpdates.map(({ updater, authorizedUpdate, skipDatabaseUpdate }) =>
         enforceAsyncResult(
           updater['executeAuthorizedUpdateAsync'](
