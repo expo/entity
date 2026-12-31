@@ -3,6 +3,40 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [0.73.0](https://github.com/expo/entity/compare/v0.72.0...v0.73.0) (2026-12-31)
+
+### Bug Fixes
+
+- align testing stubs and example adapters with production behavior ([7e713d1](https://github.com/expo/entity/commit/7e713d1e70ea55d44129245df85e541e522092b4))
+- compare Date and Buffer load keys by value in equality loaders ([957aa91](https://github.com/expo/entity/commit/957aa91f83925c403e4c6c21d06c014af7e94c78))
+- harden Knex SQL operators, cursors, and query builder ([1c8deca](https://github.com/expo/entity/commit/1c8deca7fe350963583b58bc9db48abf1a3ab06a))
+- invalidate concurrently modified cached keys on update ([0e2ae53](https://github.com/expo/entity/commit/0e2ae53513addc7f257831c1d5a53484f1005bf6))
+- recover from create races when misses are cached ([d94ddc4](https://github.com/expo/entity/commit/d94ddc4b7ffa6a174c14826f45d971d83382e70b))
+
+### Features
+
+- **entity:** make PolymorphicEntityLoader.byField lazy and cached ([d419f9a](https://github.com/expo/entity/commit/d419f9a770dacc9320bbe9c0bab650b86fe67daa))
+- immutable entity configs, contexts, and events are readonly ([6a69077](https://github.com/expo/entity/commit/6a69077b420787851333d070928e9e732be23463))
+- polymorphic knex loader runs SQL and pagination in one read ([f564722](https://github.com/expo/entity/commit/f564722b2a0b1675cbfaab9fd2c19b97015d74e8))
+
+### Performance Improvements
+
+- cut companion, trigger merge, and SQL builder overhead ([91067bf](https://github.com/expo/entity/commit/91067bffcb02f46aeb712cce697375ff90758db3))
+
+### BREAKING CHANGES
+
+- `PolymorphicEntityLoader.byField` removes `IntField` discriminator support and now requires a lazy factory `() => mapping` returning a plain object for string discriminators (`StringField`, `UUIDField`, `EnumField`, or `StrictEnumField`).
+- `@expo/entity-database-adapter-knex` tightens SQL operators, `JSONArrayField` null storage, and pagination cursor validation:
+  - `inArray`, `anyArray`, and `notInArray` now reject `null`, `undefined`, and sparse-array holes at compile time and runtime; remove `null` from the array and combine with `isNull()` using `or` to match SQL `NULL` rows.
+  - `SQLExpression.coalesce` now requires at least one argument at compile time and runtime.
+  - `JSONArrayField` now stores `null` as SQL `NULL` instead of JSON `null`. Allow SQL `NULL` on nullable `JSONArrayField` columns, and migrate existing rows with `UPDATE <table> SET <column> = NULL WHERE <column> = 'null'::jsonb` if needed.
+  - `decodeOpaqueCursor` now rejects `null` cursors and non-string/non-number entity IDs with `EntityDatabaseAdapterPaginationCursorInvalidError`.
+- `createWithUniqueConstraintRecoveryAsync` now runs transactional recovery in a queued Knex savepoint: do not await it from inside another nested transaction of the same `queryContext`, and pass the callback's `queryContext` rather than the outer `queryContext` to nested work inside `createAsync` or `getAsync`.
+- Immutable configuration, context, result, error, and metrics types across `@expo/entity`, `@expo/entity-cache-adapter-redis`, and `@expo/entity-database-adapter-knex` now declare `readonly` properties, arrays, and maps.
+  - Readonly collections and constructor/override parameters: `EntityConfiguration.inboundEdges`, `EntityCompanionDefinition.entitySelectedFields`, `EntityMutationTriggerConfiguration.*`, `EntityMutationValidatorConfiguration.*`, and `EntityPrivacyEvaluationResultFailure.authorizationErrors` (`@expo/entity`) are now `readonly` arrays, and constructor/protected parameters on `EntityConfiguration` (`inboundEdges`, `compositeFieldDefinitions`), `CompositeFieldInfo` (`compositeFieldsDefinitions`), `EntityConstructionUtils` (`entitySelectedFields`), and `AuthorizationResultBasedBaseMutator` (`executeMutationValidatorsAsync`, `executeMutationTriggersAsync`, `executeNonTransactionalMutationTriggersAsync`) now accept `readonly` arrays. Assemble mutable lists locally before passing them into constructors, update subclass overrides and helper functions to accept `readonly T[]`, and copy arrays (for example `[...arr]`) when mutation is needed.
+  - Readonly transformer maps: `FieldTransformerMap` (`@expo/entity`) is now `ReadonlyMap<string, FieldTransformer<any>>` and `redisTransformerMap` (`@expo/entity-cache-adapter-redis`) is now `ReadonlyMap<string, RedisFieldTransformer>`. Copying with `new Map(map)` works for callers passing a map to transformation helpers, but cannot reconfigure the built-in `GenericRedisCacher` (which has no runtime registration hook; use `DateField` / `BufferField` or supply a custom cacher).
+  - Readonly properties: Properties on `EntityCompositeFieldDefinition`, `DatabaseAdapterFlavorDefinition`, `CacheAdapterFlavorDefinition`, `EntityMutationTriggerConfiguration`, `EntityMutationValidatorConfiguration`, `EntityAssociationDefinition`, `AllowIfInParentCascadeDeletionDirective`, `ResolvedTransactionConfig`, `EntityCascadingDeletionInfo`, `EntityTriggerOrValidatorMutationInfo`, `EntityTriggerMutationInfo`, `EntityValidatorMutationInfo`, `EntityPrivacyPolicyEvaluationContext`, `EntityPrivacyPolicyRuleEvaluationContext`, `EntityPrivacyPolicyEvaluator`, `EntityNotAuthorizedRuleInfo`, `EntityNotAuthorizedDenialReason`, `EntityNotAuthorizedUserFacingReason`, `EntityPrivacyEvaluationResultSuccess`, `EntityPrivacyEvaluationResultFailure`, `EntityMetricsLoadEvent`, `EntityMetricsCountEvent`, `EntityMetricsMutationEvent`, `IncrementLoadCountEvent`, `EntityMetricsAuthorizationEvent`, `FieldTransformer`, and `CacheLoadResult` (`@expo/entity`), `GenericRedisCacheContext`, `GenericRedisCacheInvalidationConfig`, and `RedisFieldTransformer` (`@expo/entity-cache-adapter-redis`), and `PostgresEntityDatabaseAdapterConfiguration`, `SQLBinding`, `Edge`, `PageInfo`, and `Connection` (`@expo/entity-database-adapter-knex`) are now `readonly`. Construct new objects (for example via object spread `{ ...obj, field: value }`) instead of mutating instances in place. Transient input option bags such as `TransactionConfig` and `EntityFieldDefinitionOptions` remain mutable.
+
 # [0.72.0](https://github.com/expo/entity/compare/v0.71.0...v0.72.0) (2026-10-29)
 
 **Note:** Version bump only for package @expo/entity-database-adapter-knex

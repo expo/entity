@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [0.73.0](https://github.com/expo/entity/compare/v0.72.0...v0.73.0) (2026-12-31)
+
+### Bug Fixes
+
+- isolate local-memory cache by flavor and sort secondary keys ([ce1cff1](https://github.com/expo/entity/commit/ce1cff1740837ee2a53610f5eba8e68d5a7c104f))
+
 # [0.72.0](https://github.com/expo/entity/compare/v0.71.0...v0.72.0) (2026-10-29)
 
 **Note:** Version bump only for package @expo/entity-secondary-cache-local-memory

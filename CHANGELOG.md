@@ -3,6 +3,76 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [0.73.0](https://github.com/expo/entity/compare/v0.72.0...v0.73.0) (2026-12-31)
+
+### Bug Fixes
+
+- align canViewerDeleteAsync with cascading deletions ([d840c32](https://github.com/expo/entity/commit/d840c322322475e59cc0347d030999c50ce55166))
+- align testing stubs and example adapters with production behavior ([7e713d1](https://github.com/expo/entity/commit/7e713d1e70ea55d44129245df85e541e522092b4))
+- always invalidate current version in Redis CUSTOM strategy ([7893e1b](https://github.com/expo/entity/commit/7893e1b53528ab5fb9cd92fd997de187826ad2b4))
+- clear SET_NULL columns and caches for deleted rows in cycles ([d21d789](https://github.com/expo/entity/commit/d21d789c12b453e3e984ceba61a4071e1af7a112))
+- compare Date and Buffer load keys by value in equality loaders ([957aa91](https://github.com/expo/entity/commit/957aa91f83925c403e4c6c21d06c014af7e94c78))
+- extract getInboundEdges and skip null lookup values ([002167c](https://github.com/expo/entity/commit/002167c478311287cc75d5e3d8a124d88316739e))
+- handle duplicate keys in DataLoader batches and caches ([d342418](https://github.com/expo/entity/commit/d342418e67bce11cb38622940f37e78245337efc))
+- harden Knex SQL operators, cursors, and query builder ([1c8deca](https://github.com/expo/entity/commit/1c8deca7fe350963583b58bc9db48abf1a3ab06a))
+- invalidate concurrently modified cached keys on update ([0e2ae53](https://github.com/expo/entity/commit/0e2ae53513addc7f257831c1d5a53484f1005bf6))
+- isolate local-memory cache by flavor and sort secondary keys ([ce1cff1](https://github.com/expo/entity/commit/ce1cff1740837ee2a53610f5eba8e68d5a7c104f))
+- load associations and allow cascades for 0 and '' foreign keys ([82bc5c1](https://github.com/expo/entity/commit/82bc5c16180f0c8a5153c9fab0594299bd254dcc))
+- match deleted cascade rows by entity configuration and ID ([988f1b5](https://github.com/expo/entity/commit/988f1b5b8aad060e8927c368397e1c56f5a4b668))
+- nested callbacks survive cache invalidation failures ([7a9471a](https://github.com/expo/entity/commit/7a9471a0affa7719dd499d14eb9bf62ffb5d0b84))
+- plan, authorize, and order cascading deletions before writing ([6f57acf](https://github.com/expo/entity/commit/6f57acf03f57c1ba4ff9b885aebf3dc903c6b148))
+- recover from create races when misses are cached ([d94ddc4](https://github.com/expo/entity/commit/d94ddc4b7ffa6a174c14826f45d971d83382e70b))
+- run post-commit callbacks even when cache invalidation fails ([#764](https://github.com/expo/entity/issues/764)) ([9699253](https://github.com/expo/entity/commit/96992536c442c10df6b576c5a00a8c4162fdc149))
+- settle afterCommit triggers, callbacks, and secondary caches ([91cf496](https://github.com/expo/entity/commit/91cf496553b2106483dd1d13e97ed28bb6b922fe))
+- validate dates, sparse arrays, enums, and duplicate columns ([e2aa656](https://github.com/expo/entity/commit/e2aa656efdf3791b7bda0e95dcb172cbfbbf7ba9))
+
+### Features
+
+- cache writes combine positive and negative entries in one call ([c909fe9](https://github.com/expo/entity/commit/c909fe92f3a466208877bb5c7cf8655851ea8e73))
+- **entity:** make PolymorphicEntityLoader.byField lazy and cached ([d419f9a](https://github.com/expo/entity/commit/d419f9a770dacc9320bbe9c0bab650b86fe67daa))
+- entity mutations batch cache invalidations into one adapter call ([d32e103](https://github.com/expo/entity/commit/d32e103f35ae9072aca849cd6ee343be7bc3764a))
+- **entity-cache-adapter-redis:** export DOES_NOT_EXIST_REDIS sentinel ([26b2e20](https://github.com/expo/entity/commit/26b2e2088247eee2085f280aa344d09ecc5aa477))
+- EntityCompanionDefinitionCache caches stateless definitions ([63a5420](https://github.com/expo/entity/commit/63a54200054b2a1d56a832bf68de7b3c1933cdac))
+- immutable entity configs, contexts, and events are readonly ([6a69077](https://github.com/expo/entity/commit/6a69077b420787851333d070928e9e732be23463))
+- polymorphic knex loader runs SQL and pagination in one read ([f564722](https://github.com/expo/entity/commit/f564722b2a0b1675cbfaab9fd2c19b97015d74e8))
+- polymorphic loader loads shared-table entities in one read ([d897beb](https://github.com/expo/entity/commit/d897beb91dbb43ebda17d0adf87aa2c4d9ed515d))
+
+### Performance Improvements
+
+- composed and secondary caches skip unnecessary local work ([611cfe6](https://github.com/expo/entity/commit/611cfe68bf7053f25dbe79fc9e069e81326f5856))
+- cut companion, trigger merge, and SQL builder overhead ([91067bf](https://github.com/expo/entity/commit/91067bffcb02f46aeb712cce697375ff90758db3))
+- **entity:** avoid allocations in invalidation and field equality ([5a4f606](https://github.com/expo/entity/commit/5a4f6061db8140ba03b6b54d0c184b0c6d4fd18c))
+- make entity loads, field transforms and cache keys cheaper ([53b7fce](https://github.com/expo/entity/commit/53b7fce895bec5bc4f2bd9a9b8fc7de578a0675f))
+
+### BREAKING CHANGES
+
+- `PolymorphicEntityLoader.byField` (`@expo/entity`, `@expo/entity-database-adapter-knex`) now requires a lazy factory `() => mapping` returning a plain object that maps string discriminator values (`StringField`, `UUIDField`, `EnumField`, or `StrictEnumField`) to concrete `ReadonlyEntity` subclasses.
+  - Wrap eager mapping objects in a thunk (`PolymorphicEntityLoader.byField(field, () => ({ ... }))`) and omit excluded keys rather than mapping them to `undefined`.
+  - The `Map` mapping overload and `IntField` discriminator support are removed; migrate `Map` mappings to plain objects.
+- `createWithUniqueConstraintRecoveryAsync` (`@expo/entity`, `@expo/entity-database-adapter-knex`) now runs transactional recovery in a queued savepoint and invalidates the recovered entity in the shared cache.
+  - Do not await `createWithUniqueConstraintRecoveryAsync` from inside another nested transaction of the same `queryContext`, and pass the callback's `queryContext` rather than the outer `queryContext` to nested work inside `createAsync` or `getAsync`; Knex serializes sibling savepoints on one transaction, so reusing the outer `queryContext` can deadlock.
+  - When `getAsync` returns `null` during transactional recovery, the recovery savepoint now rolls back instead of keeping writes or callbacks registered by `getAsync`.
+  - Transactional recovery now invalidates the shared cache, so shared-cache invalidation errors propagate.
+- `GenericRedisCacher` (`@expo/entity-cache-adapter-redis`) now requires `cacheKeyDelimiter` to be a single non-surrogate UTF-16 code unit other than `\` (rejecting empty, multi-character, astral, lone-surrogate, and `\` delimiters), and `GenericSecondaryEntityCache.loadManyThroughAsync` (`@expo/entity`) now rejects load parameters that map to duplicate cache keys before querying the cacher.
+- `@expo/entity-database-adapter-knex` tightens SQL operators, `JSONArrayField` null storage, and pagination cursor validation:
+  - `inArray`, `anyArray`, and `notInArray` now reject `null`, `undefined`, and sparse-array holes at compile time and runtime; remove `null` from the array and combine with `isNull()` using `or` to match SQL `NULL` rows.
+  - `SQLExpression.coalesce` now requires at least one argument at compile time and runtime.
+  - `JSONArrayField` now stores `null` as SQL `NULL` instead of JSON `null`. Allow SQL `NULL` on nullable `JSONArrayField` columns, and migrate existing rows with `UPDATE <table> SET <column> = NULL WHERE <column> = 'null'::jsonb` if needed.
+  - `decodeOpaqueCursor` now rejects `null` cursors and non-string/non-number entity IDs with `EntityDatabaseAdapterPaginationCursorInvalidError`.
+- `IEntityCacheAdapter.invalidateManyAsync(key, values)` is replaced by `invalidateKeyValuePairsAsync(pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[])`, and the internal `LoadPair` type is replaced by `EntityLoadKeyValuePair`. `IEntityGenericCacher.invalidateManyAsync(keys)` is unchanged.
+  - Custom `IEntityCacheAdapter` implementations: replace `invalidateManyAsync(key, values)` with `invalidateKeyValuePairsAsync(pairs)`. Each element of `pairs` is an `EntityLoadKeyValuePair<TFields, TIDField>` (`[key, value]` tuple exported from `@expo/entity`) that may repeat and may mix single and composite load keys. Collect generated cache keys into a `Set` to deduplicate before invalidating in one batch (skipping when empty); if generating keys for one pair throws, still invalidate the remaining valid keys and rethrow the first error.
+  - Subclasses of `GenericEntityCacheAdapter` or `ComposedEntityCacheAdapter`: TypeScript will not flag an `invalidateManyAsync` override unless `override` is used; move any such override to `invalidateKeyValuePairsAsync`. Layered adapters must invalidate lower layers before higher layers and continue through remaining layers if a lower layer throws, rethrowing the first error.
+  - Direct callers and tests calling `invalidateManyAsync` on an `IEntityCacheAdapter` or `ReadThroughEntityCache`: pass `values.map((value) => [key, value] as const)` to `invalidateKeyValuePairsAsync`.
+- `IEntityCacheAdapter` and `IEntityGenericCacher` replace `cacheManyAsync` and `cacheDBMissesAsync` with `cacheHitsAndMissesAsync`.
+  - Custom `IEntityCacheAdapter` implementations: replace `cacheManyAsync(key, objectMap)` and `cacheDBMissesAsync(key, values)` with `cacheHitsAndMissesAsync(key, objectMap, missValues)`. Map `objectMap` keys and `missValues` to storage cache keys and write both in one call. Layered adapters must write lower layers before higher layers and propagate a lower-layer error without writing higher layers.
+  - Custom `IEntityGenericCacher` implementations: replace `cacheManyAsync(objectMap)` and `cacheDBMissesAsync(keys)` with `cacheHitsAndMissesAsync(objectMap, missKeys)`. Write positive entries (`objectMap`) and negative-cache sentinels (`missKeys`) in one batch (for Redis, one `MULTI`/`EXEC` transaction), and return early without issuing I/O when both `objectMap.size === 0` and `missKeys.length === 0`.
+  - Subclasses of `GenericEntityCacheAdapter`, `ComposedEntityCacheAdapter`, `GenericRedisCacher`, or `GenericLocalMemoryCacher`: TypeScript will not flag `cacheManyAsync` or `cacheDBMissesAsync` overrides unless `override` is used; move them to `cacheHitsAndMissesAsync`.
+  - Direct callers and tests: call `cacheHitsAndMissesAsync(key, objectMap, [])` for hits only, `cacheHitsAndMissesAsync(key, new Map(), missValues)` for misses only, or pass both together (omit `key` on `IEntityGenericCacher`).
+- Immutable configuration, context, result, error, and metrics types across `@expo/entity`, `@expo/entity-cache-adapter-redis`, and `@expo/entity-database-adapter-knex` now declare `readonly` properties, arrays, and maps.
+  - Readonly collections and constructor/override parameters: `EntityConfiguration.inboundEdges`, `EntityCompanionDefinition.entitySelectedFields`, `EntityMutationTriggerConfiguration.*`, `EntityMutationValidatorConfiguration.*`, and `EntityPrivacyEvaluationResultFailure.authorizationErrors` (`@expo/entity`) are now `readonly` arrays, and constructor/protected parameters on `EntityConfiguration` (`inboundEdges`, `compositeFieldDefinitions`), `CompositeFieldInfo` (`compositeFieldsDefinitions`), `EntityConstructionUtils` (`entitySelectedFields`), and `AuthorizationResultBasedBaseMutator` (`executeMutationValidatorsAsync`, `executeMutationTriggersAsync`, `executeNonTransactionalMutationTriggersAsync`) now accept `readonly` arrays. Assemble mutable lists locally before passing them into constructors, update subclass overrides and helper functions to accept `readonly T[]`, and copy arrays (for example `[...arr]`) when mutation is needed.
+  - Readonly transformer maps: `FieldTransformerMap` (`@expo/entity`) is now `ReadonlyMap<string, FieldTransformer<any>>` and `redisTransformerMap` (`@expo/entity-cache-adapter-redis`) is now `ReadonlyMap<string, RedisFieldTransformer>`. Copying with `new Map(map)` works for callers passing a map to transformation helpers, but cannot reconfigure the built-in `GenericRedisCacher` (which has no runtime registration hook; use `DateField` / `BufferField` or supply a custom cacher).
+  - Readonly properties: Properties on `EntityCompositeFieldDefinition`, `DatabaseAdapterFlavorDefinition`, `CacheAdapterFlavorDefinition`, `EntityMutationTriggerConfiguration`, `EntityMutationValidatorConfiguration`, `EntityAssociationDefinition`, `AllowIfInParentCascadeDeletionDirective`, `ResolvedTransactionConfig`, `EntityCascadingDeletionInfo`, `EntityTriggerOrValidatorMutationInfo`, `EntityTriggerMutationInfo`, `EntityValidatorMutationInfo`, `EntityPrivacyPolicyEvaluationContext`, `EntityPrivacyPolicyRuleEvaluationContext`, `EntityPrivacyPolicyEvaluator`, `EntityNotAuthorizedRuleInfo`, `EntityNotAuthorizedDenialReason`, `EntityNotAuthorizedUserFacingReason`, `EntityPrivacyEvaluationResultSuccess`, `EntityPrivacyEvaluationResultFailure`, `EntityMetricsLoadEvent`, `EntityMetricsCountEvent`, `EntityMetricsMutationEvent`, `IncrementLoadCountEvent`, `EntityMetricsAuthorizationEvent`, `FieldTransformer`, and `CacheLoadResult` (`@expo/entity`), `GenericRedisCacheContext`, `GenericRedisCacheInvalidationConfig`, and `RedisFieldTransformer` (`@expo/entity-cache-adapter-redis`), and `PostgresEntityDatabaseAdapterConfiguration`, `SQLBinding`, `Edge`, `PageInfo`, and `Connection` (`@expo/entity-database-adapter-knex`) are now `readonly`. Construct new objects (for example via object spread `{ ...obj, field: value }`) instead of mutating instances in place. Transient input option bags such as `TransactionConfig` and `EntityFieldDefinitionOptions` remain mutable.
+
 # [0.72.0](https://github.com/expo/entity/compare/v0.71.0...v0.72.0) (2026-10-29)
 
 ### Features

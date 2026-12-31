@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [0.73.0](https://github.com/expo/entity/compare/v0.72.0...v0.73.0) (2026-12-31)
+
+### Bug Fixes
+
+- plan, authorize, and order cascading deletions before writing ([6f57acf](https://github.com/expo/entity/commit/6f57acf03f57c1ba4ff9b885aebf3dc903c6b148))
+
 # [0.72.0](https://github.com/expo/entity/compare/v0.71.0...v0.72.0) (2026-10-29)
 
 **Note:** Version bump only for package @expo/entity-full-integration-tests

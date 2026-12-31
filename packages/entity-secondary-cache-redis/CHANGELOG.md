@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [0.73.0](https://github.com/expo/entity/compare/v0.72.0...v0.73.0) (2026-12-31)
+
+### Performance Improvements
+
+- cut companion, trigger merge, and SQL builder overhead ([91067bf](https://github.com/expo/entity/commit/91067bffcb02f46aeb712cce697375ff90758db3))
+
 # [0.72.0](https://github.com/expo/entity/compare/v0.71.0...v0.72.0) (2026-10-29)
 
 **Note:** Version bump only for package @expo/entity-secondary-cache-redis
