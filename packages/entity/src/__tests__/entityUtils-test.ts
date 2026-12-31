@@ -107,6 +107,14 @@ describe(pick, () => {
     };
     expect(pick(object, ['a'])).toEqual({ a: 1 });
   });
+
+  it('preserves own __proto__ properties without altering the result prototype', () => {
+    const object = { a: 1, ['__proto__']: 'value' };
+    const picked = pick(object, ['a', '__proto__']);
+    expect(Object.getPrototypeOf(picked)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(picked, '__proto__')?.value).toBe('value');
+    expect(picked.a).toBe(1);
+  });
 });
 
 describe(partitionErrors, () => {

@@ -141,6 +141,14 @@ export class EntityConfiguration<
    */
   readonly schemaKeys: readonly (keyof TFields)[];
 
+  /**
+   * Database columns of the cacheable single and composite keys, except the ID column. Updates and
+   * deletes ask the database adapter for the values that they overwrite in these columns.
+   *
+   * @internal
+   */
+  readonly cacheableNonIDDatabaseColumns: readonly string[];
+
   readonly databaseAdapterFlavor: DatabaseAdapterFlavor;
   readonly cacheAdapterFlavor: CacheAdapterFlavor;
 
@@ -215,6 +223,21 @@ export class EntityConfiguration<
     this.dbToEntityFieldsKeyMapping = invertMap(this.entityToDBFieldsKeyMapping);
     this.fieldTypeNames = mapMap(this.schema, (v) => v.constructor.name);
     this.schemaKeys = Array.from(this.schema.keys());
+
+    const cacheableFieldNames = new Set<keyof TFields>(this.cacheableKeys);
+    if (compositeFieldDefinitions) {
+      for (const definition of compositeFieldDefinitions) {
+        if (definition.cache) {
+          for (const fieldName of definition.compositeField) {
+            cacheableFieldNames.add(fieldName);
+          }
+        }
+      }
+    }
+    cacheableFieldNames.delete(this.idField);
+    this.cacheableNonIDDatabaseColumns = Array.from(cacheableFieldNames, (fieldName) =>
+      this.entityToDBFieldsKeyMapping.get(fieldName)!,
+    );
   }
 
   private validateSchemaMap(

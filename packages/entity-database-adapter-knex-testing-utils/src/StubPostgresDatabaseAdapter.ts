@@ -4,6 +4,7 @@ import {
   getDatabaseFieldForEntityField,
   IntField,
   mapMap,
+  pick,
   SingleFieldValueHolder,
   StringField,
   transformFieldsToDatabaseObject,
@@ -282,7 +283,8 @@ export class StubPostgresDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object }> {
     // SQL does not support empty updates, mirror behavior here for better test simulation
     if (Object.keys(object).length === 0) {
       throw new Error(`Empty update (${tableIdField} = ${id})`);
@@ -300,11 +302,14 @@ export class StubPostgresDatabaseAdapter<
       return { updatedRowCount: 0 };
     }
 
+    const objectBefore = objectCollection[objectIndex]!;
     objectCollection[objectIndex] = {
-      ...objectCollection[objectIndex],
+      ...objectBefore,
       ...object,
     };
-    return { updatedRowCount: 1 };
+    return columnsToReturn.length === 0
+      ? { updatedRowCount: 1 }
+      : { updatedRowCount: 1, objectBefore: pick(objectBefore, columnsToReturn) };
   }
 
   protected async deleteInternalAsync(
@@ -312,7 +317,8 @@ export class StubPostgresDatabaseAdapter<
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<{ deletedRowCount: number; deletedObject?: object }> {
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
@@ -322,10 +328,12 @@ export class StubPostgresDatabaseAdapter<
     // SQL deletes to a nonexistent row succeed and affect 0 rows,
     // mirror that behavior here for better test simulation
     if (objectIndex < 0) {
-      return 0;
+      return { deletedRowCount: 0 };
     }
 
-    objectCollection.splice(objectIndex, 1);
-    return 1;
+    const [deletedObject] = objectCollection.splice(objectIndex, 1);
+    return columnsToReturn.length === 0
+      ? { deletedRowCount: 1 }
+      : { deletedRowCount: 1, deletedObject: pick(deletedObject!, columnsToReturn) };
   }
 }

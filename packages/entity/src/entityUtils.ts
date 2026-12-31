@@ -117,8 +117,17 @@ export const pick = <T extends object, U extends keyof T>(
 ): Pick<T, U> => {
   const result = {} as Pick<T, U>;
   for (const prop of props) {
-    if (Object.prototype.hasOwnProperty.call(object, prop)) {
-      result[prop] = object[prop];
+    if (Object.hasOwn(object, prop)) {
+      if (prop === '__proto__') {
+        Object.defineProperty(result, prop, {
+          value: object[prop],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        result[prop] = object[prop];
+      }
     }
   }
   return result;

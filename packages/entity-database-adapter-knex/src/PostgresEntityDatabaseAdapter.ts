@@ -294,9 +294,10 @@ export class PostgresEntityDatabaseAdapter<
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
-    return await wrapNativePostgresCallAsync(() =>
+  ): Promise<{ deletedRowCount: number }> {
+    const deletedRowCount = await wrapNativePostgresCallAsync(() =>
       queryInterface.into(tableName).where(tableIdField, id).del(),
     );
+    return { deletedRowCount };
   }
 }

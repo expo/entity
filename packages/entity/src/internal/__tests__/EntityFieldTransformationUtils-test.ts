@@ -9,6 +9,7 @@ import {
   transformDatabaseObjectToFields,
   transformFieldsToCacheObject,
   transformFieldsToDatabaseObject,
+  transformPartialDatabaseObjectToFields,
 } from '../EntityFieldTransformationUtils.ts';
 
 type BlahT = {
@@ -115,6 +116,38 @@ describe(transformDatabaseObjectToFields, () => {
     ).toEqual({
       transformRead: 'wat-read-transformed',
     });
+  });
+});
+
+describe(transformPartialDatabaseObjectToFields, () => {
+  it('transforms own enumerable and non-enumerable known columns, skips unknown and inherited ones, and does not mark the result as a full row', () => {
+    const fieldTransformMap = new Map([
+      [
+        StringField.name,
+        {
+          read: (val: any) => `${val}-read`,
+        },
+      ],
+    ]);
+    const databaseObject = Object.assign(Object.create({ id: 'inherited' }), {
+      transform_read: 'wat',
+      unknown_col: 'ignored',
+    });
+    Object.defineProperty(databaseObject, 'transform_write', {
+      value: 'hidden',
+      enumerable: false,
+    });
+
+    const transformed = transformPartialDatabaseObjectToFields(
+      blahEntityConfiguration,
+      fieldTransformMap,
+      databaseObject,
+    );
+    expect(transformed).toStrictEqual({
+      transformRead: 'wat-read',
+      transformWrite: 'hidden-read',
+    });
+    expect(isSchemaOnlyFieldsObject(blahEntityConfiguration, transformed as BlahT)).toBe(false);
   });
 });
 

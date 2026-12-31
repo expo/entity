@@ -623,11 +623,20 @@ describe('cascades through several edges', () => {
     const deleteRowAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
     jest
       .spyOn(databaseAdapter, 'deleteAsync')
-      .mockImplementation(async (queryContext, idField, id) => {
+      .mockImplementation(async (queryContext, idField, id, columnsToReturn) => {
         const deletedIDs = [id];
+        let primaryDeletedFields: Readonly<Partial<NodeFields>> = {};
         for (let index = 0; index < deletedIDs.length; index++) {
           const deletedID = deletedIDs[index]!;
-          await deleteRowAsync(queryContext, idField, deletedID);
+          const deletedFields = await deleteRowAsync(
+            queryContext,
+            idField,
+            deletedID,
+            index === 0 ? columnsToReturn : undefined,
+          );
+          if (index === 0) {
+            primaryDeletedFields = deletedFields;
+          }
           for (const row of rows.filter((row) => row['cache_only_cascade_id'] === deletedID)) {
             deletedIDs.push(row['id']);
           }
@@ -646,6 +655,7 @@ describe('cascades through several edges', () => {
             );
           }
         }
+        return primaryDeletedFields;
       });
 
     const updateSpy = jest.spyOn(databaseAdapter, 'updateAsync');
@@ -1011,12 +1021,15 @@ describe('cascades through several edges', () => {
 
     // Enforce foreign key on x_id when x is deleted while SlimLeafEntity[b] is still in its trigger
     const deleteXAsync = xAdapter.deleteAsync.bind(xAdapter);
-    jest.spyOn(xAdapter, 'deleteAsync').mockImplementation(async (qc, idField, id) => {
-      await deleteXAsync(qc, idField, id);
-      if (leafRows.some((row) => row['x_id'] === id)) {
-        throw new Error(`leaf.x_id still references deleted row ${id}`);
-      }
-    });
+    jest
+      .spyOn(xAdapter, 'deleteAsync')
+      .mockImplementation(async (qc, idField, id, columnsToReturn) => {
+        const deletedFields = await deleteXAsync(qc, idField, id, columnsToReturn);
+        if (leafRows.some((row) => row['x_id'] === id)) {
+          throw new Error(`leaf.x_id still references deleted row ${id}`);
+        }
+        return deletedFields;
+      });
 
     const viewerContext = new TestViewerContext(companionProvider);
     const root = await XEntity.loader(viewerContext).loadByIDAsync('root');

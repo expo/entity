@@ -1,9 +1,11 @@
 import {
   CompositeFieldHolder,
   CompositeFieldValueHolder,
+  EntityConfiguration,
   EntityQueryContext,
   SingleFieldHolder,
   SingleFieldValueHolder,
+  StringField,
 } from '@expo/entity';
 import { describe, expect, it, jest } from '@jest/globals';
 import { instance, mock } from 'ts-mockito';
@@ -305,32 +307,38 @@ describe(StubDatabaseAdapter, () => {
   });
 
   describe('updateAsync', () => {
-    it('updates a record', async () => {
+    it('updates a record and returns the requested columns that the row had', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
         testEntityConfiguration,
-        StubDatabaseAdapter.convertFieldObjectsToDataStore(
-          testEntityConfiguration,
-          new Map([
-            [
-              testEntityConfiguration.tableName,
-              [
-                {
-                  customIdField: 'hello',
-                  testIndexedField: 'h1',
-                  intField: 3,
-                  stringField: 'a',
-                  dateField: new Date(),
-                  nullableField: null,
-                },
-              ],
-            ],
-          ]),
-        ),
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
       );
-      await databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', {
-        stringField: 'b',
-      });
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }, [
+          'string_field',
+          'nullable_field',
+        ]),
+      ).resolves.toStrictEqual({ stringField: 'a' });
+      expect(
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
+      ).toStrictEqual([{ custom_id: 'hello', string_field: 'b' }]);
+    });
+
+    it('throws when updating a missing record and deletes nothing for a missing record', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'missing', { stringField: 'b' }),
+      ).rejects.toThrow('Empty results from database adapter update');
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'missing', ['string_field']),
+      ).resolves.toEqual({});
+      expect(
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
+      ).toStrictEqual([{ custom_id: 'hello', string_field: 'a' }]);
     });
 
     it('throws error when empty update to match common DBMS behavior', async () => {
@@ -387,11 +395,58 @@ describe(StubDatabaseAdapter, () => {
         ),
       );
 
-      await databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello');
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({ stringField: 'a' });
 
       expect(
         databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
       ).toHaveLength(0);
+    });
+
+    it('returns empty objects when no columns are requested or the row does not exist', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }),
+      ).resolves.toEqual({});
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello'),
+      ).resolves.toEqual({});
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({});
+    });
+
+    it('projects a __proto__ database column on update and delete', async () => {
+      const protoConfig = new EntityConfiguration<
+        { id: string; email: string; note: string },
+        'id'
+      >({
+        idField: 'id',
+        tableName: 'proto_table',
+        schema: {
+          id: new StringField({ columnName: 'id', cache: true }),
+          email: new StringField({ columnName: '__proto__', cache: true }),
+          note: new StringField({ columnName: 'note' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubDatabaseAdapter(
+        protoConfig,
+        new Map([['proto_table', [{ id: 'r1', ['__proto__']: 'before', note: 'n1' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'id', 'r1', { note: 'n2' }, ['__proto__']),
+      ).resolves.toEqual({ email: 'before' });
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'id', 'r1', ['__proto__']),
+      ).resolves.toEqual({ email: 'before' });
     });
   });
 
