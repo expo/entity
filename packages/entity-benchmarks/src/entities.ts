@@ -277,7 +277,20 @@ export function getBenchActorLoader(): BenchActorPolymorphicLoader {
         "PolymorphicEntityLoader is not exported by this revision of @expo/entity (pass --filter '^(?!polymorphic )' when comparing against older revisions)",
       );
     }
-    cachedBenchActorLoader = PolymorphicLoaderClass.byField('kind', benchActorClassesByKind);
+    let loader: BenchActorPolymorphicLoader;
+    try {
+      loader = PolymorphicLoaderClass.byField('kind', () => benchActorClassesByKind);
+    } catch (e) {
+      if (
+        !(e instanceof Error) ||
+        !e.message.includes('PolymorphicEntityLoader.byField requires at least one entity class')
+      ) {
+        throw e;
+      }
+      // Fall back to the pre-lazy eager signature when bench:compare runs against an older commit
+      loader = (PolymorphicLoaderClass.byField as any)('kind', benchActorClassesByKind);
+    }
+    cachedBenchActorLoader = loader;
   }
   return cachedBenchActorLoader;
 }

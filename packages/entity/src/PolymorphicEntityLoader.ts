@@ -11,13 +11,13 @@ import type {
 } from './EntityConstructionUtils.ts';
 import { validateEntityFieldValues } from './EntityConstructionUtils.ts';
 import type { EntityFieldDefinition } from './EntityFieldDefinition.ts';
-import { EnumField, IntField, StringField } from './EntityFields.ts';
+import { EnumField, StringField } from './EntityFields.ts';
 import type {
   EntityPrivacyPolicy,
   EntityPrivacyPolicyEvaluationContext,
 } from './EntityPrivacyPolicy.ts';
 import type { EntityQueryContext } from './EntityQueryContext.ts';
-import type { ReadonlyEntity } from './ReadonlyEntity.ts';
+import { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
 import type { ViewerScopedEntityCompanion } from './ViewerScopedEntityCompanion.ts';
 import type { EntityTableDataCoordinator } from './internal/EntityTableDataCoordinator.ts';
@@ -38,7 +38,7 @@ const READ_EVALUATION_CONTEXT: EntityPrivacyPolicyEvaluationContext<any, any, an
  */
 export interface PolymorphicDiscriminatorFilter<TFields extends Record<string, any>> {
   readonly fieldName: keyof TFields;
-  readonly fieldValues: readonly (string | number)[];
+  readonly fieldValues: readonly string[];
 }
 
 /**
@@ -62,12 +62,37 @@ export interface ResolvedPolymorphicEntityContext<
   readonly discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>;
 }
 
+interface ResolvedPolymorphicMapping<
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+  TEntity extends ReadonlyEntity<TFields, TIDField, any, any>,
+> {
+  readonly entityClassesByValue: ReadonlyMap<
+    string,
+    PolymorphicEntityClass<TFields, TIDField, TEntity>
+  >;
+  readonly entityClasses: ReadonlySet<PolymorphicEntityClass<TFields, TIDField, TEntity>>;
+  readonly discriminatorFilter: PolymorphicDiscriminatorFilter<TFields>;
+}
+
+type PolymorphicEntityClassMappingFactory = () => Readonly<Record<string, AnyEntityClass>>;
+
 /**
  * Reusable definition for loading heterogeneous entity classes that share a single database table.
  *
- * Define once at module scope with {@link PolymorphicEntityLoader.byField}, then vend
- * request-scoped loaders with {@link loader} or {@link loaderWithAuthorizationResults} (mirroring
- * `ReadonlyEntity.loader` and `ReadonlyEntity.loaderWithAuthorizationResults`).
+ * Define once at module scope with {@link PolymorphicEntityLoader.byField}, passing a lazy factory
+ * `() => mapping` so concrete entity classes are read on first resolution rather than at module
+ * evaluation time. Then vend request-scoped loaders with {@link loader} or
+ * {@link loaderWithAuthorizationResults} (mirroring `ReadonlyEntity.loader` and
+ * `ReadonlyEntity.loaderWithAuthorizationResults`).
+ *
+ * The factory must return a plain object whose own enumerable string properties map discriminator
+ * values to concrete entity classes. It runs once on first resolution and its validated mapping
+ * and frozen `discriminatorFilter` are snapshotted: errors while calling the factory, reading
+ * entries, or validating the mapping shape or entity classes are not cached, and re-entering the
+ * same loader while reading the mapping throws. Once a valid mapping is snapshotted, the factory
+ * reference is released and subsequent viewer, coordinator, and schema checks run against that
+ * snapshot.
  *
  * Rows are fetched once through the shared `EntityDataManager` (reusing DataLoader batching,
  * read-through caching, and transactional semantics with single-class `EntityLoader` calls),
@@ -76,9 +101,9 @@ export interface ResolvedPolymorphicEntityContext<
  * absent from the mapping (or null/undefined) are skipped before authorization.
  *
  * All candidate classes must share the same `EntityConfiguration` instance, and the discriminator
- * column must be a `StringField` (including `UUIDField`), `IntField`, or `EnumField` (including
- * `StrictEnumField`) with homogeneous `string` or integer keys. Query methods are restricted to
- * the intersection of fields selected by every candidate class.
+ * column must be a `StringField` (including `UUIDField`) or `EnumField` (including
+ * `StrictEnumField`) with string keys. Query methods are restricted to the intersection of fields
+ * selected by every candidate class.
  */
 export class PolymorphicEntityLoader<
   TFields extends Record<string, any>,
@@ -90,62 +115,36 @@ export class PolymorphicEntityLoader<
     keyof TFields
   >,
 > {
-  private readonly entityClasses: ReadonlySet<PolymorphicEntityClass<TFields, TIDField, TEntity>>;
+  private getEntityClassesByValue: PolymorphicEntityClassMappingFactory | null;
+  private resolvedMapping: ResolvedPolymorphicMapping<TFields, TIDField, TEntity> | null = null;
+  private isResolvingMapping = false;
 
   private constructor(
     private readonly discriminatorField: keyof TFields,
-    private readonly entityClassesByValue: ReadonlyMap<
-      string | number,
-      PolymorphicEntityClass<TFields, TIDField, TEntity>
-    >,
+    getEntityClassesByValue: PolymorphicEntityClassMappingFactory,
   ) {
-    const uniqueEntityClasses = new Set<PolymorphicEntityClass<TFields, TIDField, TEntity>>(
-      entityClassesByValue.values(),
-    );
-    if (uniqueEntityClasses.size === 0) {
-      invariant(false, 'PolymorphicEntityLoader.byField requires at least one entity class');
-    }
-    this.entityClasses = uniqueEntityClasses;
+    this.getEntityClassesByValue = getEntityClassesByValue;
   }
 
   /**
-   * Define a polymorphic loader from a `ReadonlyMap` mapping homogeneous `string` or integer
-   * discriminator values to concrete entity classes.
-   *
-   * @param discriminatorField - homogeneous `string` or `number` discriminator field on the shared table
-   * @param entityClassesByValue - map from discriminator values to concrete entity classes
-   */
-  static byField<
-    TKey extends string | number,
-    TClass extends AnyEntityClass,
-    TDiscriminatorField extends DiscriminatorField<EntityFields<TClass>>,
-  >(
-    discriminatorField: TDiscriminatorField,
-    entityClassesByValue: ReadonlyMap<
-      TKey & NonNullable<EntityFields<TClass>[TDiscriminatorField]>,
-      (TClass & CompatibleEntityClass<TClass>) | undefined
-    >,
-  ): PolymorphicLoaderForClasses<TClass>;
-
-  /**
-   * Define a polymorphic loader that selects each row's entity class by looking up a `string`
-   * `discriminatorField` in `entityClassesByValue`. For integer discriminators (such as numeric
-   * TypeScript enums), pass a `Map` instead.
+   * Define a polymorphic loader from a lazy factory returning a plain object that selects each
+   * row's entity class by looking up a `string` `discriminatorField`. Omit excluded keys rather
+   * than mapping them to `undefined`.
    *
    * @param discriminatorField - `string` discriminator field on the shared table
-   * @param entityClassesByValue - mapping from discriminator values to concrete entity classes
+   * @param getEntityClassesByValue - factory returning a plain object from discriminator values to concrete entity classes
    */
   static byField<
-    TMap extends Readonly<Record<string, AnyEntityClass | undefined>>,
+    TMap extends Readonly<Record<string, AnyEntityClass>>,
     TDiscriminatorField extends StringDiscriminatorField<EntityFields<MappingClasses<TMap>>>,
   >(
     discriminatorField: TDiscriminatorField,
-    entityClassesByValue: TMap &
+    getEntityClassesByValue: () => TMap &
       Readonly<
         Partial<
           Record<
             NonNullable<EntityFields<MappingClasses<TMap>>[TDiscriminatorField]>,
-            CompatibleEntityClass<MappingClasses<TMap>> | undefined
+            CompatibleEntityClass<MappingClasses<TMap>>
           >
         >
       > &
@@ -164,23 +163,13 @@ export class PolymorphicEntityLoader<
 
   static byField(
     discriminatorField: string,
-    entityClassesByValue:
-      | ReadonlyMap<string | number, AnyEntityClass | undefined>
-      | Readonly<Record<string, AnyEntityClass | undefined>>,
+    getEntityClassesByValue: PolymorphicEntityClassMappingFactory,
   ): PolymorphicEntityLoader<any, any, any, any, any> {
-    // Snapshot entries so later caller mutations cannot diverge from validated candidate classes
-    // and inherited prototype properties on plain objects never participate in dispatch
-    const rawEntries: Iterable<readonly [string | number, AnyEntityClass | undefined]> =
-      entityClassesByValue instanceof Map
-        ? entityClassesByValue.entries()
-        : Object.entries(entityClassesByValue);
-    const entries = new Map<string | number, PolymorphicEntityClass<any, any>>();
-    for (const [key, entityClass] of rawEntries) {
-      if (entityClass !== undefined) {
-        entries.set(key, entityClass);
-      }
-    }
-    return new PolymorphicEntityLoader(discriminatorField, entries);
+    invariant(
+      typeof getEntityClassesByValue === 'function',
+      'PolymorphicEntityLoader.byField requires a factory function returning the discriminator mapping (pass () => mapping)',
+    );
+    return new PolymorphicEntityLoader(discriminatorField, getEntityClassesByValue);
   }
 
   /**
@@ -241,6 +230,8 @@ export class PolymorphicEntityLoader<
     viewerContext: TViewerContext,
     queryContext?: EntityQueryContext,
   ): ResolvedPolymorphicEntityContext<TFields, TIDField, TEntity, TSelectedFields> {
+    const { entityClassesByValue, entityClasses, discriminatorFilter } =
+      this.resolvedMapping ?? this.resolveMapping();
     const viewerScopedCompanionsByClass = new Map<
       PolymorphicEntityClass<TFields, TIDField>,
       ViewerScopedEntityCompanion<TFields, TIDField, any, any, any, any>
@@ -255,7 +246,7 @@ export class PolymorphicEntityLoader<
       | ViewerScopedEntityCompanion<TFields, TIDField, any, any, any, any>
       | undefined;
 
-    for (const entityClass of this.entityClasses) {
+    for (const entityClass of entityClasses) {
       const viewerScopedCompanion =
         viewerContext.getViewerScopedEntityCompanionForClass(entityClass);
       const companion = viewerScopedCompanion.entityCompanion;
@@ -269,15 +260,11 @@ export class PolymorphicEntityLoader<
       } else if (companion.tableDataCoordinator !== tableDataCoordinator) {
         invariant(
           false,
-          'PolymorphicEntityLoader requires all entity classes to share the same table, database adapter flavor, and cache adapter flavor (%s uses %s/%s/%s; %s uses %s/%s/%s)',
+          'PolymorphicEntityLoader requires all entity classes to share the same table, database adapter flavor, and cache adapter flavor (%s uses %s; %s uses %s)',
           firstEntityClass!.name,
-          coordinatorConfiguration.databaseAdapterFlavor,
-          coordinatorConfiguration.cacheAdapterFlavor,
-          coordinatorConfiguration.tableName,
+          `${coordinatorConfiguration.databaseAdapterFlavor}/${coordinatorConfiguration.cacheAdapterFlavor}/${coordinatorConfiguration.tableName}`,
           entityClass.name,
-          companionConfiguration.databaseAdapterFlavor,
-          companionConfiguration.cacheAdapterFlavor,
-          companionConfiguration.tableName,
+          `${companionConfiguration.databaseAdapterFlavor}/${companionConfiguration.cacheAdapterFlavor}/${companionConfiguration.tableName}`,
         );
       }
 
@@ -293,57 +280,11 @@ export class PolymorphicEntityLoader<
       viewerScopedCompanionsByClass.set(entityClass, viewerScopedCompanion);
     }
 
-    const discriminatorFieldDefinition = coordinatorConfiguration!.schema.get(
-      this.discriminatorField,
+    const entityConfiguration = coordinatorConfiguration!;
+    this.validateDiscriminatorForConfiguration(
+      entityConfiguration,
+      discriminatorFilter.fieldValues,
     );
-    if (!discriminatorFieldDefinition) {
-      invariant(
-        false,
-        'PolymorphicEntityLoader.byField discriminator field "%s" is not defined in schema for table "%s"',
-        String(this.discriminatorField),
-        coordinatorConfiguration!.tableName,
-      );
-    }
-    if (!(
-      discriminatorFieldDefinition instanceof StringField ||
-      discriminatorFieldDefinition instanceof IntField ||
-      discriminatorFieldDefinition instanceof EnumField
-    )) {
-      invariant(
-        false,
-        'PolymorphicEntityLoader.byField discriminator field "%s" (%s) must be a StringField, IntField, or EnumField',
-        String(this.discriminatorField),
-        discriminatorFieldDefinition.constructor.name,
-      );
-    }
-
-    let expectedKeyType: 'string' | 'number' | undefined;
-    for (const key of this.entityClassesByValue.keys()) {
-      const keyType = typeof key;
-      if (
-        (keyType !== 'string' && keyType !== 'number') ||
-        (keyType === 'number' && !Number.isInteger(key)) ||
-        !(discriminatorFieldDefinition as EntityFieldDefinition<any, any>).validateInputValue(key)
-      ) {
-        const formattedKey: string = keyType === 'string' ? JSON.stringify(key) : String(key);
-        invariant(
-          false,
-          keyType === 'string'
-            ? 'PolymorphicEntityLoader.byField discriminator key %s is not a valid value for field "%s" (pass a Map for integer discriminator keys)'
-            : 'PolymorphicEntityLoader.byField discriminator key %s is not a valid value for field "%s"',
-          formattedKey,
-          String(this.discriminatorField),
-        );
-      } else if (expectedKeyType === undefined) {
-        expectedKeyType = keyType;
-      } else if (keyType !== expectedKeyType) {
-        invariant(
-          false,
-          'PolymorphicEntityLoader.byField discriminator keys for field "%s" must be all strings or all integers (do not mix string and number keys)',
-          String(this.discriminatorField),
-        );
-      }
-    }
 
     const resolvedQueryContext =
       queryContext ?? firstViewerScopedCompanion!.getQueryContextProvider().getQueryContext();
@@ -354,25 +295,128 @@ export class PolymorphicEntityLoader<
       TSelectedFields
     >(
       resolvedQueryContext,
-      coordinatorConfiguration!,
-      this.entityClasses,
+      entityConfiguration,
+      entityClasses,
       this.discriminatorField,
-      this.entityClassesByValue,
+      entityClassesByValue,
       viewerScopedCompanionsByClass,
     );
 
     return {
       queryContext: resolvedQueryContext,
-      entityConfiguration: coordinatorConfiguration!,
-      entityClasses: this.entityClasses,
+      entityConfiguration,
+      entityClasses,
       tableDataCoordinator: tableDataCoordinator!,
       metricsAdapter: firstViewerScopedCompanion!.getMetricsAdapter(),
       constructionUtils,
-      discriminatorFilter: {
-        fieldName: this.discriminatorField,
-        fieldValues: Object.freeze(Array.from(this.entityClassesByValue.keys())),
-      },
+      discriminatorFilter,
     };
+  }
+
+  private resolveMapping(): ResolvedPolymorphicMapping<TFields, TIDField, TEntity> {
+    invariant(
+      !this.isResolvingMapping,
+      'PolymorphicEntityLoader.byField factory for field "%s" re-entered while resolving its own mapping',
+      this.discriminatorField,
+    );
+    this.isResolvingMapping = true;
+    let resolved: ResolvedPolymorphicMapping<TFields, TIDField, TEntity>;
+    try {
+      resolved = this.buildResolvedMapping();
+    } finally {
+      this.isResolvingMapping = false;
+    }
+    this.resolvedMapping = resolved;
+    this.getEntityClassesByValue = null;
+    return resolved;
+  }
+
+  private buildResolvedMapping(): ResolvedPolymorphicMapping<TFields, TIDField, TEntity> {
+    const rawMapping = this.getEntityClassesByValue!();
+    invariant(
+      typeof rawMapping === 'object' && rawMapping !== null && isPlainObject(rawMapping),
+      'PolymorphicEntityLoader.byField factory for field "%s" must return a plain object',
+      this.discriminatorField,
+    );
+
+    // Snapshot own enumerable string entries once so later caller mutations cannot diverge from
+    // validated candidate classes and inherited prototype properties never participate in dispatch
+    const entries = new Map<string, PolymorphicEntityClass<TFields, TIDField, TEntity>>();
+    for (const [key, entityClass] of Object.entries(rawMapping)) {
+      invariant(
+        entityClass !== undefined,
+        'PolymorphicEntityLoader.byField mapping for field "%s" has undefined entity class for key "%s" (omit excluded keys instead of mapping to undefined, or check for a circular import)',
+        this.discriminatorField,
+        key,
+      );
+      invariant(
+        typeof entityClass === 'function' &&
+          entityClass.prototype instanceof ReadonlyEntity &&
+          typeof (entityClass as { defineCompanionDefinition?: unknown })
+            .defineCompanionDefinition === 'function',
+        'PolymorphicEntityLoader.byField mapping for field "%s" has invalid entity class for key "%s" (expected an entity class constructor with static defineCompanionDefinition)',
+        this.discriminatorField,
+        key,
+      );
+      entries.set(key, entityClass as PolymorphicEntityClass<TFields, TIDField, TEntity>);
+    }
+
+    const entityClasses = new Set<PolymorphicEntityClass<TFields, TIDField, TEntity>>(
+      entries.values(),
+    );
+    invariant(
+      entityClasses.size > 0,
+      'PolymorphicEntityLoader.byField requires at least one entity class',
+    );
+
+    return {
+      entityClassesByValue: entries,
+      entityClasses,
+      discriminatorFilter: Object.freeze({
+        fieldName: this.discriminatorField,
+        fieldValues: Object.freeze(Array.from(entries.keys())),
+      }),
+    };
+  }
+
+  private validateDiscriminatorForConfiguration(
+    entityConfiguration: EntityConfiguration<TFields, TIDField>,
+    discriminatorKeys: readonly string[],
+  ): void {
+    const discriminatorFieldDefinition = entityConfiguration.schema.get(this.discriminatorField);
+    if (!discriminatorFieldDefinition) {
+      invariant(
+        false,
+        'PolymorphicEntityLoader.byField discriminator field "%s" is not defined in schema for table "%s"',
+        this.discriminatorField,
+        entityConfiguration.tableName,
+      );
+    }
+    if (!(
+      discriminatorFieldDefinition instanceof StringField ||
+      discriminatorFieldDefinition instanceof EnumField
+    )) {
+      invariant(
+        false,
+        'PolymorphicEntityLoader.byField discriminator field "%s" (%s) must be a StringField or EnumField',
+        this.discriminatorField,
+        discriminatorFieldDefinition.constructor.name,
+      );
+    }
+
+    for (let i = 0; i < discriminatorKeys.length; i++) {
+      const key = discriminatorKeys[i]!;
+      if (
+        !(discriminatorFieldDefinition as EntityFieldDefinition<any, any>).validateInputValue(key)
+      ) {
+        invariant(
+          false,
+          'PolymorphicEntityLoader.byField discriminator key "%s" is not a valid value for field "%s"',
+          key,
+          this.discriminatorField,
+        );
+      }
+    }
   }
 }
 
@@ -393,7 +437,7 @@ class PolymorphicEntityConstructionUtils<
     private readonly entityClasses: ReadonlySet<PolymorphicEntityClass<TFields, TIDField, TEntity>>,
     private readonly discriminatorField: keyof TFields,
     private readonly entityClassesByValue: ReadonlyMap<
-      string | number,
+      string,
       PolymorphicEntityClass<TFields, TIDField>
     >,
     private readonly viewerScopedCompanionsByClass: ReadonlyMap<
@@ -455,7 +499,7 @@ class PolymorphicEntityConstructionUtils<
     row: Readonly<TFields>,
   ): PolymorphicEntityClass<TFields, TIDField> | null {
     const value: unknown = row[this.discriminatorField];
-    if (!isDiscriminatorKeyValue(value)) {
+    if (typeof value !== 'string') {
       return null;
     }
     return this.entityClassesByValue.get(value) ?? null;
@@ -533,9 +577,7 @@ export type PolymorphicLoaderForClasses<TClass extends AnyEntityClass> = Polymor
 /** @internal */
 export type MappingKeys<TMap> = TMap extends unknown ? keyof TMap : never;
 /** @internal */
-export type MappingClasses<TMap> = TMap extends unknown
-  ? Exclude<TMap[keyof TMap], undefined>
-  : never;
+export type MappingClasses<TMap> = TMap extends unknown ? TMap[keyof TMap] : never;
 
 /** @internal */
 export type StringDiscriminatorField<TFields extends Record<string, any>> = {
@@ -546,17 +588,7 @@ export type StringDiscriminatorField<TFields extends Record<string, any>> = {
       : never;
 }[keyof TFields];
 
-/** @internal */
-export type DiscriminatorField<TFields extends Record<string, any>> = {
-  [K in keyof TFields]-?: [NonNullable<TFields[K]>] extends [never]
-    ? never
-    : [NonNullable<TFields[K]>] extends [string]
-      ? K
-      : [NonNullable<TFields[K]>] extends [number]
-        ? K
-        : never;
-}[keyof TFields];
-
-function isDiscriminatorKeyValue(value: unknown): value is string | number {
-  return typeof value === 'string' || typeof value === 'number';
+function isPlainObject(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
 }

@@ -15,7 +15,6 @@ import {
   computeIfAbsent,
   EntityNotFoundError,
   EnumField,
-  IntField,
   mapMap,
   resolveEntityClassTarget,
   SingleFieldValueHolder,
@@ -857,11 +856,6 @@ export class AuthorizationResultBasedSQLQueryBuilder<
   }
 }
 
-// Bound numeric discriminators to signed 32-bit integers so narrower integer columns such as
-// 2-byte smallint fit while 64-bit bigint (which pg parses as strings) is excluded
-const POSTGRES_INT4_MIN = -2147483648;
-const POSTGRES_INT4_MAX = 2147483647;
-
 function validatePostgresDiscriminatorFilter<
   TFields extends Record<string, any>,
   TIDField extends keyof TFields,
@@ -875,24 +869,15 @@ function validatePostgresDiscriminatorFilter<
     fieldDefinition &&
       (fieldDefinition.constructor === StringField ||
         fieldDefinition.constructor === UUIDField ||
-        fieldDefinition.constructor === IntField ||
         fieldDefinition.constructor === StrictEnumField ||
         fieldDefinition.constructor === EnumField),
-    `polymorphicKnexLoader requires discriminator field "${String(fieldName)}" to be a built-in StringField, UUIDField, IntField, EnumField, or StrictEnumField`,
+    `polymorphicKnexLoader requires discriminator field "${String(fieldName)}" to be a built-in StringField, UUIDField, EnumField, or StrictEnumField`,
   );
   const fieldValues = Object.freeze([...discriminatorFilter.fieldValues]);
   assert(fieldValues.length > 0, 'Polymorphic discriminator filter must not be empty');
-  const allStrings = fieldValues.every((value) => typeof value === 'string');
-  const allInt32 = fieldValues.every(
-    (value) =>
-      typeof value === 'number' &&
-      Number.isInteger(value) &&
-      value >= POSTGRES_INT4_MIN &&
-      value <= POSTGRES_INT4_MAX,
-  );
   assert(
-    allStrings || allInt32,
-    `polymorphicKnexLoader requires discriminator values for field "${String(fieldName)}" to be either all strings or all signed 32-bit integers`,
+    fieldValues.every((value) => typeof value === 'string'),
+    `polymorphicKnexLoader requires discriminator values for field "${String(fieldName)}" to be strings`,
   );
   return Object.freeze({ fieldName, fieldValues });
 }

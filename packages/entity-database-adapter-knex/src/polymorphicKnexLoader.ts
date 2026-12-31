@@ -24,11 +24,10 @@ import { getKnexDataManager } from './internal/getKnexDataManager.ts';
  * including unmapped subtypes.
  *
  * SQL pushdown requires the discriminator column to be a built-in `StringField`, `UUIDField`,
- * `IntField`, `EnumField`, or `StrictEnumField` with homogeneous `string` or signed 32-bit
- * integer keys backed by an exact-equality PostgreSQL column (`text`, `varchar`, `uuid`,
- * `integer`, `smallint`, or PostgreSQL `ENUM`). Mapped keys must fit the physical column range
- * and round-trip through the PostgreSQL driver unchanged in value and primitive type (use
- * `UUIDField` rather than `StringField` for `uuid` columns).
+ * `EnumField`, or `StrictEnumField` with string keys backed by an exact-equality PostgreSQL
+ * column (`text`, `varchar`, `uuid`, or PostgreSQL `ENUM`). Mapped keys must round-trip through
+ * the PostgreSQL driver unchanged in value and primitive type (use `UUIDField` rather than
+ * `StringField` for `uuid` columns).
  *
  * @param polymorphicLoader - reusable `PolymorphicEntityLoader` definition
  * @param viewerContext - viewer context of loading user

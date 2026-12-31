@@ -372,16 +372,16 @@ class RobotEntity extends Entity<SharedActorFields, 'id', ActorViewerContext, Ro
   }
 }
 
-const AllActorEntities = PolymorphicEntityLoader.byField('kind', {
+const AllActorEntities = PolymorphicEntityLoader.byField('kind', () => ({
   [ActorKind.USER]: RegularUserEntity,
   [ActorKind.SSO]: SSOUserEntity,
   [ActorKind.ROBOT]: RobotEntity,
-});
+}));
 
-const HumanActorEntities = PolymorphicEntityLoader.byField('kind', {
+const HumanActorEntities = PolymorphicEntityLoader.byField('kind', () => ({
   [ActorKind.USER]: RegularUserEntity,
   [ActorKind.SSO]: SSOUserEntity,
-});
+}));
 
 class DifferentIdFieldActorPrivacyPolicy extends EntityPrivacyPolicy<
   SharedActorFields,
@@ -591,11 +591,10 @@ describe(PolymorphicEntityLoader, () => {
         AuthorizationResultBasedEntityLoader,
       );
 
-      const mixedLoader = PolymorphicEntityLoader.byField('kind', {
+      const mixedLoader = PolymorphicEntityLoader.byField('kind', () => ({
         [ActorKind.USER]: RegularUserEntity,
-        [ActorKind.SSO]: undefined,
         [ActorKind.ROBOT]: ReadonlyRobotEntity,
-      }).loader(viewerContext);
+      })).loader(viewerContext);
       expect(await mixedLoader.loadByIDAsync(user.getID())).toBeInstanceOf(RegularUserEntity);
       expect(await mixedLoader.loadByIDNullableAsync(ssoUser.getID())).toBeNull();
       expect(await mixedLoader.loadByIDAsync(robot.getID())).toBeInstanceOf(ReadonlyRobotEntity);
@@ -604,10 +603,10 @@ describe(PolymorphicEntityLoader, () => {
       expect(mixedBatch.get(robot.getID())).toBeInstanceOf(ReadonlyRobotEntity);
 
       // Mapping multiple keys to the same class deduplicates candidate companions
-      const multiKeyLoader = PolymorphicEntityLoader.byField('groupId', {
+      const multiKeyLoader = PolymorphicEntityLoader.byField('groupId', () => ({
         'group-1': RegularUserEntity,
         'group-2': RegularUserEntity,
-      }).loader(viewerContext);
+      })).loader(viewerContext);
       expect(await multiKeyLoader.loadByIDAsync(user.getID())).toStrictEqual(user);
     });
   });
@@ -700,9 +699,9 @@ describe(PolymorphicEntityLoader, () => {
       ]);
       expect(await allLoader.loadManyByFieldEqualingAsync('groupId', 'missing-group')).toEqual([]);
 
-      const robotOnlyLoader = PolymorphicEntityLoader.byField('kind', {
+      const robotOnlyLoader = PolymorphicEntityLoader.byField('kind', () => ({
         [ActorKind.ROBOT]: RobotEntity,
-      }).loader(viewerContext);
+      })).loader(viewerContext);
       expect(
         await robotOnlyLoader.loadManyByFieldEqualingAsync('groupId', 'group-a'),
       ).toStrictEqual([robot]);
@@ -750,9 +749,9 @@ describe(PolymorphicEntityLoader, () => {
       expect(mixedResults[3]!.enforceValue().getID()).toBe(secondUser.getID());
 
       // All rows unmatched in multi-row batch yields empty array
-      const unmatchedLoader = PolymorphicEntityLoader.byField('groupId', {
+      const unmatchedLoader = PolymorphicEntityLoader.byField('groupId', () => ({
         'other-group': RegularUserEntity,
-      }).loader(viewerContext);
+      })).loader(viewerContext);
       expect(await unmatchedLoader.loadManyByFieldEqualingAsync('groupId', 'group-a')).toEqual([]);
 
       // Date object keys survive array mutation in flight; empty input yields empty map
@@ -827,9 +826,9 @@ describe(PolymorphicEntityLoader, () => {
         .setField('floatKind', 2.5)
         .setField('mixedKind', '1')
         .createAsync();
-      const userOnlyDefinition = PolymorphicEntityLoader.byField('kind', {
+      const userOnlyDefinition = PolymorphicEntityLoader.byField('kind', () => ({
         [ActorKind.USER]: RegularUserEntity,
-      });
+      }));
       await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
         'postgres',
         async (queryContext) => {
@@ -949,112 +948,516 @@ describe(PolymorphicEntityLoader, () => {
     });
   });
 
-  describe('Map discriminators, invariants, and validation', () => {
-    it('supports Map for integer discriminators, snapshots inputs, and ignores prototype keys', async () => {
+  describe('invariants and validation', () => {
+    it('snapshots plain object inputs, ignores prototype keys, and skips null/non-string rows', async () => {
       const companionProvider = createUnitTestEntityCompanionProvider();
       const { viewerContext, user, ssoUser } = await seedActorsAsync(companionProvider);
 
-      const numericMap = new Map<
-        number,
-        typeof RegularUserEntity | typeof SSOUserEntity | undefined
-      >([
-        [1, RegularUserEntity],
-        [2, SSOUserEntity],
-        [3, undefined],
-      ]);
-      const numericDef = PolymorphicEntityLoader.byField('numericKind', numericMap);
-      numericMap.set(1, SSOUserEntity);
-      numericMap.delete(2);
+      const mutableMapping: Partial<
+        Record<ActorKind, typeof RegularUserEntity | typeof SSOUserEntity>
+      > = {
+        [ActorKind.USER]: RegularUserEntity,
+        [ActorKind.SSO]: SSOUserEntity,
+      };
+      const snapshotDef = PolymorphicEntityLoader.byField('kind', () => mutableMapping);
 
-      const numericLoader = numericDef.loader(viewerContext);
-      expect(await numericLoader.loadByIDAsync(user.getID())).toStrictEqual(user);
-      expect(await numericLoader.loadByIDAsync(ssoUser.getID())).toStrictEqual(ssoUser);
+      const loader = snapshotDef.loader(viewerContext);
+      // Mutating the returned object after first resolution does not affect the snapshot
+      mutableMapping[ActorKind.USER] = SSOUserEntity;
+      delete mutableMapping[ActorKind.SSO];
+      const loaderAfterMutation = snapshotDef.loader(viewerContext);
+      expect(await loader.loadByIDAsync(user.getID())).toStrictEqual(user);
+      expect(await loader.loadByIDAsync(ssoUser.getID())).toStrictEqual(ssoUser);
+      expect(await loaderAfterMutation.loadByIDAsync(user.getID())).toStrictEqual(user);
+      expect(await loaderAfterMutation.loadByIDAsync(ssoUser.getID())).toStrictEqual(ssoUser);
 
       // Null discriminator row is skipped cleanly
-      const nullNumericUser = await RegularUserEntity.creator(viewerContext)
+      const nullEmailUser = await RegularUserEntity.creator(viewerContext)
         .setField('id', uuidv4())
         .setField('kind', ActorKind.USER)
         .setField('groupId', 'toString')
-        .setField('username', 'null-num')
+        .setField('username', 'null-email')
         .setField('email', null)
         .setField('createdAt', new Date())
         .setField('numericKind', null)
         .setField('floatKind', null)
         .setField('mixedKind', null)
         .createAsync();
-      expect(await numericLoader.loadByIDNullableAsync(nullNumericUser.getID())).toBeNull();
+      const emailLoader = PolymorphicEntityLoader.byField('email', () => ({
+        'a@example.com': RegularUserEntity,
+      })).loader(viewerContext);
+      expect(await emailLoader.loadByIDNullableAsync(nullEmailUser.getID())).toBeNull();
 
       // Inherited prototype keys do not match unless explicitly present as own enumerable properties
-      const absentProtoLoader = PolymorphicEntityLoader.byField('groupId', {
+      const absentProtoLoader = PolymorphicEntityLoader.byField('groupId', () => ({
         'other-group': RegularUserEntity,
-      }).loader(viewerContext);
-      expect(await absentProtoLoader.loadByIDNullableAsync(nullNumericUser.getID())).toBeNull();
+      })).loader(viewerContext);
+      expect(await absentProtoLoader.loadByIDNullableAsync(nullEmailUser.getID())).toBeNull();
 
-      const explicitProtoLoader = PolymorphicEntityLoader.byField('groupId', {
+      const explicitProtoLoader = PolymorphicEntityLoader.byField('groupId', () => ({
         toString: RegularUserEntity,
-      }).loader(viewerContext);
-      expect(await explicitProtoLoader.loadByIDAsync(nullNumericUser.getID())).toStrictEqual(
-        nullNumericUser,
+      })).loader(viewerContext);
+      expect(await explicitProtoLoader.loadByIDAsync(nullEmailUser.getID())).toStrictEqual(
+        nullEmailUser,
       );
     });
 
-    it('enforces shared EntityConfiguration, supported discriminator fields, homogeneous keys, and input validation', async () => {
+    it('resolves the mapping lazily once, rejects re-entrancy, and does not cache failures', async () => {
       const companionProvider = createUnitTestEntityCompanionProvider();
       const { viewerContext, user } = await seedActorsAsync(companionProvider);
 
-      // Empty definition fails at definition time
-      expect(() => PolymorphicEntityLoader.byField('kind', {} as any)).toThrow(
-        'PolymorphicEntityLoader.byField requires at least one entity class',
+      // Passing a non-function to byField fails immediately at definition time
+      expect(() =>
+        PolymorphicEntityLoader.byField('kind', { [ActorKind.USER]: RegularUserEntity } as any),
+      ).toThrow('PolymorphicEntityLoader.byField requires a factory function');
+
+      // Lazy factory supports forward-declared classes (circular module patterns) and runs once
+      let factoryCalls = 0;
+      let lateBoundUserClass: typeof RegularUserEntity | undefined;
+      const forwardDeclaredDef = PolymorphicEntityLoader.byField('kind', () => {
+        factoryCalls++;
+        return { [ActorKind.USER]: lateBoundUserClass! };
+      });
+      expect(factoryCalls).toBe(0);
+      lateBoundUserClass = RegularUserEntity;
+      expect(
+        await forwardDeclaredDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+      expect(
+        await forwardDeclaredDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+      expect(factoryCalls).toBe(1);
+
+      // Throws from the factory are not cached, so a subsequent call can succeed
+      let shouldFailFactory = true;
+      const retryableDef = PolymorphicEntityLoader.byField('kind', () => {
+        if (shouldFailFactory) {
+          throw new Error('transient factory failure');
+        }
+        return { [ActorKind.USER]: RegularUserEntity };
+      });
+      expect(() => retryableDef.loader(viewerContext)).toThrow('transient factory failure');
+      shouldFailFactory = false;
+      expect(await retryableDef.loader(viewerContext).loadByIDAsync(user.getID())).toStrictEqual(
+        user,
       );
 
-      // Unknown or unsupported discriminator fields fail fast
+      // Direct, getter, and candidate-proxy re-entrancy throw and remain retryable
+      let reenterDirectly = true;
+      const directReentrantDef: ReturnType<typeof PolymorphicEntityLoader.byField> =
+        PolymorphicEntityLoader.byField('kind', () => {
+          if (reenterDirectly) {
+            directReentrantDef.loader(viewerContext);
+          }
+          return { [ActorKind.USER]: RegularUserEntity };
+        });
+      expect(() => directReentrantDef.loader(viewerContext)).toThrow(
+        're-entered while resolving its own mapping',
+      );
+      reenterDirectly = false;
+      expect(
+        await directReentrantDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+
+      let reenterInGetter = true;
+      const getterReentrantDef: ReturnType<typeof PolymorphicEntityLoader.byField> =
+        PolymorphicEntityLoader.byField('kind', () => ({
+          get [ActorKind.USER](): typeof RegularUserEntity {
+            if (reenterInGetter) {
+              getterReentrantDef.loader(viewerContext);
+            }
+            return RegularUserEntity;
+          },
+        }));
+      expect(() => getterReentrantDef.loader(viewerContext)).toThrow(
+        're-entered while resolving its own mapping',
+      );
+      reenterInGetter = false;
+      expect(
+        await getterReentrantDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+
+      let reenterInCandidateProxy = true;
+      const candidateProxy = new Proxy(RegularUserEntity, {
+        get(target, property, receiver): unknown {
+          if (reenterInCandidateProxy && property === 'defineCompanionDefinition') {
+            candidateProxyReentrantDef.loader(viewerContext);
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      const candidateProxyReentrantDef: ReturnType<typeof PolymorphicEntityLoader.byField> =
+        PolymorphicEntityLoader.byField('kind', () => ({ [ActorKind.USER]: candidateProxy }));
+      expect(() => candidateProxyReentrantDef.loader(viewerContext)).toThrow(
+        're-entered while resolving its own mapping',
+      );
+      reenterInCandidateProxy = false;
+      expect(
+        await candidateProxyReentrantDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+
+      // Non-plain objects (including Map/Set/Date/RegExp) are rejected; null-prototype objects work
+      const setWithProp = Object.assign(new Set(), { [ActorKind.USER]: RegularUserEntity });
+      const dateWithProp = Object.assign(new Date(), { [ActorKind.USER]: RegularUserEntity });
+      const regexWithProp = Object.assign(/a/, { [ActorKind.USER]: RegularUserEntity });
+      for (const badReturn of [
+        null,
+        undefined,
+        'not-an-object',
+        [RegularUserEntity],
+        new Map([[ActorKind.USER, RegularUserEntity]]),
+        setWithProp,
+        dateWithProp,
+        regexWithProp,
+      ]) {
+        expect(() =>
+          PolymorphicEntityLoader.byField('kind', () => badReturn as any).loader(viewerContext),
+        ).toThrow('must return a plain object');
+      }
+      const nullProtoMapping = Object.assign(Object.create(null), {
+        [ActorKind.USER]: RegularUserEntity,
+      });
+      expect(
+        await PolymorphicEntityLoader.byField('kind', () => nullProtoMapping)
+          .loader(viewerContext)
+          .loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+
+      // Explicit undefined values fail fast without caching and succeed once fixed
+      let includeUndefinedObject = true;
+      const retryAfterUndefinedObjDef = PolymorphicEntityLoader.byField('kind', () =>
+        includeUndefinedObject
+          ? ({ [ActorKind.USER]: RegularUserEntity, [ActorKind.SSO]: undefined } as any)
+          : { [ActorKind.USER]: RegularUserEntity },
+      );
+      expect(() => retryAfterUndefinedObjDef.loader(viewerContext)).toThrow(
+        'PolymorphicEntityLoader.byField mapping for field "kind" has undefined entity class for key "sso"',
+      );
+      includeUndefinedObject = false;
+      expect(
+        await retryAfterUndefinedObjDef.loader(viewerContext).loadByIDAsync(user.getID()),
+      ).toStrictEqual(user);
+
+      // Non-entity constructors, arrow functions, and abstract base classes fail before companion
+      // lookup and retry cleanly
+      const arrowWithDefine = Object.assign(() => RegularUserEntity, {
+        defineCompanionDefinition: RegularUserEntity.defineCompanionDefinition,
+      });
+      class NotAnEntity {}
+      class NotAnEntityWithDefine {
+        static defineCompanionDefinition = RegularUserEntity.defineCompanionDefinition;
+      }
+      const getCompanionSpy = jest.spyOn(companionProvider, 'getCompanionForEntity');
+      try {
+        for (const badCandidate of [
+          null,
+          () => RegularUserEntity,
+          arrowWithDefine,
+          NotAnEntity,
+          NotAnEntityWithDefine,
+          Entity,
+          ReadonlyEntity,
+        ]) {
+          let returnBadCandidate = true;
+          const retryableCandidateDef = PolymorphicEntityLoader.byField('kind', () => ({
+            [ActorKind.USER]: (returnBadCandidate ? badCandidate : RegularUserEntity) as any,
+          }));
+          getCompanionSpy.mockClear();
+          expect(() => retryableCandidateDef.loader(viewerContext)).toThrow(
+            'PolymorphicEntityLoader.byField mapping for field "kind" has invalid entity class for key "user" (expected an entity class constructor with static defineCompanionDefinition)',
+          );
+          expect(getCompanionSpy).not.toHaveBeenCalled();
+
+          returnBadCandidate = false;
+          expect(
+            await retryableCandidateDef.loader(viewerContext).loadByIDAsync(user.getID()),
+          ).toStrictEqual(user);
+        }
+      } finally {
+        getCompanionSpy.mockRestore();
+      }
+    });
+
+    it('reuses frozen discriminatorFilter while validating live discriminator rules on each resolution', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext1 = new ActorViewerContext(companionProvider, new Set([ActorKind.USER]));
+      const viewerContext2 = new ActorViewerContext(companionProvider, new Set([ActorKind.SSO]));
+
+      const memoizedDef = PolymorphicEntityLoader.byField('kind', () => ({
+        [ActorKind.USER]: RegularUserEntity,
+        [ActorKind.SSO]: SSOUserEntity,
+      }));
+      const resolved1 = memoizedDef.resolveForViewer(viewerContext1);
+      const resolved2 = memoizedDef.resolveForViewer(viewerContext2);
+      expect(resolved1.discriminatorFilter).toBe(resolved2.discriminatorFilter);
+      expect(Object.isFrozen(resolved1.discriminatorFilter)).toBe(true);
+      expect(Object.isFrozen(resolved1.discriminatorFilter.fieldValues)).toBe(true);
+      expect(resolved1.discriminatorFilter).toEqual({
+        fieldName: 'kind',
+        fieldValues: [ActorKind.USER, ActorKind.SSO],
+      });
+
+      // The same loader definition validates each provider's configuration independently
+      const validConfig = new EntityConfiguration<SharedActorFields, 'id'>({
+        idField: 'id',
+        tableName: 'shared_actors_per_config',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          kind: new StringField({ columnName: 'kind' }),
+          groupId: new StringField({ columnName: 'group_id' }),
+          username: new StringField({ columnName: 'username' }),
+          email: new StringField({ columnName: 'email' }),
+          createdAt: new DateField({ columnName: 'created_at' }),
+          numericKind: new IntField({ columnName: 'numeric_kind' }),
+          floatKind: new FloatField({ columnName: 'float_kind' }),
+          mixedKind: new EnumField({ columnName: 'mixed_kind' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+      const incompatibleConfig = new EntityConfiguration<SharedActorFields, 'id'>({
+        idField: 'id',
+        tableName: 'shared_actors_per_config',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          kind: new FloatField({ columnName: 'kind' }) as any,
+          groupId: new StringField({ columnName: 'group_id' }),
+          username: new StringField({ columnName: 'username' }),
+          email: new StringField({ columnName: 'email' }),
+          createdAt: new DateField({ columnName: 'created_at' }),
+          numericKind: new IntField({ columnName: 'numeric_kind' }),
+          floatKind: new FloatField({ columnName: 'float_kind' }),
+          mixedKind: new EnumField({ columnName: 'mixed_kind' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+      let activeConfig = validConfig;
+      class AllowAllSharedActorPolicy<
+        TEntity extends Entity<SharedActorFields, 'id', ActorViewerContext>,
+      > extends EntityPrivacyPolicy<SharedActorFields, 'id', ActorViewerContext, TEntity> {
+        protected override readonly createRules = [
+          new AlwaysAllowPrivacyPolicyRule<SharedActorFields, 'id', ActorViewerContext, TEntity>(),
+        ];
+        protected override readonly readRules = [
+          new AlwaysAllowPrivacyPolicyRule<SharedActorFields, 'id', ActorViewerContext, TEntity>(),
+        ];
+      }
+      class ProviderScopedConfigEntity extends Entity<SharedActorFields, 'id', ActorViewerContext> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedActorFields,
+          'id',
+          ActorViewerContext,
+          ProviderScopedConfigEntity,
+          AllowAllSharedActorPolicy<ProviderScopedConfigEntity>
+        > {
+          return {
+            entityClass: ProviderScopedConfigEntity,
+            entityConfiguration: activeConfig,
+            privacyPolicyClass: AllowAllSharedActorPolicy,
+            mustBeScopedToProvider: true,
+          };
+        }
+      }
+      const perConfigDef = PolymorphicEntityLoader.byField('kind', () => ({
+        [ActorKind.USER]: ProviderScopedConfigEntity,
+      }));
+      const validProvider = createUnitTestEntityCompanionProvider();
+      const invalidProvider = createUnitTestEntityCompanionProvider();
       expect(() =>
-        PolymorphicEntityLoader.byField('nonexistent' as any, {
+        perConfigDef.resolveForViewer(new ActorViewerContext(validProvider, new Set())),
+      ).not.toThrow();
+      activeConfig = incompatibleConfig;
+      expect(() =>
+        perConfigDef.resolveForViewer(new ActorViewerContext(invalidProvider, new Set())),
+      ).toThrow('discriminator field "kind" (FloatField) must be a StringField or EnumField');
+
+      // Dynamic custom subclasses, pre-installed and late-installed overrides, and Proxy-backed
+      // validators are all re-evaluated on every resolution
+      const enabledKinds = new Set<string>([ActorKind.USER]);
+      class DynamicKindField extends StringField<false> {
+        protected override validateInputValueInternal(value: string): boolean {
+          return super.validateInputValueInternal(value) && enabledKinds.has(value);
+        }
+      }
+      const makeActorConfig = (
+        tableName: string,
+        kindField: StringField<false>,
+      ): EntityConfiguration<SharedActorFields, 'id'> =>
+        new EntityConfiguration<SharedActorFields, 'id'>({
+          idField: 'id',
+          tableName,
+          schema: {
+            id: new UUIDField({ columnName: 'id', cache: true }),
+            kind: kindField,
+            groupId: new StringField({ columnName: 'group_id' }),
+            username: new StringField({ columnName: 'username' }),
+            email: new StringField({ columnName: 'email' }),
+            createdAt: new DateField({ columnName: 'created_at' }),
+            numericKind: new IntField({ columnName: 'numeric_kind' }),
+            floatKind: new FloatField({ columnName: 'float_kind' }),
+            mixedKind: new EnumField({ columnName: 'mixed_kind' }),
+          },
+          databaseAdapterFlavor: 'postgres',
+          cacheAdapterFlavor: 'redis',
+        });
+
+      const dynamicConfig = makeActorConfig(
+        'dynamic_actors',
+        new DynamicKindField({ columnName: 'kind' }),
+      );
+      class DynamicActorEntity extends Entity<SharedActorFields, 'id', ActorViewerContext> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedActorFields,
+          'id',
+          ActorViewerContext,
+          DynamicActorEntity,
+          AllowAllSharedActorPolicy<DynamicActorEntity>
+        > {
+          return {
+            entityClass: DynamicActorEntity,
+            entityConfiguration: dynamicConfig,
+            privacyPolicyClass: AllowAllSharedActorPolicy,
+          };
+        }
+      }
+      const dynamicDef = PolymorphicEntityLoader.byField('kind', () => ({
+        [ActorKind.USER]: DynamicActorEntity,
+      }));
+      const dynamicProvider = createUnitTestEntityCompanionProvider();
+      const dynamicViewer = new ActorViewerContext(dynamicProvider, new Set());
+      const createdDynamic = await DynamicActorEntity.creator(dynamicViewer)
+        .setField('kind', ActorKind.USER)
+        .setField('groupId', 'g1')
+        .setField('username', 'dyn')
+        .setField('email', null)
+        .setField('createdAt', new Date())
+        .setField('numericKind', null)
+        .setField('floatKind', null)
+        .setField('mixedKind', null)
+        .createAsync();
+      expect(
+        await dynamicDef.loader(dynamicViewer).loadByIDAsync(createdDynamic.getID()),
+      ).toStrictEqual(createdDynamic);
+
+      enabledKinds.delete(ActorKind.USER);
+      expect(() => dynamicDef.loader(dynamicViewer)).toThrow(
+        'discriminator key "user" is not a valid value for field "kind"',
+      );
+
+      enabledKinds.add(ActorKind.USER);
+      expect(
+        await dynamicDef.loader(dynamicViewer).loadByIDAsync(createdDynamic.getID()),
+      ).toStrictEqual(createdDynamic);
+
+      // Own-property overrides installed before or after first resolution take effect immediately
+      for (const installAfterFirstResolve of [false, true]) {
+        let allowOverride = true;
+        const overriddenKindField = new StringField<false>({ columnName: 'kind' });
+        const installOverride = (): void => {
+          overriddenKindField.validateInputValue = (value) =>
+            typeof value === 'string' && allowOverride;
+        };
+        if (!installAfterFirstResolve) {
+          installOverride();
+        }
+        const overriddenConfig = makeActorConfig(
+          installAfterFirstResolve ? 'late_overridden_actors' : 'early_overridden_actors',
+          overriddenKindField,
+        );
+        const OverriddenActorEntity = createConfiguredEntityClass(
+          'OverriddenActorEntity',
+          overriddenConfig,
+        );
+        const overriddenDef = PolymorphicEntityLoader.byField('kind', () => ({
+          [ActorKind.USER]: OverriddenActorEntity,
+        }));
+        const overriddenViewer = new ActorViewerContext(
+          createUnitTestEntityCompanionProvider(),
+          new Set(),
+        );
+        expect(() => overriddenDef.resolveForViewer(overriddenViewer)).not.toThrow();
+        if (installAfterFirstResolve) {
+          installOverride();
+        }
+        allowOverride = false;
+        expect(() => overriddenDef.resolveForViewer(overriddenViewer)).toThrow(
+          'discriminator key "user" is not a valid value for field "kind"',
+        );
+      }
+
+      // Proxy-backed validators forwarding prototype and own-property queries also re-evaluate
+      let allowProxyValidator = true;
+      const proxiedKindField = new Proxy(new StringField<false>({ columnName: 'kind' }), {
+        get(target, property, receiver): unknown {
+          if (property === 'validateInputValue') {
+            return (value: unknown) => typeof value === 'string' && allowProxyValidator;
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      const proxiedConfig = makeActorConfig('proxied_actors', proxiedKindField);
+      const ProxiedActorEntity = createConfiguredEntityClass('ProxiedActorEntity', proxiedConfig);
+      const proxiedDef = PolymorphicEntityLoader.byField('kind', () => ({
+        [ActorKind.USER]: ProxiedActorEntity,
+      }));
+      const proxiedViewer = new ActorViewerContext(
+        createUnitTestEntityCompanionProvider(),
+        new Set(),
+      );
+      expect(() => proxiedDef.resolveForViewer(proxiedViewer)).not.toThrow();
+      allowProxyValidator = false;
+      expect(() => proxiedDef.resolveForViewer(proxiedViewer)).toThrow(
+        'discriminator key "user" is not a valid value for field "kind"',
+      );
+
+      // Failed schema validation is never cached for that EntityConfiguration
+      const invalidFieldDef = PolymorphicEntityLoader.byField(
+        'floatKind' as any,
+        () => ({ '1': RegularUserEntity }) as any,
+      );
+      expect(() => invalidFieldDef.loader(viewerContext1)).toThrow(
+        'discriminator field "floatKind" (FloatField) must be a StringField or EnumField',
+      );
+      expect(() => invalidFieldDef.loader(viewerContext2)).toThrow(
+        'discriminator field "floatKind" (FloatField) must be a StringField or EnumField',
+      );
+    });
+
+    it('enforces shared EntityConfiguration, supported discriminator fields, and input validation', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const { viewerContext, user } = await seedActorsAsync(companionProvider);
+
+      // Empty definition fails at first resolution
+      expect(() =>
+        PolymorphicEntityLoader.byField('kind', () => ({}) as any).loader(viewerContext),
+      ).toThrow('PolymorphicEntityLoader.byField requires at least one entity class');
+
+      // Unknown or unsupported discriminator fields (including IntField and FloatField) fail fast
+      expect(() =>
+        PolymorphicEntityLoader.byField('nonexistent' as any, () => ({
           x: RegularUserEntity,
-        }).loader(viewerContext),
+        })).loader(viewerContext),
       ).toThrow('discriminator field "nonexistent" is not defined in schema');
       expect(() =>
         PolymorphicEntityLoader.byField(
           'floatKind' as any,
-          new Map([[1, RegularUserEntity]]),
+          () => ({ '1': RegularUserEntity }) as any,
         ).loader(viewerContext),
-      ).toThrow(
-        'discriminator field "floatKind" (FloatField) must be a StringField, IntField, or EnumField',
-      );
-
-      // Invalid keys, non-integer keys, and mixed string/number keys fail fast
+      ).toThrow('discriminator field "floatKind" (FloatField) must be a StringField or EnumField');
       expect(() =>
         PolymorphicEntityLoader.byField(
           'numericKind' as any,
-          {
-            '1': RegularUserEntity,
-          } as any,
+          () => ({ '1': RegularUserEntity }) as any,
         ).loader(viewerContext),
-      ).toThrow(
-        'discriminator key "1" is not a valid value for field "numericKind" (pass a Map for integer discriminator keys)',
-      );
+      ).toThrow('discriminator field "numericKind" (IntField) must be a StringField or EnumField');
+
+      // Invalid string keys for stricter string fields (such as UUIDField) fail fast
       expect(() =>
-        PolymorphicEntityLoader.byField('numericKind', new Map([[1.5, RegularUserEntity]])).loader(
+        PolymorphicEntityLoader.byField('id', () => ({ 'not-a-uuid': RegularUserEntity })).loader(
           viewerContext,
         ),
-      ).toThrow('discriminator key 1.5 is not a valid value for field "numericKind"');
-      expect(() =>
-        PolymorphicEntityLoader.byField(
-          'kind',
-          new Map<any, any>([[undefined, RegularUserEntity]]),
-        ).loader(viewerContext),
-      ).toThrow('discriminator key undefined is not a valid value for field "kind"');
-      expect(() =>
-        PolymorphicEntityLoader.byField(
-          'mixedKind' as any,
-          new Map<any, any>([
-            [1, RegularUserEntity],
-            ['1', SSOUserEntity],
-          ]),
-        ).loader(viewerContext),
-      ).toThrow(
-        'discriminator keys for field "mixedKind" must be all strings or all integers (do not mix string and number keys)',
-      );
+      ).toThrow('discriminator key "not-a-uuid" is not a valid value for field "id"');
 
       // Invalid load field value throws EntityInvalidFieldValueError with union class name before I/O
       const { dataManager } =
@@ -1100,11 +1503,13 @@ describe(PolymorphicEntityLoader, () => {
         }),
       );
       expect(() =>
-        PolymorphicEntityLoader.byField('kind', {
+        PolymorphicEntityLoader.byField('kind', () => ({
           [ActorKind.USER]: RegularUserEntity,
           [ActorKind.SSO]: DifferentTableEntity,
-        }).loader(viewerContext),
-      ).toThrow('PolymorphicEntityLoader requires all entity classes to share the same table');
+        })).loader(viewerContext),
+      ).toThrow(
+        'PolymorphicEntityLoader requires all entity classes to share the same table, database adapter flavor, and cache adapter flavor (RegularUserEntity uses postgres/redis/shared_actors; DifferentTableEntity uses postgres/redis/other_actors)',
+      );
 
       const SeparateConfigEntity = createConfiguredEntityClass(
         'SeparateConfigEntity',
@@ -1117,10 +1522,10 @@ describe(PolymorphicEntityLoader, () => {
         }),
       );
       expect(() =>
-        PolymorphicEntityLoader.byField('kind', {
+        PolymorphicEntityLoader.byField('kind', () => ({
           [ActorKind.USER]: RegularUserEntity,
           [ActorKind.SSO]: SeparateConfigEntity,
-        }).loader(viewerContext),
+        })).loader(viewerContext),
       ).toThrow('share the same EntityConfiguration instance');
 
       const multiFlavorProvider = new EntityCompanionProvider(
@@ -1150,16 +1555,16 @@ describe(PolymorphicEntityLoader, () => {
         }),
       );
       expect(() =>
-        PolymorphicEntityLoader.byField('kind', {
+        PolymorphicEntityLoader.byField('kind', () => ({
           [ActorKind.USER]: RegularUserEntity,
           [ActorKind.SSO]: OtherFlavorEntity,
-        }).loader(new ActorViewerContext(multiFlavorProvider, new Set([ActorKind.USER]))),
+        })).loader(new ActorViewerContext(multiFlavorProvider, new Set([ActorKind.USER]))),
       ).toThrow('PolymorphicEntityLoader requires all entity classes to share the same table');
 
       // Constructor throw is captured as Result error in authorization-result mode
-      const mismatchedResult = await PolymorphicEntityLoader.byField('kind', {
+      const mismatchedResult = await PolymorphicEntityLoader.byField('kind', () => ({
         [ActorKind.USER]: SSOUserEntity,
-      })
+      }))
         .loaderWithAuthorizationResults(viewerContext)
         .loadByIDAsync(user.getID());
       expect(mismatchedResult.enforceError().message).toBe('Expected sso row');
@@ -1177,14 +1582,81 @@ describe(PolymorphicEntityLoader, () => {
 
   describe('compile-time type inference', () => {
     it('infers entity unions, shared selected fields, and rejects invalid mappings', () => {
+      type AssertExact<A, B> =
+        (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+
+      class ViewerA extends ViewerContext {
+        readonly tagA = true;
+      }
+      class ViewerB extends ViewerContext {
+        readonly tagB = true;
+      }
+      class ViewerAEntity extends ReadonlyEntity<SharedActorFields, 'id', ViewerA, 'id' | 'kind'> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedActorFields,
+          'id',
+          ViewerA,
+          ViewerAEntity,
+          any,
+          'id' | 'kind'
+        > {
+          return undefined as any;
+        }
+      }
+      class ViewerBEntity extends ReadonlyEntity<SharedActorFields, 'id', ViewerB, 'id' | 'kind'> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedActorFields,
+          'id',
+          ViewerB,
+          ViewerBEntity,
+          any,
+          'id' | 'kind'
+        > {
+          return undefined as any;
+        }
+      }
+
       const checkTypes = async (
         actorViewer: ActorViewerContext,
         baseViewer: ViewerContext,
+        viewerA: ViewerA,
+        viewerB: ViewerB,
+        viewerAB: ViewerA & ViewerB,
       ): Promise<void> => {
         const userAndSso = HumanActorEntities.loader(actorViewer);
-        const loaded: RegularUserEntity | SSOUserEntity | null =
-          await userAndSso.loadByFieldEqualingAsync('username', 'alice');
+        const loaded = await userAndSso.loadByFieldEqualingAsync('username', 'alice');
+        const exactHumanCheck: AssertExact<
+          typeof loaded,
+          RegularUserEntity | SSOUserEntity | null
+        > = true;
+        expect(exactHumanCheck).toBe(true);
         expect(loaded).toBeDefined();
+
+        // Mixed viewer contexts require the intersection of both viewer types
+        const mixedViewerDef = PolymorphicEntityLoader.byField('kind', () => ({
+          [ActorKind.USER]: ViewerAEntity,
+          [ActorKind.SSO]: ViewerBEntity,
+        }));
+        // @ts-expect-error - ViewerA alone does not satisfy ViewerA & ViewerB
+        mixedViewerDef.loader(viewerA);
+        // @ts-expect-error - ViewerB alone does not satisfy ViewerA & ViewerB
+        mixedViewerDef.loader(viewerB);
+        const mixedLoaded = await mixedViewerDef.loader(viewerAB).loadByIDNullableAsync('id');
+        const exactMixedCheck: AssertExact<
+          typeof mixedLoaded,
+          ViewerAEntity | ViewerBEntity | null
+        > = true;
+        expect(exactMixedCheck).toBe(true);
+
+        // Finite Partial<Record<...>> is accepted
+        const partialRecord: Partial<Record<ActorKind, typeof RegularUserEntity>> = {
+          [ActorKind.USER]: RegularUserEntity,
+        };
+        const partialLoaded = await PolymorphicEntityLoader.byField('kind', () => partialRecord)
+          .loader(actorViewer)
+          .loadByIDNullableAsync('id');
+        const exactPartialCheck: AssertExact<typeof partialLoaded, RegularUserEntity | null> = true;
+        expect(exactPartialCheck).toBe(true);
 
         // @ts-expect-error - email is not selected by SSOUserEntity
         await userAndSso.loadByFieldEqualingAsync('email', 'alice@example.com');
@@ -1196,27 +1668,37 @@ describe(PolymorphicEntityLoader, () => {
         // @ts-expect-error - base ViewerContext does not satisfy ActorViewerContext
         HumanActorEntities.loader(baseViewer);
 
-        // @ts-expect-error - Date field cannot be a discriminator
-        PolymorphicEntityLoader.byField('createdAt', { x: RegularUserEntity });
+        // @ts-expect-error - eager object mapping is rejected; pass a lazy factory () => mapping
+        PolymorphicEntityLoader.byField('kind', { [ActorKind.USER]: RegularUserEntity });
 
-        // @ts-expect-error - numeric field requires Map rather than a plain object
-        PolymorphicEntityLoader.byField('numericKind', { 1: RegularUserEntity });
-
-        // @ts-expect-error - mixed string | number field is rejected for both plain objects and Map
-        PolymorphicEntityLoader.byField('mixedKind', { 1: RegularUserEntity });
-        // @ts-expect-error - mixed string | number field is rejected for Map too
         PolymorphicEntityLoader.byField(
-          'mixedKind',
-          new Map<1 | '1', typeof RegularUserEntity>([[1, RegularUserEntity]]),
+          'kind',
+          // @ts-expect-error - Map mapping is rejected; pass a plain object
+          () => new Map([[ActorKind.USER, RegularUserEntity]]),
         );
 
-        // @ts-expect-error - empty mapping is rejected
-        PolymorphicEntityLoader.byField('kind', {});
+        PolymorphicEntityLoader.byField('kind', () => ({
+          [ActorKind.USER]: RegularUserEntity,
+          // @ts-expect-error - explicit undefined mapping value is rejected
+          [ActorKind.SSO]: undefined,
+        }));
 
-        PolymorphicEntityLoader.byField('kind', {
+        // @ts-expect-error - Date field cannot be a discriminator
+        PolymorphicEntityLoader.byField('createdAt', () => ({ x: RegularUserEntity }));
+
+        // @ts-expect-error - numeric field cannot be a discriminator
+        PolymorphicEntityLoader.byField('numericKind', () => ({ 1: RegularUserEntity }));
+
+        // @ts-expect-error - mixed string | number field cannot be a discriminator
+        PolymorphicEntityLoader.byField('mixedKind', () => ({ 1: RegularUserEntity }));
+
+        // @ts-expect-error - empty mapping is rejected
+        PolymorphicEntityLoader.byField('kind', () => ({}));
+
+        PolymorphicEntityLoader.byField('kind', () => ({
           // @ts-expect-error - invalid discriminator enum value
           bogus: RegularUserEntity,
-        });
+        }));
 
         // Union of object mappings checks keys from every branch (catches misspelled branch keys)
         type BadUnionMapping =
@@ -1227,41 +1709,23 @@ describe(PolymorphicEntityLoader, () => {
           | { [ActorKind.USER]: typeof RegularUserEntity; [ActorKind.ROBOT]: typeof RobotEntity };
         const checkUnionMapping = (bad: BadUnionMapping, good: GoodUnionMapping): void => {
           // @ts-expect-error - misspelled 'robto' key on second branch is rejected
-          PolymorphicEntityLoader.byField('kind', bad);
-          PolymorphicEntityLoader.byField('kind', good);
+          PolymorphicEntityLoader.byField('kind', () => bad);
+          PolymorphicEntityLoader.byField('kind', () => good);
         };
         expect(typeof checkUnionMapping).toBe('function');
 
         // @ts-expect-error - cannot mix entity classes with different TFields
-        PolymorphicEntityLoader.byField('id', {
+        PolymorphicEntityLoader.byField('id', () => ({
           a: RegularUserEntity,
           b: SimpleTestEntity,
-        });
+        }));
 
-        PolymorphicEntityLoader.byField('kind', {
+        PolymorphicEntityLoader.byField('kind', () => ({
           // @ts-expect-error - cannot mix entity classes with different TIDField
           [ActorKind.USER]: RegularUserEntity,
+          // @ts-expect-error - cannot mix entity classes with different TIDField
           [ActorKind.SSO]: DifferentIdFieldActorEntity,
-        });
-
-        // Map overload accepts homogeneous integer discriminators and rejects mismatched keys
-        const numericFromMap: RegularUserEntity | SSOUserEntity | null =
-          await PolymorphicEntityLoader.byField(
-            'numericKind',
-            new Map<number, typeof RegularUserEntity | typeof SSOUserEntity>([
-              [1, RegularUserEntity],
-              [2, SSOUserEntity],
-            ]),
-          )
-            .loader(actorViewer)
-            .loadByIDNullableAsync('id');
-        expect(numericFromMap).toBeDefined();
-
-        PolymorphicEntityLoader.byField(
-          'kind',
-          // @ts-expect-error - invalid Map discriminator key
-          new Map([['bogus' as const, RegularUserEntity]]),
-        );
+        }));
 
         const maybeQueryContext: EntityQueryContext | undefined = undefined;
         await HumanActorEntities.loader(actorViewer, maybeQueryContext).loadByIDNullableAsync('id');

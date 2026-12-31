@@ -654,13 +654,13 @@ describe(EntityCompanionDefinitionCache, () => {
       cacheAdapterFlavor: 'redis',
     });
 
-    const ActorLoader = PolymorphicEntityLoader.byField('kind', {
+    const ActorLoader = PolymorphicEntityLoader.byField('kind', () => ({
       user: UserActorEntity,
       bot: BotActorEntity,
-    });
-    const SingleUserPolyLoader = PolymorphicEntityLoader.byField('kind', {
+    }));
+    const SingleUserPolyLoader = PolymorphicEntityLoader.byField('kind', () => ({
       user: UserActorEntity,
-    });
+    }));
 
     const cache = new EntityCompanionDefinitionCache();
 
@@ -1259,9 +1259,9 @@ describe(EntityCompanionDefinitionCache, () => {
     const retriedOnProvider1 = provider1.getCompanionForEntity(RetryableScopedEntity);
     expect(retryableScopedDefCalls).toBe(2);
     const retryVc1 = new TaggedViewerContext(provider1, 'scoped-retry-1');
-    const RetryablePolyLoader = PolymorphicEntityLoader.byField('value', {
+    const RetryablePolyLoader = PolymorphicEntityLoader.byField('value', () => ({
       ok: RetryableScopedEntity,
-    });
+    }));
     const polyLoaded = await RetryablePolyLoader.loader(retryVc1).loadByIDNullableAsync(uuidv4());
     expect(polyLoaded).toBeNull();
     const builtOnProvider2 = provider2.getCompanionForEntity(RetryableScopedEntity);

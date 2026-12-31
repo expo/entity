@@ -93,18 +93,10 @@ class TextSsoEntity extends PostgresEntity<TextActorFields, 'id', ViewerContext>
   }
 }
 
-const HumanTextActors = PolymorphicEntityLoader.byField('kind', {
+const HumanTextActors = PolymorphicEntityLoader.byField('kind', () => ({
   user: TextUserEntity,
   sso: TextSsoEntity,
-});
-
-const HumanNumericActors = PolymorphicEntityLoader.byField(
-  'numericKind',
-  new Map<number, typeof TextUserEntity | typeof TextSsoEntity>([
-    [1, TextUserEntity],
-    [2, TextSsoEntity],
-  ]),
-);
+}));
 
 describe('polymorphic knex entity loader integration', () => {
   let knexInstance: Knex;
@@ -231,7 +223,7 @@ describe('polymorphic knex entity loader integration', () => {
     });
   });
 
-  it('pushes string and integer discriminators into counts, LIMIT 1, SQL fragments, and forward/backward pagination', async () => {
+  it('pushes string discriminators into counts, LIMIT 1, SQL fragments, and forward/backward pagination', async () => {
     const vc = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
     // Create an earlier robot row so LIMIT 1 and pagination must skip it in SQL
     await TextUserEntity.creator(vc)
@@ -253,56 +245,54 @@ describe('polymorphic knex entity loader integration', () => {
       .setField('createdAt', new Date('2026-01-03T00:00:00.000Z'))
       .createAsync();
 
-    for (const def of [HumanTextActors, HumanNumericActors]) {
-      const loader = polymorphicKnexLoader(def, vc);
+    const loader = polymorphicKnexLoader(HumanTextActors, vc);
 
-      // LIMIT 1 skips the earlier robot row in SQL and returns user
-      const first = await loader.loadFirstByFieldEqualityConjunctionAsync(
-        [{ fieldName: 'groupId', fieldValue: 'g1' }],
-        { orderBy: [{ fieldName: 'createdAt', order: OrderByOrdering.ASCENDING }] },
-      );
-      expect(first).toBeInstanceOf(TextUserEntity);
-      expect(first!.getID()).toBe(user.getID());
+    // LIMIT 1 skips the earlier robot row in SQL and returns user
+    const first = await loader.loadFirstByFieldEqualityConjunctionAsync(
+      [{ fieldName: 'groupId', fieldValue: 'g1' }],
+      { orderBy: [{ fieldName: 'createdAt', order: OrderByOrdering.ASCENDING }] },
+    );
+    expect(first).toBeInstanceOf(TextUserEntity);
+    expect(first!.getID()).toBe(user.getID());
 
-      expect(
-        await loader.countByFieldEqualityConjunctionAsync([
-          { fieldName: 'groupId', fieldValues: ['g1', 'g2'] },
-        ]),
-      ).toBe(2);
+    expect(
+      await loader.countByFieldEqualityConjunctionAsync([
+        { fieldName: 'groupId', fieldValues: ['g1', 'g2'] },
+      ]),
+    ).toBe(2);
 
-      // Parenthesized OR fragment excludes robot
-      const sqlRows = await loader
-        .loadManyBySQL(
-          sql`${entityField('groupId')} = ${'g1'} OR ${entityField('groupId')} = ${'g2'}`,
-        )
-        .orderBy('createdAt', OrderByOrdering.ASCENDING)
-        .executeAsync();
-      expect(sqlRows.map((row) => row.getID())).toEqual([user.getID(), sso.getID()]);
-      expect(sqlRows[0]).toBeInstanceOf(TextUserEntity);
-      expect(sqlRows[1]).toBeInstanceOf(TextSsoEntity);
-      expect(
-        await loader.countBySQLAsync(
-          sql`${entityField('groupId')} = ${'g1'} OR ${entityField('groupId')} = ${'g2'}`,
-        ),
-      ).toBe(2);
+    // Parenthesized OR fragment excludes robot
+    const sqlRows = await loader
+      .loadManyBySQL(
+        sql`${entityField('groupId')} = ${'g1'} OR ${entityField('groupId')} = ${'g2'}`,
+      )
+      .orderBy('createdAt', OrderByOrdering.ASCENDING)
+      .executeAsync();
+    expect(sqlRows.map((row) => row.getID())).toEqual([user.getID(), sso.getID()]);
+    expect(sqlRows[0]).toBeInstanceOf(TextUserEntity);
+    expect(sqlRows[1]).toBeInstanceOf(TextSsoEntity);
+    expect(
+      await loader.countBySQLAsync(
+        sql`${entityField('groupId')} = ${'g1'} OR ${entityField('groupId')} = ${'g2'}`,
+      ),
+    ).toBe(2);
 
-      // Empty SQLFragment.concat() works on counts, loadManyBySQL, and loadPageAsync without invalid SQL
-      expect(await loader.countBySQLAsync(SQLFragment.concat())).toBe(2);
-      const emptySqlRows = await loader
-        .loadManyBySQL(SQLFragment.concat())
-        .orderBy('createdAt', OrderByOrdering.ASCENDING)
-        .executeAsync();
-      expect(emptySqlRows.map((row) => row.getID())).toEqual([user.getID(), sso.getID()]);
-      const emptyWherePage = await loader.loadPageAsync({
-        first: 10,
-        where: SQLFragment.concat(),
-        pagination: {
-          strategy: PaginationStrategy.STANDARD,
-          orderBy: [{ fieldName: 'createdAt', order: OrderByOrdering.ASCENDING }],
-        },
-      });
-      expect(emptyWherePage.edges.map((e) => e.node.getID())).toEqual([user.getID(), sso.getID()]);
-    }
+    // Empty SQLFragment.concat() works on counts, loadManyBySQL, and loadPageAsync without invalid SQL
+    expect(await loader.countBySQLAsync(SQLFragment.concat())).toBe(2);
+    const emptySqlRows = await loader
+      .loadManyBySQL(SQLFragment.concat())
+      .orderBy('createdAt', OrderByOrdering.ASCENDING)
+      .executeAsync();
+    expect(emptySqlRows.map((row) => row.getID())).toEqual([user.getID(), sso.getID()]);
+    const emptyWherePage = await loader.loadPageAsync({
+      first: 10,
+      where: SQLFragment.concat(),
+      pagination: {
+        strategy: PaginationStrategy.STANDARD,
+        orderBy: [{ fieldName: 'createdAt', order: OrderByOrdering.ASCENDING }],
+      },
+    });
+    expect(emptyWherePage.edges.map((e) => e.node.getID())).toEqual([user.getID(), sso.getID()]);
 
     // Forward and backward pagination (including prototype-getter args) skips robot accurately
     const enforcingLoader = polymorphicKnexLoader(HumanTextActors, vc);

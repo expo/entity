@@ -312,24 +312,16 @@ class RobotEntity extends Entity<SharedActorFields, 'id', ActorViewerContext, Ro
   }
 }
 
-const AllActorEntities = PolymorphicEntityLoader.byField('kind', {
+const AllActorEntities = PolymorphicEntityLoader.byField('kind', () => ({
   [ActorKind.USER]: RegularUserEntity,
   [ActorKind.SSO]: SSOUserEntity,
   [ActorKind.ROBOT]: RobotEntity,
-});
+}));
 
-const HumanActorEntities = PolymorphicEntityLoader.byField('kind', {
+const HumanActorEntities = PolymorphicEntityLoader.byField('kind', () => ({
   [ActorKind.USER]: RegularUserEntity,
   [ActorKind.SSO]: SSOUserEntity,
-});
-
-const NumericHumanActorEntities = PolymorphicEntityLoader.byField(
-  'numericKind',
-  new Map<number, typeof RegularUserEntity | typeof SSOUserEntity>([
-    [1, RegularUserEntity],
-    [2, SSOUserEntity],
-  ]),
-);
+}));
 
 async function seedActorsAsync(companionProvider: EntityCompanionProvider): Promise<{
   viewerContext: ActorViewerContext;
@@ -514,7 +506,7 @@ describe('polymorphicKnexLoader', () => {
           viewerContext.readPolicyEvaluationCount = 0;
           await expect(
             polymorphicKnexLoader(
-              PolymorphicEntityLoader.byField('kind', { [ActorKind.ROBOT]: RobotEntity }),
+              PolymorphicEntityLoader.byField('kind', () => ({ [ActorKind.ROBOT]: RobotEntity })),
               viewerContext,
               queryContext,
             ).loadByFieldEqualingFromDatabaseAsync('groupId', 'group-1', { forUpdate: true }),
@@ -650,20 +642,6 @@ describe('polymorphicKnexLoader', () => {
       ]);
       expect(subset).toStrictEqual([ssoUser]);
 
-      // ReadonlyMap numeric definitions preserve exact integer discriminator values in SQL pushdown
-      const numericLoader = polymorphicKnexLoader(NumericHumanActorEntities, viewerContext);
-      expect(
-        await numericLoader.loadManyByFieldEqualityConjunctionAsync(
-          [{ fieldName: 'groupId', fieldValue: 'group-1' }],
-          { orderBy: [{ fieldName: 'createdAt', order: OrderByOrdering.ASCENDING }] },
-        ),
-      ).toStrictEqual([user, ssoUser]);
-      expect(
-        await numericLoader.countByFieldEqualityConjunctionAsync([
-          { fieldName: 'groupId', fieldValue: 'group-1' },
-        ]),
-      ).toBe(2);
-
       // Works even when the discriminator column is not included in entitySelectedFields
       type MinimalActorFields = 'id' | 'groupId';
       class MinimalActorPolicy extends EntityPrivacyPolicy<
@@ -705,9 +683,9 @@ describe('polymorphicKnexLoader', () => {
           };
         }
       }
-      const hiddenDiscriminatorDef = PolymorphicEntityLoader.byField('kind', {
+      const hiddenDiscriminatorDef = PolymorphicEntityLoader.byField('kind', () => ({
         [ActorKind.USER]: MinimalActorEntity,
-      });
+      }));
       const hiddenLoader = polymorphicKnexLoader(hiddenDiscriminatorDef, viewerContext);
       const hiddenLoaded = await hiddenLoader.loadManyByFieldEqualityConjunctionAsync([
         { fieldName: 'groupId', fieldValue: 'group-1' },
@@ -1243,7 +1221,7 @@ describe('polymorphicKnexLoader', () => {
 
       const createLoader = (
         fieldName: keyof InvariantFields,
-        fieldValues: readonly (string | number)[],
+        fieldValues: readonly string[],
       ): AuthorizationResultBasedKnexEntityLoader<any, any, any, any, any, any> =>
         new AuthorizationResultBasedKnexEntityLoader<
           InvariantFields,
@@ -1262,7 +1240,7 @@ describe('polymorphicKnexLoader', () => {
           { fieldName, fieldValues },
         );
 
-      // Built-in StringField, UUIDField, IntField (int32), EnumField, and StrictEnumField succeed
+      // Built-in StringField, UUIDField, EnumField, and StrictEnumField succeed
       const mutableValues = ['a'];
       const strLoader = createLoader('strField', mutableValues);
       expect(strLoader.discriminatorFilter).toEqual({
@@ -1277,9 +1255,6 @@ describe('polymorphicKnexLoader', () => {
       expect(createLoader('uuidField', [uuidv4()]).discriminatorFilter?.fieldName).toBe(
         'uuidField',
       );
-      expect(
-        createLoader('intField', [-2147483648, 0, 2147483647]).discriminatorFilter?.fieldName,
-      ).toBe('intField');
       expect(createLoader('enumField', ['a']).discriminatorFilter?.fieldName).toBe('enumField');
       expect(createLoader('strictField', [KindEnum.A]).discriminatorFilter?.fieldName).toBe(
         'strictField',
@@ -1300,18 +1275,18 @@ describe('polymorphicKnexLoader', () => {
         'Polymorphic AuthorizationResultBasedKnexEntityLoader requires a discriminatorFilter',
       );
 
-      // Custom field subclass, empty filter, out-of-int32 integer, and mixed types fail fast
+      // Custom field subclass, IntField, empty filter, and non-string values fail fast
       expect(() => createLoader('subStrField', ['a'])).toThrow(
-        'polymorphicKnexLoader requires discriminator field "subStrField" to be a built-in StringField, UUIDField, IntField, EnumField, or StrictEnumField',
+        'polymorphicKnexLoader requires discriminator field "subStrField" to be a built-in StringField, UUIDField, EnumField, or StrictEnumField',
+      );
+      expect(() => createLoader('intField', ['1'])).toThrow(
+        'polymorphicKnexLoader requires discriminator field "intField" to be a built-in StringField, UUIDField, EnumField, or StrictEnumField',
       );
       expect(() => createLoader('strField', [])).toThrow(
         'Polymorphic discriminator filter must not be empty',
       );
-      expect(() => createLoader('intField', [2147483648])).toThrow(
-        'polymorphicKnexLoader requires discriminator values for field "intField" to be either all strings or all signed 32-bit integers',
-      );
-      expect(() => createLoader('enumField', ['a', 1])).toThrow(
-        'polymorphicKnexLoader requires discriminator values for field "enumField" to be either all strings or all signed 32-bit integers',
+      expect(() => createLoader('enumField', ['a', 1 as any])).toThrow(
+        'polymorphicKnexLoader requires discriminator values for field "enumField" to be strings',
       );
     });
   });
