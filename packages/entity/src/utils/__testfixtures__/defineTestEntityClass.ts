@@ -22,7 +22,7 @@ import type { TestViewerContext } from './TestViewerContext.ts';
 type TestPrivacyPolicy = EntityPrivacyPolicy<any, 'id', TestViewerContext, any, any>;
 
 export type TestEntityClass<
-  TFields extends { id: string },
+  TFields extends { id: any },
   TSelectedFields extends keyof TFields = keyof TFields,
 > = Pick<typeof Entity, keyof typeof Entity> &
   IEntityClass<
@@ -124,7 +124,7 @@ export function createTestEntityConfiguration<TFields extends { id: string }>(
 }
 
 export function defineTestEntityClass<
-  TFields extends { id: string },
+  TFields extends { id: any },
   TSelectedFields extends keyof TFields = keyof TFields,
 >(
   name: string,

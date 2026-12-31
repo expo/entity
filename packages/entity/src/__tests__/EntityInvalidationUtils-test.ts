@@ -82,6 +82,7 @@ describe(EntityInvalidationUtils, () => {
       { ...base, score: NaN },
       { ...base, score: NaN },
       base,
+      { ...base, legacyExtra: 'extra' } as TestFields,
     );
 
     verify(dataManagerMock.invalidateKeyValuePairsAsync(anything())).once();
@@ -100,6 +101,7 @@ describe(EntityInvalidationUtils, () => {
       ['CompositeField(name,team)', '[["name","new"],["team","x"]]'],
       ['SingleField(score)', NaN],
       ['CompositeField(score,team)', '[["score",null],["team","x"]]'],
+      ['SingleField(legacyExtra)', 'extra'],
     ]);
   });
 

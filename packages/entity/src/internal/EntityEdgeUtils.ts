@@ -43,6 +43,7 @@ export function getInboundEdges(
   companionProvider: EntityCompanionProvider,
   entityClass: AnyEntityClass,
   entity: ReadonlyEntity<any, any, any, any>,
+  entityFields?: Readonly<Record<string, any>>,
 ): readonly InboundEdge[] {
   const { entityConfiguration } =
     companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition;
@@ -66,9 +67,11 @@ export function getInboundEdges(
       }
 
       // Read the database fields since the entity's class might not select the lookup field
-      const fieldValue = association.associatedEntityLookupByField
-        ? entity.getAllDatabaseFields()[association.associatedEntityLookupByField]
-        : entity.getID();
+      const fieldValue = entityFields
+        ? entityFields[association.associatedEntityLookupByField ?? entityConfiguration.idField]
+        : association.associatedEntityLookupByField
+          ? entity.getAllDatabaseFields()[association.associatedEntityLookupByField]
+          : entity.getID();
       if (fieldValue === null || fieldValue === undefined) {
         continue;
       }

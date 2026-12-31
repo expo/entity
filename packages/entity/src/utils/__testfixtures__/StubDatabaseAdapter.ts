@@ -4,6 +4,7 @@ import { v7 as uuidv7 } from 'uuid';
 import type { EntityConfiguration } from '../../EntityConfiguration.ts';
 import { EntityDatabaseAdapter } from '../../EntityDatabaseAdapter.ts';
 import { IntField, StringField } from '../../EntityFields.ts';
+import { pick } from '../../entityUtils.ts';
 import type { FieldTransformerMap } from '../../internal/EntityFieldTransformationUtils.ts';
 import {
   getDatabaseFieldForEntityField,
@@ -138,7 +139,8 @@ export class StubDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object }> {
     // SQL does not support empty updates, mirror behavior here for better test simulation
     if (Object.keys(object).length === 0) {
       throw new Error(`Empty update (${tableIdField} = ${id})`);
@@ -156,19 +158,36 @@ export class StubDatabaseAdapter<
       return { updatedRowCount: 0 };
     }
 
+    const objectBefore = objectCollection[objectIndex]!;
     objectCollection[objectIndex] = {
-      ...objectCollection[objectIndex],
+      ...objectBefore,
       ...object,
     };
-    return { updatedRowCount: 1 };
+    return columnsToReturn.length === 0
+      ? { updatedRowCount: 1 }
+      : { updatedRowCount: 1, objectBefore: pick(objectBefore, columnsToReturn) };
   }
 
+  protected deleteInternalAsync(
+    _queryInterface: any,
+    tableName: string,
+    tableIdField: string,
+    id: any,
+  ): Promise<number>;
+  protected deleteInternalAsync(
+    _queryInterface: any,
+    tableName: string,
+    tableIdField: string,
+    id: any,
+    columnsToReturn: readonly string[],
+  ): Promise<number | { deletedRowCount: number; deletedObject: object }>;
   protected async deleteInternalAsync(
     _queryInterface: any,
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<number | { deletedRowCount: number; deletedObject: object }> {
     const objectCollection = this.getObjectCollectionForTable(tableName);
 
     const objectIndex = objectCollection.findIndex((obj) => {
@@ -181,7 +200,9 @@ export class StubDatabaseAdapter<
       return 0;
     }
 
-    objectCollection.splice(objectIndex, 1);
-    return 1;
+    const [deletedObject] = objectCollection.splice(objectIndex, 1);
+    return columnsToReturn.length === 0
+      ? 1
+      : { deletedRowCount: 1, deletedObject: pick(deletedObject!, columnsToReturn) };
   }
 }

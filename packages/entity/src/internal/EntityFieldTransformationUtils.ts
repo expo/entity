@@ -83,6 +83,36 @@ export const transformDatabaseObjectToFields = <
 };
 
 /**
+ * Transform the own columns of a partial database row, such as the columns that an update or
+ * delete returns, into entity fields. Unlike `transformDatabaseObjectToFields`, it takes time
+ * proportional to the columns present and doesn't mark the result as a full row.
+ *
+ * @internal
+ */
+export const transformPartialDatabaseObjectToFields = <
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  fieldTransformerMap: FieldTransformerMap,
+  databaseObject: { [key: string]: any },
+): Partial<TFields> => {
+  const fields: Partial<TFields> = {};
+  const hasTransformers = fieldTransformerMap.size > 0;
+  for (const columnName of Object.getOwnPropertyNames(databaseObject)) {
+    const fieldName = entityConfiguration.dbToEntityFieldsKeyMapping.get(columnName);
+    if (fieldName !== undefined) {
+      const val = databaseObject[columnName];
+      const read = hasTransformers
+        ? getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldName)?.read
+        : undefined;
+      fields[fieldName] = read ? read(val) : val;
+    }
+  }
+  return fields;
+};
+
+/**
  * @internal
  */
 export const transformFieldsToDatabaseObject = <

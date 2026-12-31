@@ -123,6 +123,23 @@ describe(SingleFieldValueHolder, () => {
     expect(SingleFieldValueHolder.areValuesEqual(NaN, NaN)).toBe(true);
     expect(SingleFieldValueHolder.areValuesEqual(NaN, 0)).toBe(false);
     expect(SingleFieldValueHolder.areValuesEqual(new Date(1), new Date(1))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(1), new Date(2))).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(NaN), new Date(NaN))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(NaN), new Date(1))).toBe(false);
     expect(SingleFieldValueHolder.areValuesEqual(Buffer.from([1]), Buffer.from([1]))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(Buffer.from([1]), Buffer.from([2]))).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(1), Buffer.from([1]))).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual({}, {})).toBe(false);
+
+    // Custom Buffer subclasses that override equals or toString fall back to serialized comparison
+    class CustomEqualBuffer extends Buffer {
+      override equals(): boolean {
+        return true;
+      }
+    }
+    const bufA = Object.setPrototypeOf(Buffer.from('A'), CustomEqualBuffer.prototype);
+    const bufLowerA = Object.setPrototypeOf(Buffer.from('a'), CustomEqualBuffer.prototype);
+    expect(SingleFieldValueHolder.areValuesEqual(bufA, bufLowerA)).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual(bufA, Buffer.from('A'))).toBe(true);
   });
 });

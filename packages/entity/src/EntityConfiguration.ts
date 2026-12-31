@@ -6,6 +6,7 @@ import { RESERVED_ENTITY_COUNT_QUERY_ALIAS } from './EntityDatabaseAdapter.ts';
 import type { EntityFieldDefinition } from './EntityFieldDefinition.ts';
 import type { SerializedCompositeFieldHolder } from './internal/CompositeFieldHolder.ts';
 import { CompositeFieldHolder } from './internal/CompositeFieldHolder.ts';
+import { SingleFieldHolder } from './internal/SingleFieldHolder.ts';
 import { invertMap, mapMap, reduceMap } from './utils/collections/maps.ts';
 
 /**
@@ -54,6 +55,7 @@ export class CompositeFieldInfo<
       readonly cache: boolean;
     }
   >;
+  private readonly allCompositeFieldHolders: readonly CompositeFieldHolder<TFields, TIDField>[];
 
   constructor(compositeFieldsDefinitions: readonly EntityCompositeFieldDefinition<TFields>[]) {
     this.compositeFieldInfoMap = new Map(
@@ -75,6 +77,10 @@ export class CompositeFieldInfo<
         ];
       }),
     );
+    this.allCompositeFieldHolders = Array.from(
+      this.compositeFieldInfoMap.values(),
+      (v) => v.compositeFieldHolder,
+    );
   }
 
   public getCompositeFieldHolderForCompositeField(
@@ -86,7 +92,7 @@ export class CompositeFieldInfo<
   }
 
   public getAllCompositeFieldHolders(): readonly CompositeFieldHolder<TFields, TIDField>[] {
-    return Array.from(this.compositeFieldInfoMap.values()).map((v) => v.compositeFieldHolder);
+    return this.allCompositeFieldHolders;
   }
 
   public canCacheCompositeField(compositeField: EntityCompositeField<TFields>): boolean {
@@ -128,6 +134,33 @@ export class EntityConfiguration<
    * @internal
    */
   readonly fieldTypeNames: ReadonlyMap<keyof TFields, string>;
+
+  /**
+   * Cached schema field names in schema order so entity construction avoids allocating a fresh
+   * array from `schema.keys()` on every call.
+   *
+   * @internal
+   */
+  readonly schemaKeys: readonly (keyof TFields)[];
+
+  /**
+   * Cached SingleFieldHolder instances keyed by entity field name so invalidation doesn't allocate
+   * a fresh holder per field on every call.
+   *
+   * @internal
+   */
+  readonly singleFieldHolders: ReadonlyMap<
+    keyof TFields,
+    SingleFieldHolder<TFields, TIDField, any>
+  >;
+
+  /**
+   * Database columns of the cacheable single and composite keys, except the ID column. Updates and
+   * deletes ask the database adapter for the values that they overwrite in these columns.
+   *
+   * @internal
+   */
+  readonly cacheableNonIDDatabaseColumns: readonly string[];
 
   readonly databaseAdapterFlavor: DatabaseAdapterFlavor;
   readonly cacheAdapterFlavor: CacheAdapterFlavor;
@@ -202,6 +235,17 @@ export class EntityConfiguration<
     );
     this.dbToEntityFieldsKeyMapping = invertMap(this.entityToDBFieldsKeyMapping);
     this.fieldTypeNames = mapMap(this.schema, (v) => v.constructor.name);
+    this.schemaKeys = Array.from(this.schema.keys());
+    this.singleFieldHolders = mapMap(
+      this.schema,
+      (_v, k) => new SingleFieldHolder<TFields, TIDField, typeof k>(k),
+    );
+    this.cacheableNonIDDatabaseColumns = EntityConfiguration.computeCacheableNonIDDatabaseColumns(
+      this.idField,
+      this.cacheableKeys,
+      this.compositeFieldInfo,
+      this.entityToDBFieldsKeyMapping,
+    );
   }
 
   private validateSchemaMap(
@@ -256,5 +300,37 @@ export class EntityConfiguration<
     schema: ReadonlyMap<keyof TFields, EntityFieldDefinition<any, any>>,
   ): ReadonlyMap<keyof TFields, string> {
     return mapMap(schema, (v) => v.columnName);
+  }
+
+  private static computeCacheableNonIDDatabaseColumns<
+    TFields extends Record<string, any>,
+    TIDField extends keyof TFields,
+  >(
+    idField: TIDField,
+    cacheableKeys: ReadonlySet<keyof TFields>,
+    compositeFieldInfo: CompositeFieldInfo<TFields, TIDField>,
+    entityToDBFieldsKeyMapping: ReadonlyMap<keyof TFields, string>,
+  ): readonly string[] {
+    const columns = new Set<string>();
+    const addFieldColumn = (fieldName: keyof TFields): void => {
+      if (fieldName === idField) {
+        return;
+      }
+      const columnName = entityToDBFieldsKeyMapping.get(fieldName);
+      invariant(columnName, 'database field mapping missing for %s', String(fieldName));
+      columns.add(columnName);
+    };
+
+    for (const fieldName of cacheableKeys) {
+      addFieldColumn(fieldName);
+    }
+    for (const compositeFieldHolder of compositeFieldInfo.getAllCompositeFieldHolders()) {
+      if (compositeFieldInfo.canCacheCompositeField(compositeFieldHolder.compositeField)) {
+        for (const fieldName of compositeFieldHolder.compositeField) {
+          addFieldColumn(fieldName);
+        }
+      }
+    }
+    return [...columns];
   }
 }

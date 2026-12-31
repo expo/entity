@@ -282,21 +282,118 @@ export class PostgresEntityDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
-    const updatedRowCount = await wrapNativePostgresCallAsync(() =>
-      queryInterface.update(object).into(tableName).where(tableIdField, id),
+    columnsToReturn: readonly string[] = [],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object | undefined }> {
+    if (columnsToReturn.length === 0) {
+      const updatedRowCount = await wrapNativePostgresCallAsync(() =>
+        queryInterface.update(object).into(tableName).where(tableIdField, id),
+      );
+      return { updatedRowCount };
+    }
+
+    const rows = await wrapNativePostgresCallAsync<object[]>(() =>
+      queryInterface
+        .update(object)
+        .into(tableName)
+        .where(tableIdField, id)
+        .returning(returnOldColumns(queryInterface, tableName, columnsToReturn)),
     );
-    return { updatedRowCount };
+    return { updatedRowCount: rows.length, objectBefore: rows[0] };
   }
 
+  protected deleteInternalAsync(
+    queryInterface: Knex,
+    tableName: string,
+    tableIdField: string,
+    id: any,
+  ): Promise<number>;
+  protected deleteInternalAsync(
+    queryInterface: Knex,
+    tableName: string,
+    tableIdField: string,
+    id: any,
+    columnsToReturn: readonly string[],
+  ): Promise<number | { deletedRowCount: number; deletedObject?: object | undefined }>;
   protected async deleteInternalAsync(
     queryInterface: Knex,
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
-    return await wrapNativePostgresCallAsync(() =>
-      queryInterface.into(tableName).where(tableIdField, id).del(),
+    columnsToReturn: readonly string[] = [],
+  ): Promise<number | { deletedRowCount: number; deletedObject?: object | undefined }> {
+    if (columnsToReturn.length === 0) {
+      return await wrapNativePostgresCallAsync(() =>
+        queryInterface.into(tableName).where(tableIdField, id).del(),
+      );
+    }
+
+    const rows = await wrapNativePostgresCallAsync<object[]>(() =>
+      queryInterface
+        .into(tableName)
+        .where(tableIdField, id)
+        .returning(returnOldColumns(queryInterface, tableName, columnsToReturn))
+        .del(),
     );
+    return { deletedRowCount: rows.length, deletedObject: rows[0] };
   }
+}
+
+/**
+ * Pick a `RETURNING WITH (OLD AS ...)` alias that does not collide with the target table name,
+ * alias, or deterministic `wrapIdentifier` output when the target identifier appears in ordinary
+ * SQL spelling (custom self-quoting hooks that emit Unicode-escaped target names remain outside
+ * this text check), so the target table keeps its configured name and alias intact for qualified
+ * write expressions.
+ */
+function pickOldRowAlias(queryInterface: Knex, tableName: string): string {
+  const wrappedTarget = queryInterface.raw('??', [tableName]).toSQL().sql.toLowerCase();
+  let alias = '__entity_old__';
+  for (let suffix = 2; wrappedTarget.includes(alias); suffix++) {
+    alias = `__entity_old_${suffix}__`;
+  }
+  return alias;
+}
+
+function quotePostgresIdentifier(identifier: string): string {
+  const escapedQuotes = identifier.replaceAll('"', '""');
+  if (escapedQuotes.includes('\\?')) {
+    const escaped = escapedQuotes.replace(/[\\?]/g, (char) =>
+      char === '\\' ? '\\005C' : '\\003F',
+    );
+    return `U&"${escaped}"`;
+  }
+  return `"${escapedQuotes}"`;
+}
+
+/**
+ * Build a RETURNING list of the values that an update or delete overwrites using PostgreSQL 18's
+ * `RETURNING WITH (OLD AS ...)` clause: https://www.postgresql.org/docs/18/dml-returning.html.
+ * Naming the old row explicitly avoids re-aliasing the target table (preserving qualified write
+ * expressions) and avoids shadowing when the target table or its alias is named "old". Pass each
+ * column whole through `customWrapIdentifier` with a literal PostgreSQL quoter so Knex neither
+ * splits on "." or " as " nor rewrites "*" or bracketed digits, while still applying a configured
+ * `wrapIdentifier`. Escape "?" so the PostgreSQL client doesn't turn it into a binding
+ * placeholder; when a backslash precedes "?", `quotePostgresIdentifier` emits a PostgreSQL
+ * Unicode identifier escape (`U&"..."`) with no "?" for Knex to substitute. Custom
+ * `wrapIdentifier` hooks must delegate final quoting to the supplied `origImpl` function for
+ * column names containing `\?`.
+ */
+function returnOldColumns(
+  queryInterface: Knex,
+  tableName: string,
+  columns: readonly string[],
+): Knex.Raw {
+  const oldAlias = pickOldRowAlias(queryInterface, tableName);
+  const projectedColumns = columns
+    .map((column) => {
+      const wrapped = queryInterface.client.customWrapIdentifier(column, quotePostgresIdentifier);
+      if (wrapped.includes('\\?')) {
+        throw new Error(
+          `Cannot return column ${JSON.stringify(column)} because the configured wrapIdentifier returned ${JSON.stringify(wrapped)} containing "\\?" without delegating quoting to the supplied origImpl function. Call origImpl inside wrapIdentifier so PostgreSQL Unicode identifier escapes are applied.`,
+        );
+      }
+      return `"${oldAlias}".${wrapped.replaceAll('?', '\\?')}`;
+    })
+    .join(', ');
+  return queryInterface.raw(`with (old as "${oldAlias}") ${projectedColumns}`);
 }

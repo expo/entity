@@ -732,32 +732,21 @@ describe(StubPostgresDatabaseAdapter, () => {
   });
 
   describe('updateAsync', () => {
-    it('updates a record', async () => {
+    it('updates a record and returns the requested columns that the row had', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const databaseAdapter = new StubPostgresDatabaseAdapter<TestFields, 'customIdField'>(
         testEntityConfiguration,
-        StubPostgresDatabaseAdapter.convertFieldObjectsToDataStore(
-          testEntityConfiguration,
-          new Map([
-            [
-              testEntityConfiguration.tableName,
-              [
-                {
-                  customIdField: 'hello',
-                  testIndexedField: 'h1',
-                  intField: 3,
-                  stringField: 'a',
-                  dateField: new Date(),
-                  nullableField: null,
-                },
-              ],
-            ],
-          ]),
-        ),
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
       );
-      await databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', {
-        stringField: 'b',
-      });
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }, [
+          'string_field',
+          'nullable_field',
+        ]),
+      ).resolves.toStrictEqual({ stringField: 'a' });
+      expect(
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
+      ).toStrictEqual([{ custom_id: 'hello', string_field: 'b' }]);
     });
 
     it('throws error when empty update to match common DBMS behavior', async () => {
@@ -849,7 +838,9 @@ describe(StubPostgresDatabaseAdapter, () => {
         ),
       );
 
-      await databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello');
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({ stringField: 'a' });
 
       expect(
         databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
@@ -887,6 +878,49 @@ describe(StubPostgresDatabaseAdapter, () => {
         'customIdField',
         'nonexistent-id', // This ID doesn't exist in the data store
       );
+    });
+
+    it('defaults columnsToReturn for legacy subclasses overriding internal write methods', async () => {
+      class LegacySubclassAdapter extends StubPostgresDatabaseAdapter<TestFields, 'customIdField'> {
+        protected override async updateInternalAsync(
+          queryInterface: any,
+          tableName: string,
+          tableIdField: string,
+          id: any,
+          object: object,
+        ): Promise<{ updatedRowCount: number; objectBefore?: object }> {
+          return await super.updateInternalAsync(
+            queryInterface,
+            tableName,
+            tableIdField,
+            id,
+            object,
+          );
+        }
+
+        protected override async deleteInternalAsync(
+          queryInterface: any,
+          tableName: string,
+          tableIdField: string,
+          id: any,
+        ): Promise<number> {
+          return await super.deleteInternalAsync(queryInterface, tableName, tableIdField, id);
+        }
+      }
+
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new LegacySubclassAdapter(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }, [
+          'string_field',
+        ]),
+      ).resolves.toEqual({});
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({});
     });
   });
 

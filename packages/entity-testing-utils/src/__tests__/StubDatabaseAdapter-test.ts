@@ -118,6 +118,20 @@ describe(StubDatabaseAdapter, () => {
       ).toHaveLength(0);
     });
 
+    it('fetches each row once when values repeat', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'id1', string_field: 'a' }]]]),
+      );
+      const results = await databaseAdapter.fetchManyWhereAsync(
+        queryContext,
+        new SingleFieldHolder('customIdField'),
+        [new SingleFieldValueHolder('id1'), new SingleFieldValueHolder('id1')],
+      );
+      expect(results.get(new SingleFieldValueHolder('id1'))).toHaveLength(1);
+    });
+
     it('does not collapse distinct composite tuples that stringify with the same delimiter join', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
@@ -305,32 +319,38 @@ describe(StubDatabaseAdapter, () => {
   });
 
   describe('updateAsync', () => {
-    it('updates a record', async () => {
+    it('updates a record and returns the requested columns that the row had', async () => {
       const queryContext = instance(mock(EntityQueryContext));
       const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
         testEntityConfiguration,
-        StubDatabaseAdapter.convertFieldObjectsToDataStore(
-          testEntityConfiguration,
-          new Map([
-            [
-              testEntityConfiguration.tableName,
-              [
-                {
-                  customIdField: 'hello',
-                  testIndexedField: 'h1',
-                  intField: 3,
-                  stringField: 'a',
-                  dateField: new Date(),
-                  nullableField: null,
-                },
-              ],
-            ],
-          ]),
-        ),
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
       );
-      await databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', {
-        stringField: 'b',
-      });
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }, [
+          'string_field',
+          'nullable_field',
+        ]),
+      ).resolves.toStrictEqual({ stringField: 'a' });
+      expect(
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
+      ).toStrictEqual([{ custom_id: 'hello', string_field: 'b' }]);
+    });
+
+    it('throws when updating a missing record and deletes nothing for a missing record', async () => {
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'missing', { stringField: 'b' }),
+      ).rejects.toThrow('Empty results from database adapter update');
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'missing', ['string_field']),
+      ).resolves.toEqual({});
+      expect(
+        databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
+      ).toStrictEqual([{ custom_id: 'hello', string_field: 'a' }]);
     });
 
     it('throws error when empty update to match common DBMS behavior', async () => {
@@ -387,11 +407,56 @@ describe(StubDatabaseAdapter, () => {
         ),
       );
 
-      await databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello');
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({ stringField: 'a' });
 
       expect(
         databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName),
       ).toHaveLength(0);
+    });
+
+    it('supports subclasses forwarding updateInternalAsync and deleteInternalAsync without columnsToReturn', async () => {
+      class LegacySubclassAdapter extends StubDatabaseAdapter<TestFields, 'customIdField'> {
+        protected override async updateInternalAsync(
+          queryInterface: any,
+          tableName: string,
+          tableIdField: string,
+          id: any,
+          object: object,
+        ): Promise<{ updatedRowCount: number; objectBefore?: object }> {
+          return await super.updateInternalAsync(
+            queryInterface,
+            tableName,
+            tableIdField,
+            id,
+            object,
+          );
+        }
+
+        protected override async deleteInternalAsync(
+          queryInterface: any,
+          tableName: string,
+          tableIdField: string,
+          id: any,
+        ): Promise<number> {
+          return await super.deleteInternalAsync(queryInterface, tableName, tableIdField, id);
+        }
+      }
+
+      const queryContext = instance(mock(EntityQueryContext));
+      const databaseAdapter = new LegacySubclassAdapter(
+        testEntityConfiguration,
+        new Map([[testEntityConfiguration.tableName, [{ custom_id: 'hello', string_field: 'a' }]]]),
+      );
+      await expect(
+        databaseAdapter.updateAsync(queryContext, 'customIdField', 'hello', { stringField: 'b' }, [
+          'string_field',
+        ]),
+      ).resolves.toEqual({});
+      await expect(
+        databaseAdapter.deleteAsync(queryContext, 'customIdField', 'hello', ['string_field']),
+      ).resolves.toEqual({});
     });
   });
 

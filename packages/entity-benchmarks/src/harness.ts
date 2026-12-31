@@ -9,6 +9,7 @@ import {
   EntityDatabaseAdapter,
   EntityQueryContextProvider,
   NoOpEntityMetricsAdapter,
+  pick,
   ViewerContext,
 } from '@expo/entity';
 import type { IRedis, IRedisTransaction } from '@expo/entity-cache-adapter-redis';
@@ -204,18 +205,25 @@ class StubDatabaseAdapter<
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }> {
+    // Comparisons run this harness against refs whose adapters omit columnsToReturn
+    columnsToReturn?: readonly string[],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object | undefined }> {
     let updatedRowCount = 0;
+    let rowBefore: Row | undefined;
     const rows = this.database.getRows(tableName).map((row) => {
       if (row[tableIdField] !== id) {
         return row;
       }
       updatedRowCount++;
+      rowBefore ??= row;
       return { ...row, ...object };
     });
     this.database.tables.set(tableName, rows);
     await this.database.tracker.waitForReplyAsync('postgres', () => `UPDATE ${updatedRowCount}`);
-    return { updatedRowCount };
+    if (!columnsToReturn?.length) {
+      return { updatedRowCount };
+    }
+    return { updatedRowCount, objectBefore: rowBefore && pick(rowBefore, columnsToReturn) };
   }
 
   protected async deleteInternalAsync(
@@ -223,13 +231,25 @@ class StubDatabaseAdapter<
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number> {
+    // Comparisons run this harness against refs whose adapters omit columnsToReturn and expect a count
+    columnsToReturn?: readonly string[],
+  ): Promise<number | { deletedRowCount: number; deletedObject?: object | undefined }> {
     const rows = this.database.getRows(tableName);
-    const remainingRows = rows.filter((row) => row[tableIdField] !== id);
+    let deletedRow: Row | undefined;
+    const remainingRows = rows.filter((row) => {
+      if (row[tableIdField] !== id) {
+        return true;
+      }
+      deletedRow ??= row;
+      return false;
+    });
     this.database.tables.set(tableName, remainingRows);
     const deletedRowCount = rows.length - remainingRows.length;
     await this.database.tracker.waitForReplyAsync('postgres', () => `DELETE ${deletedRowCount}`);
-    return deletedRowCount;
+    if (!columnsToReturn?.length) {
+      return deletedRowCount;
+    }
+    return { deletedRowCount, deletedObject: deletedRow && pick(deletedRow, columnsToReturn) };
   }
 }
 

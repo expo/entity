@@ -1,6 +1,6 @@
 # `@expo/entity-database-adapter-knex`
 
-[Knex](http://knexjs.org/) database adapter for `@expo/entity`. Currently only used with Postgres client.
+[Knex](http://knexjs.org/) database adapter for `@expo/entity`, currently only used with the Postgres client. This Knex adapter requires PostgreSQL 18 or newer. The PostgreSQL [RETURNING clause](https://www.postgresql.org/docs/18/dml-returning.html) reads the values an update overwrites.
 
 [Documentation](https://expo.github.io/entity/modules/_expo_entity_database_adapter_knex.html)
 

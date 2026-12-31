@@ -37,31 +37,32 @@ export class EntityInvalidationUtils<
     const compositeFieldHolders =
       this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
     const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
-    const seenObjectFieldsList = [...excludedObjectFieldsList];
+    const seenObjectFieldsList =
+      excludedObjectFieldsList.length > 0 ? [...excludedObjectFieldsList] : [];
     for (const objectFields of objectFieldsList) {
       for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
         const value = objectFields[fieldName];
         if (
           value !== undefined &&
           value !== null &&
-          !seenObjectFieldsList.some((seen) =>
-            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], value),
-          )
+          !hasSeenFieldValue(seenObjectFieldsList, fieldName, value)
         ) {
           keyValuePairs.push([
-            new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
+            this.entityConfiguration.singleFieldHolders.get(fieldName) ??
+              new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
             new SingleFieldValueHolder(value),
           ]);
         }
       }
 
       for (const compositeFieldHolder of compositeFieldHolders) {
-        const isSeen = seenObjectFieldsList.some((seen) =>
-          compositeFieldHolder.compositeField.every((fieldName) =>
-            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], objectFields[fieldName]),
-          ),
-        );
-        if (isSeen) {
+        if (
+          hasSeenCompositeFieldValues(
+            seenObjectFieldsList,
+            compositeFieldHolder.compositeField,
+            objectFields,
+          )
+        ) {
           continue;
         }
         const compositeFieldValueHolder =
@@ -71,7 +72,9 @@ export class EntityInvalidationUtils<
         }
       }
 
-      seenObjectFieldsList.push(objectFields);
+      if (objectFieldsList.length > 1) {
+        seenObjectFieldsList.push(objectFields);
+      }
     }
 
     return keyValuePairs;
@@ -181,13 +184,43 @@ export class EntityInvalidationUtils<
    * @internal
    */
   public static areFieldValuesEqual(a: unknown, b: unknown): boolean {
-    if (a === b) {
-      return true;
-    }
     try {
       return SingleFieldValueHolder.areValuesEqual(a, b);
     } catch {
       return false;
     }
   }
+}
+
+function hasSeenFieldValue<TFields extends Record<string, any>>(
+  seenObjectFieldsList: readonly Readonly<TFields>[],
+  fieldName: keyof TFields,
+  value: unknown,
+): boolean {
+  for (const seen of seenObjectFieldsList) {
+    if (EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSeenCompositeFieldValues<TFields extends Record<string, any>>(
+  seenObjectFieldsList: readonly Readonly<TFields>[],
+  compositeField: readonly (keyof TFields)[],
+  objectFields: Readonly<TFields>,
+): boolean {
+  for (const seen of seenObjectFieldsList) {
+    let matchesAll = true;
+    for (const fieldName of compositeField) {
+      if (!EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], objectFields[fieldName])) {
+        matchesAll = false;
+        break;
+      }
+    }
+    if (matchesAll) {
+      return true;
+    }
+  }
+  return false;
 }
