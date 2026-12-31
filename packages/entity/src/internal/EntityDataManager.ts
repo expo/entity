@@ -366,9 +366,6 @@ export class EntityDataManager<
     dataLoaderMaps: readonly DataLoaderMap<TFields>[],
     pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): void {
-    if (dataLoaderMaps.length === 0) {
-      return;
-    }
     // Clear only existing loaders since an uncreated loader has no entries. Continue past a
     // serialization error on one pair so remaining valid loaders are still cleared.
     let firstFailure: { error: unknown } | undefined;
@@ -434,7 +431,18 @@ export class EntityDataManager<
     queryContext: EntityTransactionalQueryContext,
     pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): void {
-    if (queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.DISABLED) {
+    if (
+      queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.DISABLED ||
+      this.transactionalDataLoaders.size === 0
+    ) {
+      return;
+    }
+
+    if (!queryContext.isInNestedTransaction() && queryContext.childQueryContexts.length === 0) {
+      const dataLoaders = this.transactionalDataLoaders.get(queryContext.transactionId);
+      if (dataLoaders && dataLoaders.size > 0) {
+        this.clearDataLoaders([dataLoaders], pairs);
+      }
       return;
     }
 
@@ -454,7 +462,9 @@ export class EntityDataManager<
         dataLoaderMaps.push(dataLoaders);
       }
     }
-    this.clearDataLoaders(dataLoaderMaps, pairs);
+    if (dataLoaderMaps.length > 0) {
+      this.clearDataLoaders(dataLoaderMaps, pairs);
+    }
   }
 
   /**

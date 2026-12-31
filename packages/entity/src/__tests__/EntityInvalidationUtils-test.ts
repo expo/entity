@@ -132,16 +132,43 @@ describe(EntityInvalidationUtils, () => {
       ['CompositeField(name,team)', '[["name","new"],["team","x"]]'],
     ]);
 
+    const plainToken = Buffer.from([1]);
+    const customToken = Object.assign(Buffer.from([1]), { toString: () => 'Ag==' });
+    const proxiedToken = new Proxy(plainToken, {
+      get(target, prop, receiver) {
+        if (prop === 'toString') {
+          return target.toString.bind(target);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
     invalidationUtils.invalidateFieldsListForTransaction(
       queryContext,
-      [{ ...base, name: 'newer', updatedAt: new Date(1000) }],
-      [base],
+      [
+        {
+          ...base,
+          name: 'newer',
+          updatedAt: new Date(1000),
+          token: customToken,
+          excludedToken: proxiedToken,
+        } as TestFields,
+        {
+          ...base,
+          name: 'newer',
+          updatedAt: new Date(1000),
+          token: plainToken,
+          excludedToken: proxiedToken,
+        } as TestFields,
+      ],
+      [{ ...base, excludedToken: plainToken } as TestFields],
     );
 
     const [, excludedPairs] = capture(dataManagerMock.invalidateKeyValuePairsForTransaction).last();
     expect(excludedPairs.map(([key, value]) => [String(key), value.serialize()])).toEqual([
       ['SingleField(name)', 'newer'],
+      ['SingleField(token)', '\0B:Ag=='],
       ['CompositeField(name,team)', '[["name","newer"],["team","x"]]'],
+      ['SingleField(token)', '\0B:AQ=='],
     ]);
   });
 

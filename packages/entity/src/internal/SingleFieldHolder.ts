@@ -134,9 +134,17 @@ export class SingleFieldValueHolder<
   }
 
   static areValuesEqual(a: unknown, b: unknown): boolean {
-    const serializedA: unknown = SingleFieldValueHolder.serializeValue(a);
-    const serializedB: unknown = SingleFieldValueHolder.serializeValue(b);
-    return serializedA === serializedB || (Number.isNaN(serializedA) && Number.isNaN(serializedB));
+    const isObjectA = typeof a === 'object' && a !== null;
+    const isObjectB = typeof b === 'object' && b !== null;
+    if (!isObjectA && !isObjectB) {
+      return a === b || (Number.isNaN(a) && Number.isNaN(b));
+    }
+    if (a instanceof Date && b instanceof Date) {
+      const timeA = a.getTime();
+      const timeB = b.getTime();
+      return timeA === timeB || (Number.isNaN(timeA) && Number.isNaN(timeB));
+    }
+    return SingleFieldValueHolder.serializeValue(a) === SingleFieldValueHolder.serializeValue(b);
   }
 
   static serializeValue(value: unknown): SerializedSingleFieldValueHolder {

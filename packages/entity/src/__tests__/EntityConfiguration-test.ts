@@ -148,6 +148,12 @@ describe(EntityConfiguration, () => {
       expect(
         configuration.compositeFieldInfo.canCacheCompositeField(['id', 'cacheable'] as const),
       ).toBe(true);
+      const holders = configuration.compositeFieldInfo.getAllCompositeFieldHolders();
+      expect(configuration.compositeFieldInfo.getAllCompositeFieldHolders()).toBe(holders);
+      expect(Object.isFrozen(holders)).toBe(true);
+      const schemaKeys = configuration.schemaKeys;
+      expect(configuration.schemaKeys).toBe(schemaKeys);
+      expect(schemaKeys).toEqual(['id', 'cacheable', 'uniqueButNotCacheable']);
     });
 
     describe('cache key version', () => {

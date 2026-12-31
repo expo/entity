@@ -123,6 +123,53 @@ describe(SingleFieldValueHolder, () => {
     expect(SingleFieldValueHolder.areValuesEqual(NaN, NaN)).toBe(true);
     expect(SingleFieldValueHolder.areValuesEqual(NaN, 0)).toBe(false);
     expect(SingleFieldValueHolder.areValuesEqual(new Date(1), new Date(1))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(1), new Date(2))).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual(new Date(NaN), new Date(NaN))).toBe(true);
     expect(SingleFieldValueHolder.areValuesEqual(Buffer.from([1]), Buffer.from([1]))).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(Buffer.from([1]), Buffer.from([2]))).toBe(false);
+    expect(SingleFieldValueHolder.areValuesEqual({ a: 1 }, { a: 1 })).toBe(false);
+
+    class TaggedBuffer extends Buffer {
+      override toString(): string {
+        return 'tagged';
+      }
+    }
+    const subclassA = Object.setPrototypeOf(Buffer.from([1]), TaggedBuffer.prototype);
+    const subclassB = Object.setPrototypeOf(Buffer.from([2]), TaggedBuffer.prototype);
+    expect(SingleFieldValueHolder.areValuesEqual(subclassA, subclassB)).toBe(true);
+    expect(SingleFieldValueHolder.areValuesEqual(subclassA, Buffer.from([1]))).toBe(false);
+
+    // Own overrides, subclasses, and forwarding proxies follow serialized key equality
+    const plainBuf = Buffer.from([1]);
+    const customBuf = Object.assign(Buffer.from([1]), { toString: () => 'Ag==' });
+    expect(SingleFieldValueHolder.serializeValue(customBuf)).not.toBe(
+      SingleFieldValueHolder.serializeValue(plainBuf),
+    );
+    expect(SingleFieldValueHolder.areValuesEqual(customBuf, plainBuf)).toBe(false);
+
+    const forwardingProxy = new Proxy(plainBuf, {
+      get(target, prop, receiver) {
+        if (prop === 'toString') {
+          return target.toString.bind(target);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    expect(SingleFieldValueHolder.serializeValue(forwardingProxy)).toBe(
+      SingleFieldValueHolder.serializeValue(plainBuf),
+    );
+    expect(SingleFieldValueHolder.areValuesEqual(forwardingProxy, plainBuf)).toBe(true);
+
+    const base64SliceBuf = Object.assign(Buffer.from([1]), { base64Slice: () => 'Ag==' });
+    expect(SingleFieldValueHolder.areValuesEqual(base64SliceBuf, plainBuf)).toBe(
+      SingleFieldValueHolder.serializeValue(base64SliceBuf) ===
+        SingleFieldValueHolder.serializeValue(plainBuf),
+    );
+
+    const brokenDateProxy = new Proxy(new Date(1), {});
+    expect(() => SingleFieldValueHolder.areValuesEqual(brokenDateProxy, brokenDateProxy)).toThrow(
+      TypeError,
+    );
+    expect(() => SingleFieldValueHolder.areValuesEqual(brokenDateProxy, null)).toThrow(TypeError);
   });
 });
