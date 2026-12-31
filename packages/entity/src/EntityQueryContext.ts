@@ -216,7 +216,7 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @param callback - callback to schedule
    */
   public appendPostCommitInvalidationCallback(callback: PostCommitCallback): void {
-    this.assertCanAppendPostCommitCallback();
+    this.assertOpenForPostCommitCallbacks();
     this.postCommitInvalidationCallbacks.push(callback);
   }
 
@@ -229,8 +229,22 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
    * @param callback - callback to schedule
    */
   public appendPostCommitCallback(callback: PostCommitCallback): void {
-    this.assertCanAppendPostCommitCallback();
+    this.assertOpenForPostCommitCallbacks();
     this.postCommitCallbacks.push(callback);
+  }
+
+  /**
+   * Assert that this transaction can still accept post-commit callbacks. Used before database
+   * writes when post-commit invalidation is registered with a finalized snapshot after the write
+   * settles.
+   *
+   * @internal
+   */
+  public assertOpenForPostCommitCallbacks(): void {
+    assert(
+      this.lifecyclePhase < TransactionLifecyclePhase.POST_COMMIT,
+      'Cannot schedule a post-commit callback after post-commit callbacks have started or the transaction has ended.',
+    );
   }
 
   /**
@@ -253,13 +267,6 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
     if (index !== -1) {
       this.childQueryContexts.splice(index, 1);
     }
-  }
-
-  private assertCanAppendPostCommitCallback(): void {
-    assert(
-      this.lifecyclePhase < TransactionLifecyclePhase.POST_COMMIT,
-      'Cannot schedule a post-commit callback after post-commit callbacks have started or the transaction has ended.',
-    );
   }
 
   /**
@@ -303,15 +310,15 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
 
   /**
    * Clear every live transactional DataLoader map in the transaction tree containing
-   * `nestedQueryContext`. Called when a nested transaction rolls back so surviving contexts do not
-   * retain reads of rolled-back writes.
+   * `queryContext`. Called on nested-transaction rollbacks, write or cleanup failures, and
+   * database-managed cascade boundaries so surviving contexts do not retain stale reads.
    *
    * @internal
    */
   public static clearTransactionalDataLoadersInTree(
-    nestedQueryContext: EntityNestedTransactionalQueryContext,
+    queryContext: EntityTransactionalQueryContext,
   ): void {
-    let root: EntityTransactionalQueryContext = nestedQueryContext.parentQueryContext;
+    let root: EntityTransactionalQueryContext = queryContext;
     while (root.isInNestedTransaction()) {
       root = root.parentQueryContext;
     }

@@ -31,8 +31,8 @@ export class EntityInvalidationUtils<
    * values are emitted once, while distinct plain objects or arrays are invalidated again.
    */
   private getKeyValuePairsFromObjectFieldsList(
-    objectFieldsList: readonly Readonly<TFields>[],
-    excludedObjectFieldsList?: readonly Readonly<TFields>[],
+    objectFieldsList: readonly Readonly<Partial<TFields>>[],
+    excludedObjectFieldsList?: readonly Readonly<Partial<TFields>>[],
   ): readonly EntityLoadKeyValuePair<TFields, TIDField>[] {
     const compositeFieldHolders =
       this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
@@ -84,7 +84,7 @@ export class EntityInvalidationUtils<
    * @param objectFieldsVersions - entity data objects to be invalidated
    */
   public async invalidateFieldsAsync(
-    ...objectFieldsVersions: readonly Readonly<TFields>[]
+    ...objectFieldsVersions: readonly Readonly<Partial<TFields>>[]
   ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
       this.getKeyValuePairsFromObjectFieldsList(objectFieldsVersions),
@@ -99,7 +99,7 @@ export class EntityInvalidationUtils<
    */
   public invalidateFieldsForTransaction(
     queryContext: EntityTransactionalQueryContext,
-    ...objectFieldsVersions: readonly Readonly<TFields>[]
+    ...objectFieldsVersions: readonly Readonly<Partial<TFields>>[]
   ): void {
     this.invalidateFieldsListForTransaction(queryContext, objectFieldsVersions);
   }
@@ -116,8 +116,8 @@ export class EntityInvalidationUtils<
    */
   public invalidateFieldsListForTransaction(
     queryContext: EntityTransactionalQueryContext,
-    objectFieldsList: readonly Readonly<TFields>[],
-    excludedObjectFieldsList?: readonly Readonly<TFields>[],
+    objectFieldsList: readonly Readonly<Partial<TFields>>[],
+    excludedObjectFieldsList?: readonly Readonly<Partial<TFields>>[],
   ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
@@ -154,7 +154,7 @@ export class EntityInvalidationUtils<
    */
   public async invalidateFieldsPostCommitAsync(
     queryContext: EntityTransactionalQueryContext,
-    ...objectFieldsVersions: readonly Readonly<TFields>[]
+    ...objectFieldsVersions: readonly Readonly<Partial<TFields>>[]
   ): Promise<void> {
     let firstFailure: { error: unknown } | undefined;
     try {
@@ -192,7 +192,7 @@ export class EntityInvalidationUtils<
 }
 
 function hasSeenFieldValue<TFields extends Record<string, any>>(
-  seenObjectFieldsList: readonly Readonly<TFields>[],
+  seenObjectFieldsList: readonly Readonly<Partial<TFields>>[],
   fieldName: keyof TFields,
   value: unknown,
 ): boolean {
@@ -205,9 +205,9 @@ function hasSeenFieldValue<TFields extends Record<string, any>>(
 }
 
 function hasSeenCompositeFieldValues<TFields extends Record<string, any>>(
-  seenObjectFieldsList: readonly Readonly<TFields>[],
+  seenObjectFieldsList: readonly Readonly<Partial<TFields>>[],
   compositeField: readonly (keyof TFields)[],
-  objectFields: Readonly<TFields>,
+  objectFields: Readonly<Partial<TFields>>,
 ): boolean {
   for (const seen of seenObjectFieldsList) {
     let matchesAll = true;
