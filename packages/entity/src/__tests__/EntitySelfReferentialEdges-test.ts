@@ -496,6 +496,16 @@ describe('cascades through several edges', () => {
     cacheCascadeField?: boolean;
     cacheSetNullField?: boolean;
     primeTableWithOtherConfiguration?: boolean;
+    onBeforeUpdate?: (
+      viewerContext: TestViewerContext,
+      queryContext: EntityTransactionalQueryContext,
+      entity: Entity<NodeFields, 'id', TestViewerContext>,
+    ) => Promise<void>;
+    onBeforeDelete?: (
+      viewerContext: TestViewerContext,
+      queryContext: EntityTransactionalQueryContext,
+      entity: Entity<NodeFields, 'id', TestViewerContext>,
+    ) => Promise<void>;
     onAfterDelete?: (
       viewerContext: TestViewerContext,
       queryContext: EntityTransactionalQueryContext,
@@ -516,6 +526,8 @@ describe('cascades through several edges', () => {
       cacheCascadeField = false,
       cacheSetNullField = false,
       primeTableWithOtherConfiguration = false,
+      onBeforeUpdate,
+      onBeforeDelete,
       onAfterDelete,
     } = options;
     const triggeredIDs: string[] = [];
@@ -543,8 +555,11 @@ describe('cascades through several edges', () => {
         privacyPolicyClass: NodePrivacyPolicy,
         mutationTriggers: {
           beforeUpdate: [
-            createTestMutationTrigger(async (_vc, _qc, entity) => {
+            createTestMutationTrigger(async (viewerContext, queryContext, entity) => {
               updateTriggeredIDs.push(entity.getID());
+              if (onBeforeUpdate) {
+                await onBeforeUpdate(viewerContext, queryContext, entity);
+              }
             }),
           ],
           beforeDelete: [
@@ -557,6 +572,9 @@ describe('cascades through several edges', () => {
               expect(
                 referencingNodes.map((node) => node.getID()).filter((id) => id !== entity.getID()),
               ).toEqual([]);
+              if (onBeforeDelete) {
+                await onBeforeDelete(viewerContext, queryContext, entity);
+              }
               await waitIfSlowAsync(entity.getID());
             }),
           ],
@@ -621,7 +639,7 @@ describe('cascades through several edges', () => {
     rows.push(...initialRows.map((row) => ({ ...row })));
 
     const deleteRowAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
-    jest
+    const deleteSpy = jest
       .spyOn(databaseAdapter, 'deleteAsync')
       .mockImplementation(async (queryContext, idField, id, columnsToReturn) => {
         const deletedIDs = [id];
@@ -665,11 +683,13 @@ describe('cascades through several edges', () => {
       NodeEntity,
       nodeEntityConfiguration,
       viewerContext,
+      databaseAdapter,
       org,
       rows,
       triggeredIDs,
       updateTriggeredIDs,
       updateSpy,
+      deleteSpy,
     };
   };
 
@@ -1060,5 +1080,280 @@ describe('cascades through several edges', () => {
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows).toEqual([]);
     expect(loadedInAfterDelete).toEqual([[]]);
+  });
+
+  const createDeferred = (): { promise: Promise<void>; resolve: () => void } => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  it('settles started SET_NULL adapter writes and preserves the first chronological error over a later index-0 error', async () => {
+    for (const slowFailsLater of [false, true]) {
+      const slowEntered = createDeferred();
+      const slowGate = createDeferred();
+      const fastFailed = createDeferred();
+      let slowWriteCompleted = false;
+      const constraintError = new Error('constraint violation on later item');
+      const abortedTxError = new Error('current transaction is aborted (25P02)');
+      // Put slow_first ahead of fast_second so index-order selection would pick abortedTxError
+      const nullifyCase = await makeNodes(
+        [
+          { id: 'org' },
+          { id: 'slow_first', set_null_id: 'org' },
+          { id: 'fast_second', set_null_id: 'org' },
+        ],
+        {
+          onBeforeUpdate: async (_vc, _qc, entity) => {
+            if (entity.getID() === 'fast_second') {
+              await slowEntered.promise;
+              fastFailed.resolve();
+              throw constraintError;
+            }
+          },
+        },
+      );
+      nullifyCase.updateSpy.mockRestore();
+      const origUpdate = nullifyCase.databaseAdapter.updateAsync.bind(nullifyCase.databaseAdapter);
+      jest
+        .spyOn(nullifyCase.databaseAdapter, 'updateAsync')
+        .mockImplementation(async (qc, f, id, obj) => {
+          if (id === 'slow_first') {
+            slowEntered.resolve();
+            await slowGate.promise;
+            if (slowFailsLater) {
+              slowWriteCompleted = true;
+              throw abortedTxError;
+            }
+            const res = await origUpdate(qc, f, id, obj);
+            slowWriteCompleted = true;
+            return res;
+          }
+          return await origUpdate(qc, f, id, obj);
+        });
+
+      let deleteSettled = false;
+      const deletePromise = nullifyCase.NodeEntity.deleter(nullifyCase.org)
+        .deleteAsync()
+        .finally(() => {
+          deleteSettled = true;
+        });
+      const deleteSettledOutcome = deletePromise.then(
+        () => 'deleteSettled',
+        () => 'deleteSettled',
+      );
+
+      try {
+        const winner = await Promise.race([
+          fastFailed.promise.then(() => 'fastFailed'),
+          deleteSettledOutcome,
+        ]);
+        expect(winner).toBe('fastFailed');
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(deleteSettled).toBe(false);
+        expect(slowWriteCompleted).toBe(false);
+      } finally {
+        slowGate.resolve();
+        await Promise.allSettled([deletePromise]);
+      }
+
+      await expect(deletePromise).rejects.toBe(constraintError);
+      expect(slowWriteCompleted).toBe(true);
+      if (!slowFailsLater) {
+        expect(
+          nullifyCase.rows.find((row) => row['id'] === 'slow_first')?.['set_null_id'],
+        ).toBeNull();
+      }
+    }
+  });
+
+  it('settles started sibling deletions before rejecting without starting unstarted downstream deletions', async () => {
+    const leafAEntered = createDeferred();
+    const leafBFailed = createDeferred();
+    const leafAGate = createDeferred();
+    let leafASettled = false;
+    const leafBError = new Error('leafB failed');
+    const deleteCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'mid_a', cascade_id: 'org' },
+        { id: 'leaf_a', cascade_id: 'mid_a' },
+        { id: 'leaf_b', cascade_id: 'org' },
+      ],
+      {
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'leaf_b') {
+            await leafAEntered.promise;
+            leafBFailed.resolve();
+            throw leafBError;
+          }
+          if (entity.getID() === 'leaf_a') {
+            leafAEntered.resolve();
+            await leafAGate.promise;
+          }
+        },
+        onAfterDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'leaf_a') {
+            leafASettled = true;
+          }
+        },
+      },
+    );
+    let deleteSettled = false;
+    const deletePromise = deleteCase.NodeEntity.deleter(deleteCase.org)
+      .deleteAsync()
+      .finally(() => {
+        deleteSettled = true;
+      });
+    const deleteSettledOutcome = deletePromise.then(
+      () => 'deleteSettled',
+      () => 'deleteSettled',
+    );
+
+    try {
+      const winner = await Promise.race([
+        leafBFailed.promise.then(() => 'leafBFailed'),
+        deleteSettledOutcome,
+      ]);
+      expect(winner).toBe('leafBFailed');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(deleteSettled).toBe(false);
+      expect(leafASettled).toBe(false);
+    } finally {
+      leafAGate.resolve();
+      await Promise.allSettled([deletePromise]);
+    }
+
+    await expect(deletePromise).rejects.toBe(leafBError);
+    expect(leafASettled).toBe(true);
+    expect(deleteCase.triggeredIDs).not.toContain('mid_a');
+    expect(deleteCase.triggeredIDs).not.toContain('org');
+  });
+
+  it('drains in-flight child planning and multi-row read authorization checks on synchronous throws', async () => {
+    // 1. Synchronous throw from forDelete (via getViewerContext override) drains sibling child
+    // delete authorization even when the sibling later denies deletion
+    const child1Entered = createDeferred();
+    const child1Gate = createDeferred();
+    let child1Finished = false;
+    const factoryError = new Error('getViewerContext threw synchronously');
+    const denyError = new Error('child1 denied');
+    const factoryCase = await makeNodes([
+      { id: 'org' },
+      { id: 'child1', cascade_id: 'org' },
+      { id: 'child2', cascade_id: 'org' },
+    ]);
+    const factoryCompanion =
+      factoryCase.viewerContext.entityCompanionProvider.getCompanionForEntity(
+        factoryCase.NodeEntity,
+      );
+    const origAuthorizeDelete = factoryCompanion.privacyPolicy.authorizeDeleteAsync.bind(
+      factoryCompanion.privacyPolicy,
+    );
+    jest
+      .spyOn(factoryCompanion.privacyPolicy, 'authorizeDeleteAsync')
+      .mockImplementation(async (vc, qc, evalCtx, entity, metrics) => {
+        if (entity.getID() === 'child1') {
+          child1Entered.resolve();
+          await child1Gate.promise;
+          child1Finished = true;
+          throw denyError;
+        }
+        return await origAuthorizeDelete(vc, qc, evalCtx, entity, metrics);
+      });
+    const origGetViewerContext = factoryCase.NodeEntity.prototype.getViewerContext;
+    jest.spyOn(factoryCase.NodeEntity.prototype, 'getViewerContext').mockImplementation(function (
+      this: any,
+    ) {
+      if (this.getID() === 'child2') {
+        throw factoryError;
+      }
+      return origGetViewerContext.call(this);
+    });
+
+    let factorySettled = false;
+    const factoryPromise = factoryCase.NodeEntity.deleter(factoryCase.org)
+      .deleteAsync()
+      .finally(() => {
+        factorySettled = true;
+      });
+    const factoryOutcome = factoryPromise.then(
+      () => 'settled',
+      () => 'settled',
+    );
+    try {
+      const winner = await Promise.race([
+        child1Entered.promise.then(() => 'entered'),
+        factoryOutcome,
+      ]);
+      expect(winner).toBe('entered');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(factorySettled).toBe(false);
+      expect(child1Finished).toBe(false);
+    } finally {
+      child1Gate.resolve();
+      await Promise.allSettled([factoryPromise]);
+    }
+    await expect(factoryPromise).rejects.toBe(factoryError);
+    expect(child1Finished).toBe(true);
+
+    // 2. Synchronous throw from authorizeReadAsync on one row of a multi-row edge load drains
+    // sibling rows' read authorization checks before rejecting
+    const read1Entered = createDeferred();
+    const read1Gate = createDeferred();
+    let read1Finished = false;
+    const readSyncError = new Error('authorizeReadAsync threw synchronously');
+    const readCase = await makeNodes([
+      { id: 'org' },
+      { id: 'row1', cascade_id: 'org' },
+      { id: 'row2', cascade_id: 'org' },
+    ]);
+    const readCompanion = readCase.viewerContext.entityCompanionProvider.getCompanionForEntity(
+      readCase.NodeEntity,
+    );
+    const origAuthorizeRead = readCompanion.privacyPolicy.authorizeReadAsync.bind(
+      readCompanion.privacyPolicy,
+    );
+    jest
+      .spyOn(readCompanion.privacyPolicy, 'authorizeReadAsync')
+      .mockImplementation((vc, qc, evalCtx, entity, metrics) => {
+        if (entity.getID() === 'row1') {
+          return (async () => {
+            read1Entered.resolve();
+            await read1Gate.promise;
+            read1Finished = true;
+            return await origAuthorizeRead(vc, qc, evalCtx, entity, metrics);
+          })();
+        }
+        if (entity.getID() === 'row2') {
+          throw readSyncError;
+        }
+        return origAuthorizeRead(vc, qc, evalCtx, entity, metrics);
+      });
+
+    let readSettled = false;
+    const readPromise = readCase.NodeEntity.deleter(readCase.org)
+      .deleteAsync()
+      .finally(() => {
+        readSettled = true;
+      });
+    const readOutcome = readPromise.then(
+      () => 'settled',
+      () => 'settled',
+    );
+    try {
+      const winner = await Promise.race([read1Entered.promise.then(() => 'entered'), readOutcome]);
+      expect(winner).toBe('entered');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(readSettled).toBe(false);
+      expect(read1Finished).toBe(false);
+    } finally {
+      read1Gate.resolve();
+      await Promise.allSettled([readPromise]);
+    }
+    await expect(readPromise).rejects.toBe(readSyncError);
+    expect(read1Finished).toBe(true);
   });
 });

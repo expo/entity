@@ -2,6 +2,7 @@ import type { EntityPrivacyPolicyRuleEvaluationContext } from '../EntityPrivacyP
 import type { EntityQueryContext } from '../EntityQueryContext.ts';
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 import type { ViewerContext } from '../ViewerContext.ts';
+import { allOrDrainOnRejectionAsync } from '../internal/promiseUtils.ts';
 import type { RuleEvaluationOutcome } from './PrivacyPolicyRule.ts';
 import {
   PrivacyPolicyRule,
@@ -41,7 +42,7 @@ export class AllowIfAnySubRuleAllowsPrivacyPolicyRule<
     >,
     entity: TEntity,
   ): Promise<RuleEvaluationOutcome> {
-    const outcomes = await Promise.all(
+    const outcomes = await allOrDrainOnRejectionAsync(
       this.subRules.map(async (subRule) =>
         normalizeRuleEvaluationOutcome(
           await subRule.evaluateAsync(viewerContext, queryContext, evaluationContext, entity),

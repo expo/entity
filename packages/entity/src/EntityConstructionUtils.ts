@@ -15,6 +15,7 @@ import type { ViewerContext } from './ViewerContext.ts';
 import { pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
 import { isSchemaOnlyFieldsObject } from './internal/EntityFieldTransformationUtils.ts';
+import { allOrDrainOnRejectionAsync } from './internal/promiseUtils.ts';
 import type { IEntityMetricsAdapter } from './metrics/IEntityMetricsAdapter.ts';
 import { mapMapAsync } from './utils/collections/maps.ts';
 
@@ -136,7 +137,7 @@ export class EntityConstructionUtils<
     }
 
     const uncheckedEntityResults = this.tryConstructEntities(fieldObjects);
-    return await Promise.all(
+    return await allOrDrainOnRejectionAsync(
       uncheckedEntityResults.map((uncheckedEntityResult) =>
         this.authorizeEntityResultAsync(uncheckedEntityResult),
       ),
