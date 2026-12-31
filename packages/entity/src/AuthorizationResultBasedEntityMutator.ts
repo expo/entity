@@ -312,18 +312,22 @@ export abstract class AuthorizationResultBasedBaseMutator<
     queryContext: EntityTransactionalQueryContext,
     ...objectFieldsVersions: readonly Readonly<TFields>[]
   ): void {
-    this.invalidateFieldsListOnCommit(queryContext, objectFieldsVersions);
+    const invalidationUtils = this.schedulePostCommitInvalidation(
+      queryContext,
+      objectFieldsVersions,
+    );
+    invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
   }
 
   /**
-   * Immediately clear transactional DataLoaders for `objectFieldsVersions` and schedule post-commit
-   * invalidation over that list. Callers may append additional versions before commit (for example
-   * after reloading an updated row) so the post-commit callback invalidates them in the same batch.
+   * Schedule post-commit cache and DataLoader invalidation of `objectFieldsVersions`, and return the
+   * invalidation utilities for immediate cleanup. The callback reads the list when the transaction
+   * commits, so it also invalidates versions appended later.
    */
-  protected invalidateFieldsListOnCommit(
+  protected schedulePostCommitInvalidation(
     queryContext: EntityTransactionalQueryContext,
     objectFieldsVersions: readonly Readonly<TFields>[],
-  ): void {
+  ): EntityInvalidationUtils<TFields, TIDField, TViewerContext, TEntity, TSelectedFields> {
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     queryContext.appendPostCommitInvalidationCallback(async () => {
       await invalidationUtils.invalidateFieldsPostCommitAsync(
@@ -331,7 +335,29 @@ export abstract class AuthorizationResultBasedBaseMutator<
         ...objectFieldsVersions,
       );
     });
-    invalidationUtils.invalidateFieldsForTransaction(queryContext, ...objectFieldsVersions);
+    return invalidationUtils;
+  }
+
+  /**
+   * Clear known versions from the transaction's DataLoaders after a failed database write without
+   * masking the adapter error that triggered cleanup.
+   */
+  protected clearTransactionalDataLoadersSafely(
+    queryContext: EntityTransactionalQueryContext,
+    invalidationUtils: EntityInvalidationUtils<
+      TFields,
+      TIDField,
+      TViewerContext,
+      TEntity,
+      TSelectedFields
+    >,
+    objectFieldsVersions: readonly Readonly<TFields>[],
+  ): void {
+    try {
+      invalidationUtils.invalidateFieldsListForTransaction(queryContext, objectFieldsVersions);
+    } catch {
+      // Keep the adapter error that triggered cleanup observable
+    }
   }
 }
 
@@ -377,24 +403,30 @@ export class AuthorizationResultBasedCreateMutator<
    * @returns authorized, cached, newly-created entity result, where result error can be UnauthorizedError
    */
   async createAsync(): Promise<Result<TEntity>> {
+    // Snapshot caller-supplied fields synchronously at entry so later setField calls on this
+    // mutator cannot alter what gets validated, written, or invalidated
+    const fieldsForEntity: Readonly<Partial<TFields>> = { ...this.fieldsForEntity };
     return await timeAndLogMutationEventAsync(
       this.metricsAdapter,
       EntityMetricsMutationType.CREATE,
       this.entityClass.name,
       this.queryContext,
-    )(this.createInTransactionAsync());
+    )(this.createInTransactionAsync(fieldsForEntity));
   }
 
-  private async createInTransactionAsync(): Promise<Result<TEntity>> {
+  private async createInTransactionAsync(
+    fieldsForEntity: Readonly<Partial<TFields>>,
+  ): Promise<Result<TEntity>> {
     return await this.queryContext.runInTransactionIfNotInTransactionAsync((innerQueryContext) =>
-      this.createInternalAsync(innerQueryContext),
+      this.createInternalAsync(innerQueryContext, fieldsForEntity),
     );
   }
 
   private async createInternalAsync(
     queryContext: EntityTransactionalQueryContext,
+    fieldsForEntity: Readonly<Partial<TFields>>,
   ): Promise<Result<TEntity>> {
-    this.validateFields(this.fieldsForEntity);
+    this.validateFields(fieldsForEntity);
 
     const entityLoader = this.entityLoaderFactory.forLoad(this.viewerContext, queryContext, {
       previousValue: null,
@@ -411,7 +443,7 @@ export class AuthorizationResultBasedCreateMutator<
 
     const temporaryEntityForPrivacyCheck = constructionUtils.constructEntity({
       [this.entityConfiguration.idField]: '00000000-0000-0000-0000-000000000000', // zero UUID
-      ...this.fieldsForEntity,
+      ...fieldsForEntity,
     } as unknown as TFields);
 
     const authorizeCreateResult = await asyncResult(
@@ -446,11 +478,23 @@ export class AuthorizationResultBasedCreateMutator<
       { type: EntityMutationType.CREATE },
     );
 
-    const insertResult = await this.databaseAdapter.insertAsync(queryContext, this.fieldsForEntity);
+    // Schedule post-commit invalidation before inserting so known supplied keys are still
+    // invalidated if the insert writes to the database before throwing and the caller commits
+    const fieldsToInvalidate: Readonly<TFields>[] = [];
+    const invalidationUtils = this.schedulePostCommitInvalidation(queryContext, fieldsToInvalidate);
+    let insertResult: Readonly<TFields>;
+    try {
+      insertResult = await this.databaseAdapter.insertAsync(queryContext, fieldsForEntity);
+    } catch (e) {
+      fieldsToInvalidate.push(fieldsForEntity as Readonly<TFields>);
+      this.clearTransactionalDataLoadersSafely(queryContext, invalidationUtils, fieldsToInvalidate);
+      throw e;
+    }
 
     // Invalidate all caches for the new entity so that any previously-negatively-cached loads
     // are removed from the caches.
-    this.invalidateOnCommit(queryContext, insertResult);
+    fieldsToInvalidate.push(insertResult);
+    invalidationUtils.invalidateFieldsForTransaction(queryContext, insertResult);
 
     const unauthorizedEntityAfterInsert = constructionUtils.constructEntity(insertResult);
     const newEntity = await enforceAsyncResult(
@@ -470,14 +514,16 @@ export class AuthorizationResultBasedCreateMutator<
       { type: EntityMutationType.CREATE },
     );
 
-    queryContext.appendPostCommitCallback(
-      this.executeNonTransactionalMutationTriggersAsync.bind(
-        this,
-        this.mutationTriggers.afterCommit,
-        newEntity,
-        { type: EntityMutationType.CREATE },
-      ),
-    );
+    if (this.mutationTriggers.afterCommit?.length) {
+      queryContext.appendPostCommitCallback(
+        this.executeNonTransactionalMutationTriggersAsync.bind(
+          this,
+          this.mutationTriggers.afterCommit,
+          newEntity,
+          { type: EntityMutationType.CREATE },
+        ),
+      );
+    }
 
     return result(newEntity);
   }
@@ -508,7 +554,6 @@ export class AuthorizationResultBasedUpdateMutator<
   TSelectedFields
 > {
   private readonly originalEntity: TEntity;
-  private readonly fieldsForEntity: TFields;
   private readonly updatedFields: Partial<TFields> = {};
 
   constructor(
@@ -566,7 +611,6 @@ export class AuthorizationResultBasedUpdateMutator<
       metricsAdapter,
     );
     this.originalEntity = originalEntity;
-    this.fieldsForEntity = { ...originalEntity.getAllDatabaseFields() };
   }
 
   /**
@@ -575,7 +619,6 @@ export class AuthorizationResultBasedUpdateMutator<
    * @param value - value for entity field
    */
   setField<K extends keyof Pick<TFields, TSelectedFields>>(fieldName: K, value: TFields[K]): this {
-    this.fieldsForEntity[fieldName] = value;
     this.updatedFields[fieldName] = value;
     return this;
   }
@@ -586,26 +629,32 @@ export class AuthorizationResultBasedUpdateMutator<
    * @returns authorized updated entity result, where result error can be UnauthorizedError
    */
   async updateAsync(): Promise<Result<TEntity>> {
+    // Snapshot updated fields synchronously at entry so later setField calls on this mutator
+    // cannot alter what gets validated, written, or invalidated
+    const updatedFields: Readonly<Partial<TFields>> = { ...this.updatedFields };
     return await timeAndLogMutationEventAsync(
       this.metricsAdapter,
       EntityMetricsMutationType.UPDATE,
       this.entityClass.name,
       this.queryContext,
-    )(this.updateInTransactionAsync());
+    )(this.updateInTransactionAsync(updatedFields));
   }
 
-  private async updateInTransactionAsync(): Promise<Result<TEntity>> {
+  private async updateInTransactionAsync(
+    updatedFields: Readonly<Partial<TFields>>,
+  ): Promise<Result<TEntity>> {
     return await this.queryContext.runInTransactionIfNotInTransactionAsync((innerQueryContext) =>
-      this.updateInternalAsync(innerQueryContext),
+      this.updateInternalAsync(innerQueryContext, updatedFields),
     );
   }
 
   private async updateInternalAsync(
     queryContext: EntityTransactionalQueryContext,
+    updatedFields: Readonly<Partial<TFields>>,
   ): Promise<Result<TEntity>> {
-    const authorizeUpdateResult = await this.authorizeUpdateAsync(queryContext);
+    const authorizeUpdateResult = await this.authorizeUpdateAsync(queryContext, updatedFields);
     if (!authorizeUpdateResult.ok) {
-      return authorizeUpdateResult;
+      return result(authorizeUpdateResult.reason);
     }
 
     return await this.executeAuthorizedUpdateAsync(
@@ -617,9 +666,13 @@ export class AuthorizationResultBasedUpdateMutator<
 
   private async authorizeUpdateAsync(
     queryContext: EntityTransactionalQueryContext,
-  ): Promise<Result<TEntity>> {
-    this.validateFields(this.updatedFields);
-    this.ensureStableIDField(this.updatedFields);
+    updatedFields: Readonly<Partial<TFields>> = { ...this.updatedFields },
+  ): Promise<Result<AuthorizedUpdate<TFields, TEntity>>> {
+    this.validateFields(updatedFields);
+    this.ensureStableIDField(updatedFields);
+
+    const originalFields = this.originalEntity.getAllDatabaseFields();
+    const fieldsForEntity: Readonly<TFields> = { ...originalFields, ...updatedFields };
 
     const constructionUtils = this.entityLoaderFactory.constructionUtils(
       this.viewerContext,
@@ -630,7 +683,7 @@ export class AuthorizationResultBasedUpdateMutator<
       },
     );
 
-    const entityAboutToBeUpdated = constructionUtils.constructEntity(this.fieldsForEntity);
+    const entityAboutToBeUpdated = constructionUtils.constructEntity(fieldsForEntity);
     const authorizeUpdateResult = await asyncResult(
       this.privacyPolicy.authorizeUpdateAsync(
         this.viewerContext,
@@ -641,16 +694,27 @@ export class AuthorizationResultBasedUpdateMutator<
       ),
     );
     if (!authorizeUpdateResult.ok) {
-      return authorizeUpdateResult;
+      return result(authorizeUpdateResult.reason);
     }
 
-    return result(entityAboutToBeUpdated);
+    return result({
+      entityAboutToBeUpdated,
+      originalFields,
+      updatedFields,
+      fieldsForEntity,
+    });
   }
 
   private async executeAuthorizedUpdateAsync(
     queryContext: EntityTransactionalQueryContext,
-    entityAboutToBeUpdated: TEntity,
+    {
+      entityAboutToBeUpdated,
+      originalFields,
+      updatedFields,
+      fieldsForEntity,
+    }: AuthorizedUpdate<TFields, TEntity>,
     skipDatabaseUpdate: boolean,
+    onInvalidationScheduled?: (target: TransactionalInvalidationTarget) => void,
   ): Promise<Result<TEntity>> {
     const entityLoader = this.entityLoaderFactory.forLoad(this.viewerContext, queryContext, {
       previousValue: this.originalEntity,
@@ -688,25 +752,35 @@ export class AuthorizationResultBasedUpdateMutator<
       },
     );
 
-    // skip the database update when specified
-    if (!skipDatabaseUpdate) {
-      await this.databaseAdapter.updateAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        entityAboutToBeUpdated.getID(),
-        this.updatedFields,
-      );
-    }
-
-    // Invalidate all caches for both the original and the updated version of the entity so that:
+    // Schedule post-commit invalidation for both the original and updated entity versions before
+    // the write so a committed update is still invalidated if the adapter or reload throws and the
+    // enclosing transaction commits:
     // - loads that returned the original version no longer return it
     // - loads that return the updated version are not negatively cached
-    //
-    // Schedule the invalidation before reloading the entity because the transaction can still
-    // commit if the reload fails.
-    const originalFields = this.originalEntity.getAllDatabaseFields();
-    const fieldsToInvalidate: Readonly<TFields>[] = [originalFields, this.fieldsForEntity];
-    this.invalidateFieldsListOnCommit(queryContext, fieldsToInvalidate);
+    const fieldsToInvalidate: Readonly<TFields>[] = [originalFields, fieldsForEntity];
+    const invalidationUtils = this.schedulePostCommitInvalidation(queryContext, fieldsToInvalidate);
+    onInvalidationScheduled?.({ invalidationUtils, fieldsToInvalidate });
+
+    // skip the database update when specified
+    if (!skipDatabaseUpdate) {
+      try {
+        await this.databaseAdapter.updateAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          entityAboutToBeUpdated.getID(),
+          updatedFields,
+        );
+      } catch (e) {
+        this.clearTransactionalDataLoadersSafely(
+          queryContext,
+          invalidationUtils,
+          fieldsToInvalidate,
+        );
+        throw e;
+      }
+    }
+
+    invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
 
     const updatedEntity = await enforceAsyncResult(
       entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
@@ -715,18 +789,18 @@ export class AuthorizationResultBasedUpdateMutator<
     const reloadedFields = updatedEntity.getAllDatabaseFields();
     const additionalFieldsList = this.getAdditionalReloadedFieldsToInvalidate(
       originalFields,
+      updatedFields,
+      fieldsForEntity,
       reloadedFields,
     );
     if (additionalFieldsList.length > 0) {
       // Append before transactional cleanup so post-commit invalidation still covers the reloaded
       // versions if immediate transactional cleanup throws and the enclosing transaction catches it
       fieldsToInvalidate.push(...additionalFieldsList);
-      this.entityLoaderFactory
-        .invalidationUtils()
-        .invalidateFieldsListForTransaction(queryContext, additionalFieldsList, [
-          originalFields,
-          this.fieldsForEntity,
-        ]);
+      invalidationUtils.invalidateFieldsListForTransaction(queryContext, additionalFieldsList, [
+        originalFields,
+        fieldsForEntity,
+      ]);
     }
 
     await this.executeMutationTriggersAsync(
@@ -750,24 +824,28 @@ export class AuthorizationResultBasedUpdateMutator<
       },
     );
 
-    queryContext.appendPostCommitCallback(
-      this.executeNonTransactionalMutationTriggersAsync.bind(
-        this,
-        this.mutationTriggers.afterCommit,
-        updatedEntity,
-        {
-          type: EntityMutationType.UPDATE,
-          previousValue: this.originalEntity,
-          cascadingDeleteCause: this.cascadingDeleteCause,
-        },
-      ),
-    );
+    if (this.mutationTriggers.afterCommit?.length) {
+      queryContext.appendPostCommitCallback(
+        this.executeNonTransactionalMutationTriggersAsync.bind(
+          this,
+          this.mutationTriggers.afterCommit,
+          updatedEntity,
+          {
+            type: EntityMutationType.UPDATE,
+            previousValue: this.originalEntity,
+            cascadingDeleteCause: this.cascadingDeleteCause,
+          },
+        ),
+      );
+    }
 
     return result(updatedEntity);
   }
 
   private getAdditionalReloadedFieldsToInvalidate(
     originalFields: Readonly<TFields>,
+    updatedFields: Readonly<Partial<TFields>>,
+    fieldsForEntity: Readonly<TFields>,
     reloadedFields: Readonly<TFields>,
   ): readonly Readonly<TFields>[] {
     let hasNewReloadedField = false;
@@ -777,10 +855,10 @@ export class AuthorizationResultBasedUpdateMutator<
       if (
         value !== undefined &&
         value !== null &&
-        !EntityInvalidationUtils.areFieldValuesEqual(this.fieldsForEntity[fieldName], value)
+        !EntityInvalidationUtils.areFieldValuesEqual(fieldsForEntity[fieldName], value)
       ) {
         hasNewReloadedField = true;
-        if (!Object.prototype.hasOwnProperty.call(this.updatedFields, fieldName)) {
+        if (!Object.prototype.hasOwnProperty.call(updatedFields, fieldName)) {
           changedUnupdatedFields ??= new Set();
           changedUnupdatedFields.add(fieldName);
         }
@@ -800,7 +878,7 @@ export class AuthorizationResultBasedUpdateMutator<
         .some(
           ({ compositeField }) =>
             compositeField.some((fieldName) =>
-              Object.prototype.hasOwnProperty.call(this.updatedFields, fieldName),
+              Object.prototype.hasOwnProperty.call(updatedFields, fieldName),
             ) && compositeField.some((fieldName) => changedUnupdatedFields.has(fieldName)),
         );
     if (!needsFieldsBeforeUpdate) {
@@ -811,7 +889,7 @@ export class AuthorizationResultBasedUpdateMutator<
     // the values overwritten by this update are not known
     const fieldsBeforeUpdate = {
       ...reloadedFields,
-      ...pick(originalFields, Object.keys(this.updatedFields)),
+      ...pick(originalFields, Object.keys(updatedFields)),
     };
     return [fieldsBeforeUpdate, reloadedFields];
   }
@@ -825,6 +903,18 @@ export class AuthorizationResultBasedUpdateMutator<
   }
 }
 
+interface AuthorizedUpdate<TFields extends Record<string, any>, TEntity> {
+  readonly entityAboutToBeUpdated: TEntity;
+  readonly originalFields: Readonly<TFields>;
+  readonly updatedFields: Readonly<Partial<TFields>>;
+  readonly fieldsForEntity: Readonly<TFields>;
+}
+
+interface TransactionalInvalidationTarget {
+  readonly invalidationUtils: EntityInvalidationUtils<any, any, any, any, any>;
+  readonly fieldsToInvalidate: readonly Readonly<Record<string, any>>[];
+}
+
 /**
  * Planned deletion of one entity in a cascade.
  */
@@ -834,10 +924,22 @@ interface CascadeDeletion {
   readonly inboundReferences: InboundReference[];
 
   /**
-   * Additional copies of the row loaded while planning inbound references, invalidated alongside
-   * the mutator's own copy so deleting a stale entity still evicts current cache entries.
+   * Versions of the row to invalidate: the mutator's copy plus copies loaded while planning
+   * inbound references. Post-commit invalidation reads this list when the transaction commits.
    */
-  readonly additionalFieldsToInvalidate: Readonly<Record<string, any>>[];
+  readonly fieldsToInvalidate: Readonly<Record<string, any>>[];
+
+  /**
+   * Invalidation utilities bound once when post-commit invalidation of `fieldsToInvalidate` is
+   * scheduled before the first write to the row.
+   */
+  invalidationUtils?: EntityInvalidationUtils<any, any, any, any, any> | undefined;
+
+  /**
+   * Rows referencing this row via `SET_NULL_INVALIDATE_CACHE_ONLY`, whose transactional
+   * DataLoaders must be cleared when this row is deleted in the database.
+   */
+  databaseNullifiedTargets?: TransactionalInvalidationTarget[] | undefined;
 
   /**
    * False when only CASCADE_DELETE_INVALIDATE_CACHE_ONLY edges lead to the entity, in which case the
@@ -989,6 +1091,45 @@ function hasSetNullReferences(deletions: ReadonlyMap<string, CascadeDeletion>): 
 }
 
 /**
+ * Collect this deletion and every reachable `CASCADE_DELETE_INVALIDATE_CACHE_ONLY` target. Walking
+ * at write time ensures targets earlier or later in the plan (including rows detached from an
+ * earlier parent or recreated by a trigger) are invalidated when a physical delete removes them.
+ */
+function collectDatabaseCascadedDeletions(
+  startDeletion: CascadeDeletion,
+  deletions: ReadonlyMap<string, CascadeDeletion>,
+): CascadeDeletion[] {
+  const affected: CascadeDeletion[] = [startDeletion];
+  const visited = new Set<CascadeDeletion>([startDeletion]);
+  for (let index = 0; index < affected.length; index++) {
+    const current = affected[index]!;
+    for (const reference of current.inboundReferences) {
+      if (
+        reference.edge.association.edgeDeletionBehavior !==
+        EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY
+      ) {
+        continue;
+      }
+      const targetDeletion = deletions.get(reference.referencingEntityIdentifier)!;
+      if (visited.has(targetDeletion)) {
+        continue;
+      }
+      visited.add(targetDeletion);
+      affected.push(targetDeletion);
+    }
+  }
+  return affected;
+}
+
+function recordDatabaseNullifiedTarget(
+  referencedDeletion: CascadeDeletion,
+  target: TransactionalInvalidationTarget,
+): void {
+  referencedDeletion.databaseNullifiedTargets ??= [];
+  referencedDeletion.databaseNullifiedTargets.push(target);
+}
+
+/**
  * Mutator for deleting an existing entity.
  */
 export class AuthorizationResultBasedDeleteMutator<
@@ -1118,6 +1259,13 @@ export class AuthorizationResultBasedDeleteMutator<
       await this.nullifyReferencesAsync(queryContext, deletions);
     }
 
+    if (deletions.size === 1) {
+      const deletion = deletions.values().next().value!;
+      await deletion.mutator.executeDeletionAsync(queryContext, deletion);
+      return result();
+    }
+
+    let hasFailure = false;
     const startedDeletions = new Map<string, Promise<void>>();
     for (const [identifier, deletion] of deletions) {
       // Wait only for deletions earlier in the order so that waits can't form a cycle
@@ -1129,18 +1277,30 @@ export class AuthorizationResultBasedDeleteMutator<
           earlierDeletions.push(earlier);
         }
       }
-      const runDeletion = (): Promise<void> =>
-        deletion.mutator.executeDeletionAsync(
-          queryContext,
-          deletion.deletesDatabaseRow,
-          deletion.additionalFieldsToInvalidate,
-        );
+      const runDeletion = async (): Promise<void> => {
+        if (hasFailure) {
+          return;
+        }
+        try {
+          await deletion.mutator.executeDeletionAsync(queryContext, deletion, deletions);
+        } catch (e) {
+          hasFailure = true;
+          throw e;
+        }
+      };
       startedDeletions.set(
         identifier,
         earlierDeletions ? Promise.all(earlierDeletions).then(runDeletion) : runDeletion(),
       );
     }
-    await Promise.all(startedDeletions.values());
+    try {
+      await Promise.all(startedDeletions.values());
+    } catch (e) {
+      // Wait for started sibling deletions to settle before returning control to a caller that may
+      // catch the error and commit or roll back the transaction
+      await Promise.allSettled(startedDeletions.values());
+      throw e;
+    }
 
     return result();
   }
@@ -1158,13 +1318,13 @@ export class AuthorizationResultBasedDeleteMutator<
     const existingDeletion = plan.get(entityIdentifier);
     if (existingDeletion) {
       existingDeletion.deletesDatabaseRow ||= deletesDatabaseRow;
-      existingDeletion.additionalFieldsToInvalidate.push(this.entity.getAllDatabaseFields());
+      existingDeletion.fieldsToInvalidate.push(this.entity.getAllDatabaseFields());
       return result();
     }
     const deletion: CascadeDeletion = {
       mutator: this,
       inboundReferences: [],
-      additionalFieldsToInvalidate: [],
+      fieldsToInvalidate: [this.entity.getAllDatabaseFields()],
       deletesDatabaseRow,
     };
     plan.set(entityIdentifier, deletion);
@@ -1273,11 +1433,15 @@ export class AuthorizationResultBasedDeleteMutator<
     const pendingUpdates: {
       readonly updater: AuthorizationResultBasedUpdateMutator<any, any, any, any, any, any>;
       readonly skipDatabaseUpdate: boolean;
+      readonly referencedDeletion: CascadeDeletion;
+      readonly isDatabaseSetNull: boolean;
     }[] = [];
     const pendingDeletedRowClears: {
-      readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
-      readonly reference: InboundReference;
+      readonly referencingRowDeletion: CascadeDeletion;
+      readonly fieldName: string;
       readonly skipDatabaseUpdate: boolean;
+      readonly referencedDeletion: CascadeDeletion;
+      readonly isDatabaseSetNull: boolean;
     }[] = [];
     const precedingIdentifiers = new Set<string>();
     for (const [identifier, deletion] of deletions) {
@@ -1290,20 +1454,25 @@ export class AuthorizationResultBasedDeleteMutator<
         ) {
           continue;
         }
+        const isDatabaseSetNull =
+          edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY;
         const referencingRowDeletions = rowDeletions
           .get(reference.edge.entityConfiguration)
           ?.get(SingleFieldValueHolder.serializeValue(reference.referencingEntity.getID()));
         if (!referencingRowDeletions) {
           pendingUpdates.push({
             updater: deletion.mutator.createNullificationUpdater(queryContext, reference),
-            skipDatabaseUpdate:
-              edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY,
+            skipDatabaseUpdate: isDatabaseSetNull,
+            referencedDeletion: deletion,
+            isDatabaseSetNull,
           });
         } else {
           // Classes that share a configuration share its table and caches, so any of the row's
           // deletions can clear the column and invalidate the copy loaded during planning
-          const { mutator, additionalFieldsToInvalidate } = referencingRowDeletions[0]!.deletion;
-          additionalFieldsToInvalidate.push(reference.referencingEntity.getAllDatabaseFields());
+          const referencingRowDeletion = referencingRowDeletions[0]!.deletion;
+          referencingRowDeletion.fieldsToInvalidate.push(
+            reference.referencingEntity.getAllDatabaseFields(),
+          );
           // The column needs no update if this deletion deletes the row itself or waits for the
           // deletion that does
           const isDeletedNoLaterThanReferenced = referencingRowDeletions.some(
@@ -1313,37 +1482,72 @@ export class AuthorizationResultBasedDeleteMutator<
                 (rowIdentifier === reference.referencingEntityIdentifier &&
                   precedingIdentifiers.has(rowIdentifier))),
           );
-          const skipDatabaseUpdate =
-            edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY ||
-            isDeletedNoLaterThanReferenced;
-          pendingDeletedRowClears.push({ mutator, reference, skipDatabaseUpdate });
+          const skipDatabaseUpdate = isDatabaseSetNull || isDeletedNoLaterThanReferenced;
+          pendingDeletedRowClears.push({
+            referencingRowDeletion,
+            fieldName: reference.edge.fieldName,
+            skipDatabaseUpdate,
+            referencedDeletion: deletion,
+            isDatabaseSetNull,
+          });
         }
       }
     }
 
     // Authorize every surviving SET_NULL update before running any triggers or writes
     const authorizedUpdates = await Promise.all(
-      pendingUpdates.map(async ({ updater, skipDatabaseUpdate }) => ({
-        updater,
-        skipDatabaseUpdate,
-        entityAboutToBeUpdated: await enforceAsyncResult(
-          updater['authorizeUpdateAsync'](queryContext),
-        ),
-      })),
+      pendingUpdates.map(
+        async ({ updater, skipDatabaseUpdate, referencedDeletion, isDatabaseSetNull }) => ({
+          updater,
+          skipDatabaseUpdate,
+          referencedDeletion,
+          isDatabaseSetNull,
+          authorizedUpdate: await enforceAsyncResult(updater['authorizeUpdateAsync'](queryContext)),
+        }),
+      ),
     );
 
-    await Promise.all([
-      ...authorizedUpdates.map(({ updater, entityAboutToBeUpdated, skipDatabaseUpdate }) =>
-        enforceAsyncResult(
-          updater['executeAuthorizedUpdateAsync'](
-            queryContext,
-            entityAboutToBeUpdated,
-            skipDatabaseUpdate,
-          ),
-        ),
+    // Let every started write settle before propagating a failure, so that none is still running
+    // when the caller handles the failure and commits or rolls back the transaction
+    await settleAllThenRethrowFirstAsync([
+      ...authorizedUpdates.map(
+        ({
+          updater,
+          authorizedUpdate,
+          skipDatabaseUpdate,
+          referencedDeletion,
+          isDatabaseSetNull,
+        }) =>
+          () =>
+            enforceAsyncResult(
+              updater['executeAuthorizedUpdateAsync'](
+                queryContext,
+                authorizedUpdate,
+                skipDatabaseUpdate,
+                isDatabaseSetNull
+                  ? (target) => {
+                      recordDatabaseNullifiedTarget(referencedDeletion, target);
+                    }
+                  : undefined,
+              ),
+            ),
       ),
-      ...pendingDeletedRowClears.map(({ mutator, reference, skipDatabaseUpdate }) =>
-        mutator.clearFieldBeforeDeletionAsync(queryContext, reference, skipDatabaseUpdate),
+      ...pendingDeletedRowClears.map(
+        ({
+          referencingRowDeletion,
+          fieldName,
+          skipDatabaseUpdate,
+          referencedDeletion,
+          isDatabaseSetNull,
+        }) =>
+          () =>
+            referencingRowDeletion.mutator.clearFieldBeforeDeletionAsync(
+              queryContext,
+              fieldName,
+              referencingRowDeletion,
+              skipDatabaseUpdate,
+              isDatabaseSetNull ? referencedDeletion : undefined,
+            ),
       ),
     ]);
   }
@@ -1368,34 +1572,69 @@ export class AuthorizationResultBasedDeleteMutator<
   }
 
   /**
-   * Set a reference from this mutator's row to null, in the database unless skipped, and in the
-   * transaction's DataLoaders. The entity's deletion is already authorized and covers this write, so
-   * update privacy rules, validators, and triggers don't run.
+   * Set a reference from this mutator's row to null in the database unless skipped, and evict
+   * known versions of the row from the transaction's DataLoaders. The entity's deletion is already
+   * authorized and covers this write, so update privacy rules, validators, and triggers don't run.
    */
   // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async clearFieldBeforeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
-    { edge, referencingEntity }: InboundReference,
+    fieldName: string,
+    deletion: CascadeDeletion,
     skipDatabaseUpdate: boolean,
+    databaseSetNullReferencedDeletion?: CascadeDeletion,
   ): Promise<void> {
-    if (!skipDatabaseUpdate) {
-      await this.databaseAdapter.updateAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        this.entity.getID(),
-        { [edge.fieldName]: null } as Partial<TFields>,
-      );
+    const invalidationUtils = this.invalidateDeletionOnCommit(queryContext, deletion);
+    if (databaseSetNullReferencedDeletion) {
+      recordDatabaseNullifiedTarget(databaseSetNullReferencedDeletion, {
+        invalidationUtils,
+        fieldsToInvalidate: deletion.fieldsToInvalidate,
+      });
     }
-    this.entityLoaderFactory
-      .invalidationUtils()
-      .invalidateFieldsForTransaction(queryContext, referencingEntity.getAllDatabaseFields());
+    if (!skipDatabaseUpdate) {
+      try {
+        await this.databaseAdapter.updateAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          this.entity.getID(),
+          { [fieldName]: null } as Partial<TFields>,
+        );
+      } catch (e) {
+        this.clearTransactionalDataLoadersSafely(
+          queryContext,
+          invalidationUtils,
+          deletion.fieldsToInvalidate as Readonly<TFields>[],
+        );
+        throw e;
+      }
+    }
+    invalidationUtils.invalidateFieldsListForTransaction(
+      queryContext,
+      deletion.fieldsToInvalidate as Readonly<TFields>[],
+    );
+  }
+
+  /**
+   * Schedule post-commit invalidation of a planned deletion's row before the first write to it.
+   * The callback reads the row's list of versions at commit, so it is scheduled once per planned
+   * deletion.
+   */
+  private invalidateDeletionOnCommit(
+    queryContext: EntityTransactionalQueryContext,
+    deletion: CascadeDeletion,
+  ): EntityInvalidationUtils<TFields, TIDField, TViewerContext, TEntity, TSelectedFields> {
+    deletion.invalidationUtils ??= this.schedulePostCommitInvalidation(
+      queryContext,
+      deletion.fieldsToInvalidate as Readonly<TFields>[],
+    );
+    return deletion.invalidationUtils;
   }
 
   // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async executeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
-    deletesDatabaseRow: boolean,
-    additionalFieldsToInvalidate: readonly Readonly<TFields>[],
+    deletion: CascadeDeletion,
+    deletions?: ReadonlyMap<string, CascadeDeletion>,
   ): Promise<void> {
     await this.executeMutationValidatorsAsync(
       this.mutationValidators.beforeDelete,
@@ -1425,21 +1664,66 @@ export class AuthorizationResultBasedDeleteMutator<
       },
     );
 
-    if (deletesDatabaseRow) {
-      await this.databaseAdapter.deleteAsync(
+    if (!deletion.deletesDatabaseRow) {
+      const invalidationUtils = this.invalidateDeletionOnCommit(queryContext, deletion);
+      invalidationUtils.invalidateFieldsListForTransaction(
         queryContext,
-        this.entityConfiguration.idField,
-        this.entity.getID(),
+        deletion.fieldsToInvalidate as Readonly<TFields>[],
       );
+    } else {
+      const affectedDeletions =
+        deletions && deletion.inboundReferences.length > 0
+          ? collectDatabaseCascadedDeletions(deletion, deletions)
+          : [deletion];
+      const cleanupTargets: TransactionalInvalidationTarget[] = [];
+      for (const affected of affectedDeletions) {
+        const invalidationUtils = affected.mutator.invalidateDeletionOnCommit(
+          queryContext,
+          affected,
+        );
+        cleanupTargets.push({
+          invalidationUtils,
+          fieldsToInvalidate: affected.fieldsToInvalidate,
+        });
+        if (affected.databaseNullifiedTargets) {
+          for (const target of affected.databaseNullifiedTargets) {
+            cleanupTargets.push(target);
+          }
+        }
+      }
+      try {
+        await this.databaseAdapter.deleteAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          this.entity.getID(),
+        );
+      } catch (e) {
+        for (const target of cleanupTargets) {
+          this.clearTransactionalDataLoadersSafely(
+            queryContext,
+            target.invalidationUtils,
+            target.fieldsToInvalidate as readonly Readonly<TFields>[],
+          );
+        }
+        throw e;
+      }
+      // Clear every affected row (and any database-nullified rows) from the transaction's
+      // DataLoaders even if one cleanup throws, then rethrow the first cleanup error
+      let firstCleanupFailure: { error: unknown } | undefined;
+      for (const target of cleanupTargets) {
+        try {
+          target.invalidationUtils.invalidateFieldsListForTransaction(
+            queryContext,
+            target.fieldsToInvalidate,
+          );
+        } catch (e) {
+          firstCleanupFailure ??= { error: e };
+        }
+      }
+      if (firstCleanupFailure) {
+        throw firstCleanupFailure.error;
+      }
     }
-
-    // Invalidate all caches for the entity (plus any fresher copies loaded during planning) so
-    // previously-cached loads are removed from the caches
-    this.invalidateOnCommit(
-      queryContext,
-      this.entity.getAllDatabaseFields(),
-      ...additionalFieldsToInvalidate,
-    );
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterDelete,
@@ -1460,16 +1744,18 @@ export class AuthorizationResultBasedDeleteMutator<
       },
     );
 
-    queryContext.appendPostCommitCallback(
-      this.executeNonTransactionalMutationTriggersAsync.bind(
-        this,
-        this.mutationTriggers.afterCommit,
-        this.entity,
-        {
-          type: EntityMutationType.DELETE,
-          cascadingDeleteCause: this.cascadingDeleteCause,
-        },
-      ),
-    );
+    if (this.mutationTriggers.afterCommit?.length) {
+      queryContext.appendPostCommitCallback(
+        this.executeNonTransactionalMutationTriggersAsync.bind(
+          this,
+          this.mutationTriggers.afterCommit,
+          this.entity,
+          {
+            type: EntityMutationType.DELETE,
+            cascadingDeleteCause: this.cascadingDeleteCause,
+          },
+        ),
+      );
+    }
   }
 }

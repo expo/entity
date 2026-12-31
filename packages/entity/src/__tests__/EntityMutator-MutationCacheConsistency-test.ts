@@ -412,4 +412,231 @@ describe(EntityMutatorFactory, () => {
     const loadedEntity = await TestEntity.loader(viewerContext).loadByIDAsync(entity.getID());
     expect(loadedEntity.getField('stringField')).toBe('after');
   });
+
+  test('create invalidates cached keys when insertAsync writes before throwing even if builder is mutated or cleanup fails', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter, dataManager } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+
+    // Prime negative cache on cacheable testIndexedField before insertAsync writes and throws
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'created-key',
+      ),
+    ).toBeNull();
+    const insertError = new Error('insert failed after write');
+    const originalInsertAsync = databaseAdapter.insertAsync.bind(databaseAdapter);
+    let releaseInsert!: () => void;
+    const insertGate = new Promise<void>((resolve) => {
+      releaseInsert = resolve;
+    });
+    jest
+      .spyOn(databaseAdapter, 'insertAsync')
+      .mockImplementationOnce(async (qc, object) => {
+        await insertGate;
+        await originalInsertAsync(qc, object);
+        throw insertError;
+      })
+      .mockImplementationOnce(async (qc, object) => {
+        await originalInsertAsync(qc, object);
+        throw insertError;
+      });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = TestEntity.loader(viewerContext, queryContext);
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'created-key')).toBeNull();
+        const creator = TestEntity.creator(viewerContext, queryContext).setField(
+          'testIndexedField',
+          'created-key',
+        );
+        const createPromise = creator.createAsync();
+        // Mutating the builder after dispatch must not change what is written or invalidated
+        creator.setField('testIndexedField', 'mutated-after-dispatch');
+        releaseInsert();
+        await expect(createPromise).rejects.toBe(insertError);
+        expect(
+          (await loader.loadByFieldEqualingAsync('testIndexedField', 'created-key'))?.getField(
+            'testIndexedField',
+          ),
+        ).toBe('created-key');
+      },
+    );
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'created-key',
+        )
+      )?.getField('testIndexedField'),
+    ).toBe('created-key');
+
+    // Cleanup error during write failure must not mask the adapter error
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'created-mask',
+      ),
+    ).toBeNull();
+    const cleanupSpy = jest
+      .spyOn(dataManager, 'invalidateKeyValuePairsForTransaction')
+      .mockImplementationOnce(() => {
+        throw new Error('cleanup failed');
+      });
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          TestEntity.creator(viewerContext, queryContext)
+            .setField('testIndexedField', 'created-mask')
+            .createAsync(),
+        ).rejects.toBe(insertError);
+      },
+    );
+    cleanupSpy.mockRestore();
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'created-mask',
+        )
+      )?.getField('testIndexedField'),
+    ).toBe('created-mask');
+  });
+
+  test('update invalidates old and new cached keys when updateAsync writes before throwing even if builder is mutated', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const entity = await TestEntity.creator(viewerContext)
+      .setField('testIndexedField', 'before-key')
+      .createAsync();
+
+    // Prime both the existing key (hit) and the target key (negative hit) in shared cache
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'before-key',
+        )
+      )?.getID(),
+    ).toBe(entity.getID());
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'after-key',
+      ),
+    ).toBeNull();
+
+    const updateError = new Error('update failed after write');
+    const originalUpdateAsync = databaseAdapter.updateAsync.bind(databaseAdapter);
+    jest.spyOn(databaseAdapter, 'updateAsync').mockImplementationOnce(async (qc, f, id, obj) => {
+      await originalUpdateAsync(qc, f, id, obj);
+      throw updateError;
+    });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = TestEntity.loader(viewerContext, queryContext);
+        expect((await loader.loadByIDAsync(entity.getID())).getField('testIndexedField')).toBe(
+          'before-key',
+        );
+        expect(
+          (await loader.loadByFieldEqualingAsync('testIndexedField', 'before-key'))?.getID(),
+        ).toBe(entity.getID());
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'after-key')).toBeNull();
+
+        const updater = TestEntity.updater(entity, queryContext).setField(
+          'testIndexedField',
+          'after-key',
+        );
+        await expect(updater.updateAsync()).rejects.toBe(updateError);
+        // Mutating the updater before commit must not alter the already-scheduled invalidation keys
+        updater.setField('testIndexedField', 'mutated-before-commit');
+
+        expect((await loader.loadByIDAsync(entity.getID())).getField('testIndexedField')).toBe(
+          'after-key',
+        );
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'before-key')).toBeNull();
+        expect(
+          (await loader.loadByFieldEqualingAsync('testIndexedField', 'after-key'))?.getID(),
+        ).toBe(entity.getID());
+      },
+    );
+
+    expect(
+      (await TestEntity.loader(viewerContext).loadByIDAsync(entity.getID())).getField(
+        'testIndexedField',
+      ),
+    ).toBe('after-key');
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'before-key',
+      ),
+    ).toBeNull();
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'after-key',
+        )
+      )?.getID(),
+    ).toBe(entity.getID());
+  });
+
+  test('delete invalidates cached keys when deleteAsync writes before throwing', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const entity = await TestEntity.creator(viewerContext)
+      .setField('testIndexedField', 'delete-key')
+      .createAsync();
+
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'delete-key',
+        )
+      )?.getID(),
+    ).toBe(entity.getID());
+
+    const deleteError = new Error('delete failed after write');
+    const originalDeleteAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
+    jest.spyOn(databaseAdapter, 'deleteAsync').mockImplementationOnce(async (qc, f, id) => {
+      await originalDeleteAsync(qc, f, id);
+      throw deleteError;
+    });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = TestEntity.loader(viewerContext, queryContext);
+        expect(await loader.loadByIDNullableAsync(entity.getID())).not.toBeNull();
+        expect(
+          await loader.loadByFieldEqualingAsync('testIndexedField', 'delete-key'),
+        ).not.toBeNull();
+        await expect(TestEntity.deleter(entity, queryContext).deleteAsync()).rejects.toBe(
+          deleteError,
+        );
+        expect(await loader.loadByIDNullableAsync(entity.getID())).toBeNull();
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'delete-key')).toBeNull();
+      },
+    );
+
+    expect(await TestEntity.loader(viewerContext).loadByIDNullableAsync(entity.getID())).toBeNull();
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'delete-key',
+      ),
+    ).toBeNull();
+  });
 });

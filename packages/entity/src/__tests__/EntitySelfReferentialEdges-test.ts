@@ -496,6 +496,16 @@ describe('cascades through several edges', () => {
     cacheCascadeField?: boolean;
     cacheSetNullField?: boolean;
     primeTableWithOtherConfiguration?: boolean;
+    onBeforeUpdate?: (
+      viewerContext: TestViewerContext,
+      queryContext: EntityTransactionalQueryContext,
+      entity: Entity<NodeFields, 'id', TestViewerContext>,
+    ) => Promise<void>;
+    onBeforeDelete?: (
+      viewerContext: TestViewerContext,
+      queryContext: EntityTransactionalQueryContext,
+      entity: Entity<NodeFields, 'id', TestViewerContext>,
+    ) => Promise<void>;
     onAfterDelete?: (
       viewerContext: TestViewerContext,
       queryContext: EntityTransactionalQueryContext,
@@ -516,6 +526,8 @@ describe('cascades through several edges', () => {
       cacheCascadeField = false,
       cacheSetNullField = false,
       primeTableWithOtherConfiguration = false,
+      onBeforeUpdate,
+      onBeforeDelete,
       onAfterDelete,
     } = options;
     const triggeredIDs: string[] = [];
@@ -543,8 +555,11 @@ describe('cascades through several edges', () => {
         privacyPolicyClass: NodePrivacyPolicy,
         mutationTriggers: {
           beforeUpdate: [
-            createTestMutationTrigger(async (_vc, _qc, entity) => {
+            createTestMutationTrigger(async (viewerContext, queryContext, entity) => {
               updateTriggeredIDs.push(entity.getID());
+              if (onBeforeUpdate) {
+                await onBeforeUpdate(viewerContext, queryContext, entity);
+              }
             }),
           ],
           beforeDelete: [
@@ -557,6 +572,9 @@ describe('cascades through several edges', () => {
               expect(
                 referencingNodes.map((node) => node.getID()).filter((id) => id !== entity.getID()),
               ).toEqual([]);
+              if (onBeforeDelete) {
+                await onBeforeDelete(viewerContext, queryContext, entity);
+              }
               await waitIfSlowAsync(entity.getID());
             }),
           ],
@@ -621,7 +639,7 @@ describe('cascades through several edges', () => {
     rows.push(...initialRows.map((row) => ({ ...row })));
 
     const deleteRowAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
-    jest
+    const deleteSpy = jest
       .spyOn(databaseAdapter, 'deleteAsync')
       .mockImplementation(async (queryContext, idField, id) => {
         const deletedIDs = [id];
@@ -655,11 +673,13 @@ describe('cascades through several edges', () => {
       NodeEntity,
       nodeEntityConfiguration,
       viewerContext,
+      databaseAdapter,
       org,
       rows,
       triggeredIDs,
       updateTriggeredIDs,
       updateSpy,
+      deleteSpy,
     };
   };
 
@@ -1047,5 +1067,512 @@ describe('cascades through several edges', () => {
     await NodeEntity.deleter(org).deleteAsync();
     expect(rows).toEqual([]);
     expect(loadedInAfterDelete).toEqual([[]]);
+  });
+
+  it('invalidates deleted-row SET_NULL clears when a later step fails or clear update writes before throwing', async () => {
+    const triggerError = new Error('beforeDelete failed after SET_NULL clear');
+    const clearThenFail = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', set_null_id: 'build' },
+        { id: 'build', cascade_id: 'org', other_cascade_id: 'project' },
+      ],
+      {
+        cacheSetNullField: true,
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'build') {
+            throw triggerError;
+          }
+        },
+      },
+    );
+    expect(
+      (
+        await clearThenFail.NodeEntity.loader(clearThenFail.viewerContext).loadByIDAsync('project')
+      ).getField('set_null_id'),
+    ).toBe('build');
+    expect(
+      (
+        await clearThenFail.NodeEntity.loader(
+          clearThenFail.viewerContext,
+        ).loadManyByFieldEqualingAsync('set_null_id', 'build')
+      ).map((n) => n.getID()),
+    ).toEqual(['project']);
+
+    await clearThenFail.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          clearThenFail.NodeEntity.deleter(clearThenFail.org, queryContext).deleteAsync(),
+        ).rejects.toBe(triggerError);
+      },
+    );
+    expect(
+      (
+        await clearThenFail.NodeEntity.loader(clearThenFail.viewerContext).loadByIDAsync('project')
+      ).getField('set_null_id'),
+    ).toBeNull();
+    expect(
+      await clearThenFail.NodeEntity.loader(
+        clearThenFail.viewerContext,
+      ).loadManyByFieldEqualingAsync('set_null_id', 'build'),
+    ).toEqual([]);
+
+    const clearWriteError = new Error('clear update failed after write');
+    const clearWriteFail = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', set_null_id: 'build' },
+        { id: 'build', cascade_id: 'org', other_cascade_id: 'project' },
+      ],
+      { cacheSetNullField: true },
+    );
+    expect(
+      (
+        await clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext).loadByIDAsync(
+          'project',
+        )
+      ).getField('set_null_id'),
+    ).toBe('build');
+    clearWriteFail.updateSpy.mockRestore();
+    const origUpdate = clearWriteFail.databaseAdapter.updateAsync.bind(
+      clearWriteFail.databaseAdapter,
+    );
+    jest
+      .spyOn(clearWriteFail.databaseAdapter, 'updateAsync')
+      .mockImplementationOnce(async (qc, f, id, obj) => {
+        await origUpdate(qc, f, id, obj);
+        throw clearWriteError;
+      });
+    await clearWriteFail.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext, queryContext);
+        expect((await loader.loadByIDAsync('project')).getField('set_null_id')).toBe('build');
+        await expect(
+          clearWriteFail.NodeEntity.deleter(clearWriteFail.org, queryContext).deleteAsync(),
+        ).rejects.toBe(clearWriteError);
+        expect((await loader.loadByIDAsync('project')).getField('set_null_id')).toBeNull();
+      },
+    );
+    expect(
+      (
+        await clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext).loadByIDAsync(
+          'project',
+        )
+      ).getField('set_null_id'),
+    ).toBeNull();
+  });
+
+  it('clears transactional DataLoaders and shared caches for SET_NULL_INVALIDATE_CACHE_ONLY on deleted and surviving rows', async () => {
+    // 1. Deleted referencing row reloaded in project.beforeDelete: project.deleteAsync nulls the
+    // column in DB, so project.afterDelete, catch-before-commit, and post-commit all see null
+    const cacheOnlySetNullError = new Error('org beforeDelete failed');
+    let orgFieldInProjectAfterDelete: string | null | undefined;
+    const deletedRefCase = await makeNodes(
+      [
+        { id: 'org', cache_only_set_null_id: 'project' },
+        { id: 'project', cascade_id: 'org' },
+      ],
+      {
+        onBeforeDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'project') {
+            // Repopulate org in the transactional DataLoader after nullifyReferencesAsync cleared it
+            expect(
+              (
+                await deletedRefCase.NodeEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                  'org',
+                )
+              ).getField('cache_only_set_null_id'),
+            ).toBe('project');
+          }
+          if (entity.getID() === 'org') {
+            throw cacheOnlySetNullError;
+          }
+        },
+        onAfterDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'project') {
+            orgFieldInProjectAfterDelete = (
+              await deletedRefCase.NodeEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                'org',
+              )
+            ).getField('cache_only_set_null_id');
+          }
+        },
+      },
+    );
+    expect(
+      (
+        await deletedRefCase.NodeEntity.loader(deletedRefCase.viewerContext).loadByIDAsync('org')
+      ).getField('cache_only_set_null_id'),
+    ).toBe('project');
+    await deletedRefCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          deletedRefCase.NodeEntity.deleter(deletedRefCase.org, queryContext).deleteAsync(),
+        ).rejects.toBe(cacheOnlySetNullError);
+        expect(
+          (
+            await deletedRefCase.NodeEntity.loader(
+              deletedRefCase.viewerContext,
+              queryContext,
+            ).loadByIDAsync('org')
+          ).getField('cache_only_set_null_id'),
+        ).toBeNull();
+      },
+    );
+    expect(orgFieldInProjectAfterDelete).toBeNull();
+    expect(
+      (
+        await deletedRefCase.NodeEntity.loader(deletedRefCase.viewerContext).loadByIDAsync('org')
+      ).getField('cache_only_set_null_id'),
+    ).toBeNull();
+
+    // 2. Surviving referencing row (reloaded automatically by UpdateMutator during nullify):
+    // org.deleteAsync clears its transactional DataLoader so afterDelete and pre-commit reads see null
+    let survivorFieldInAfterDelete: string | null | undefined;
+    const survivingRefCase = await makeNodes(
+      [{ id: 'org' }, { id: 'survivor', cache_only_set_null_id: 'org' }],
+      {
+        onAfterDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'org') {
+            survivorFieldInAfterDelete = (
+              await survivingRefCase.NodeEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                'survivor',
+              )
+            ).getField('cache_only_set_null_id');
+          }
+        },
+      },
+    );
+    expect(
+      (
+        await survivingRefCase.NodeEntity.loader(survivingRefCase.viewerContext).loadByIDAsync(
+          'survivor',
+        )
+      ).getField('cache_only_set_null_id'),
+    ).toBe('org');
+    await survivingRefCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await survivingRefCase.NodeEntity.deleter(survivingRefCase.org, queryContext).deleteAsync();
+        expect(
+          (
+            await survivingRefCase.NodeEntity.loader(
+              survivingRefCase.viewerContext,
+              queryContext,
+            ).loadByIDAsync('survivor')
+          ).getField('cache_only_set_null_id'),
+        ).toBeNull();
+      },
+    );
+    expect(survivorFieldInAfterDelete).toBeNull();
+    expect(
+      (
+        await survivingRefCase.NodeEntity.loader(survivingRefCase.viewerContext).loadByIDAsync(
+          'survivor',
+        )
+      ).getField('cache_only_set_null_id'),
+    ).toBeNull();
+  });
+
+  it('invalidates transitive database-cascaded cycle rows (including earlier blocked triggers) and attempts every cleanup on failure', async () => {
+    // 1. Transitive artifact precedes project in the plan and holds its beforeDelete until
+    // project's afterDelete, then throws; deleting project removes build and artifact in DB
+    let releaseArtifact!: () => void;
+    const artifactGate = new Promise<void>((resolve) => {
+      releaseArtifact = resolve;
+    });
+    const artifactTriggerError = new Error('artifact beforeDelete failed after transitive cascade');
+    const transitiveCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+        { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+        { id: 'artifact', cache_only_cascade_id: 'build' },
+      ],
+      {
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'artifact') {
+            await artifactGate;
+            throw artifactTriggerError;
+          }
+        },
+        onAfterDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'project') {
+            releaseArtifact();
+          }
+        },
+      },
+    );
+    expect(
+      await transitiveCase.NodeEntity.loader(transitiveCase.viewerContext).loadByIDNullableAsync(
+        'artifact',
+      ),
+    ).not.toBeNull();
+    expect(
+      await transitiveCase.NodeEntity.loader(transitiveCase.viewerContext).loadByIDNullableAsync(
+        'build',
+      ),
+    ).not.toBeNull();
+    await transitiveCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = transitiveCase.NodeEntity.loader(transitiveCase.viewerContext, queryContext);
+        expect(await loader.loadByIDNullableAsync('artifact')).not.toBeNull();
+        expect(await loader.loadByIDNullableAsync('build')).not.toBeNull();
+        await expect(
+          transitiveCase.NodeEntity.deleter(transitiveCase.org, queryContext).deleteAsync(),
+        ).rejects.toBe(artifactTriggerError);
+        expect(await loader.loadByIDNullableAsync('artifact')).toBeNull();
+        expect(await loader.loadByIDNullableAsync('build')).toBeNull();
+      },
+    );
+    expect(
+      await transitiveCase.NodeEntity.loader(transitiveCase.viewerContext).loadByIDNullableAsync(
+        'artifact',
+      ),
+    ).toBeNull();
+    expect(
+      await transitiveCase.NodeEntity.loader(transitiveCase.viewerContext).loadByIDNullableAsync(
+        'build',
+      ),
+    ).toBeNull();
+
+    // 2. project's deleteAsync writes (DB cascades build) then throws
+    const projectDeleteError = new Error('project delete threw after DB cascade');
+    const cycleDeleteThrow = await makeNodes([
+      { id: 'org' },
+      { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+      { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+    ]);
+    expect(
+      await cycleDeleteThrow.NodeEntity.loader(
+        cycleDeleteThrow.viewerContext,
+      ).loadByIDNullableAsync('build'),
+    ).not.toBeNull();
+    const origDeleteImpl = cycleDeleteThrow.deleteSpy.getMockImplementation()!;
+    cycleDeleteThrow.deleteSpy.mockImplementation(async (qc, f, id) => {
+      await origDeleteImpl(qc, f, id);
+      if (id === 'project') {
+        throw projectDeleteError;
+      }
+    });
+    await cycleDeleteThrow.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = cycleDeleteThrow.NodeEntity.loader(
+          cycleDeleteThrow.viewerContext,
+          queryContext,
+        );
+        expect(await loader.loadByIDNullableAsync('build')).not.toBeNull();
+        await expect(
+          cycleDeleteThrow.NodeEntity.deleter(cycleDeleteThrow.org, queryContext).deleteAsync(),
+        ).rejects.toBe(projectDeleteError);
+        expect(await loader.loadByIDNullableAsync('build')).toBeNull();
+      },
+    );
+    expect(
+      await cycleDeleteThrow.NodeEntity.loader(
+        cycleDeleteThrow.viewerContext,
+      ).loadByIDNullableAsync('build'),
+    ).toBeNull();
+
+    // 3. One cleanup error after a successful DB delete does not skip clearing other cascaded rows
+    // and preserves the first cleanup error
+    const firstCleanupError = new Error('project cleanup failed');
+    const secondCleanupError = new Error('artifact cleanup failed');
+    let releaseBlockedArtifact!: () => void;
+    const blockedArtifactGate = new Promise<void>((resolve) => {
+      releaseBlockedArtifact = resolve;
+    });
+    const cleanupFailCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+        { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+        { id: 'artifact', cache_only_cascade_id: 'build' },
+      ],
+      {
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'artifact') {
+            await blockedArtifactGate;
+          }
+        },
+      },
+    );
+    const dataManager = cleanupFailCase.viewerContext.getViewerScopedEntityCompanionForClass(
+      cleanupFailCase.NodeEntity,
+    )['entityCompanion'].tableDataCoordinator.dataManager;
+    const origClear = dataManager.invalidateKeyValuePairsForTransaction.bind(dataManager);
+    const attemptedCleanupIDs: unknown[] = [];
+    let threwProject = false;
+    let threwArtifact = false;
+    const clearSpy = jest
+      .spyOn(dataManager, 'invalidateKeyValuePairsForTransaction')
+      .mockImplementation((qc, pairs) => {
+        const idValue = pairs.find(([k]) => String(k) === 'SingleField(id)')?.[1].serialize();
+        attemptedCleanupIDs.push(idValue);
+        if (idValue === 'project' && !threwProject) {
+          threwProject = true;
+          throw firstCleanupError;
+        }
+        if (idValue === 'artifact' && !threwArtifact) {
+          threwArtifact = true;
+          releaseBlockedArtifact();
+          throw secondCleanupError;
+        }
+        origClear(qc, pairs);
+      });
+    await cleanupFailCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = cleanupFailCase.NodeEntity.loader(
+          cleanupFailCase.viewerContext,
+          queryContext,
+        );
+        expect(await loader.loadByIDNullableAsync('build')).not.toBeNull();
+        await expect(
+          cleanupFailCase.NodeEntity.deleter(cleanupFailCase.org, queryContext).deleteAsync(),
+        ).rejects.toBe(firstCleanupError);
+        clearSpy.mockRestore();
+        // Verify project's cleanup loop attempted project, build, and artifact before artifact
+        // resumed, cleared build, and preserved project's first error
+        expect(attemptedCleanupIDs.slice(0, 3)).toEqual(['project', 'build', 'artifact']);
+        expect(await loader.loadByIDNullableAsync('build')).toBeNull();
+      },
+    );
+
+    // 4. Child explicitly deleted before parent and then recreated by parent's beforeDelete with
+    // the same cache-only cascade edge is still cleared when parent physically deletes it
+    let buildInOrgAfterDelete: unknown = 'unset';
+    const recreatedCase = await makeNodes(
+      [{ id: 'org' }, { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'org' }],
+      {
+        onBeforeDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'org') {
+            recreatedCase.rows.push({
+              id: 'build',
+              cascade_id: null,
+              cache_only_cascade_id: 'org',
+            });
+            expect(
+              await recreatedCase.NodeEntity.loader(
+                viewerContext,
+                queryContext,
+              ).loadByIDNullableAsync('build'),
+            ).not.toBeNull();
+          }
+        },
+        onAfterDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'org') {
+            buildInOrgAfterDelete = await recreatedCase.NodeEntity.loader(
+              viewerContext,
+              queryContext,
+            ).loadByIDNullableAsync('build');
+          }
+        },
+      },
+    );
+    await recreatedCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await recreatedCase.NodeEntity.deleter(recreatedCase.org, queryContext).deleteAsync();
+        expect(
+          await recreatedCase.NodeEntity.loader(
+            recreatedCase.viewerContext,
+            queryContext,
+          ).loadByIDNullableAsync('build'),
+        ).toBeNull();
+      },
+    );
+    expect(buildInOrgAfterDelete).toBeNull();
+  });
+
+  it('settles started SET_NULL adapter writes before rejecting on a sibling failure', async () => {
+    let releaseSlowWrite!: () => void;
+    const slowWriteGate = new Promise<void>((resolve) => {
+      releaseSlowWrite = resolve;
+    });
+    let slowWriteCompleted = false;
+    const updateFailError = new Error('fast SET_NULL failed');
+    const nullifyCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'fast_fail', set_null_id: 'org' },
+        { id: 'slow_ok', set_null_id: 'org' },
+      ],
+      {
+        onBeforeUpdate: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'fast_fail') {
+            setImmediate(() => {
+              releaseSlowWrite();
+            });
+            throw updateFailError;
+          }
+        },
+      },
+    );
+    nullifyCase.updateSpy.mockRestore();
+    const origUpdate = nullifyCase.databaseAdapter.updateAsync.bind(nullifyCase.databaseAdapter);
+    jest
+      .spyOn(nullifyCase.databaseAdapter, 'updateAsync')
+      .mockImplementation(async (qc, f, id, obj) => {
+        if (id === 'slow_ok') {
+          await slowWriteGate;
+          const res = await origUpdate(qc, f, id, obj);
+          slowWriteCompleted = true;
+          return res;
+        }
+        return await origUpdate(qc, f, id, obj);
+      });
+
+    await expect(nullifyCase.NodeEntity.deleter(nullifyCase.org).deleteAsync()).rejects.toBe(
+      updateFailError,
+    );
+    expect(slowWriteCompleted).toBe(true);
+    expect(nullifyCase.rows.find((row) => row['id'] === 'slow_ok')?.['set_null_id']).toBeNull();
+  });
+
+  it('settles started sibling deletions before rejecting without starting unstarted downstream deletions', async () => {
+    let releaseLeafA!: () => void;
+    const leafAGate = new Promise<void>((resolve) => {
+      releaseLeafA = resolve;
+    });
+    let leafASettled = false;
+    const leafBError = new Error('leafB failed');
+    const deleteCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'mid_a', cascade_id: 'org' },
+        { id: 'leaf_a', cascade_id: 'mid_a' },
+        { id: 'leaf_b', cascade_id: 'org' },
+      ],
+      {
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'leaf_b') {
+            setImmediate(() => {
+              releaseLeafA();
+            });
+            throw leafBError;
+          }
+          if (entity.getID() === 'leaf_a') {
+            await leafAGate;
+          }
+        },
+        onAfterDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'leaf_a') {
+            leafASettled = true;
+          }
+        },
+      },
+    );
+    await expect(deleteCase.NodeEntity.deleter(deleteCase.org).deleteAsync()).rejects.toBe(
+      leafBError,
+    );
+    expect(leafASettled).toBe(true);
+    expect(deleteCase.triggeredIDs).not.toContain('mid_a');
+    expect(deleteCase.triggeredIDs).not.toContain('org');
   });
 });

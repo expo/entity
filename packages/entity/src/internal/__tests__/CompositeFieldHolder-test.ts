@@ -26,6 +26,25 @@ describe(CompositeFieldHolder, () => {
     expect(compositeFieldHolder.serialize()).toEqual(compositeFieldHolder2.serialize());
   });
 
+  it('returns null when any composite member is missing or nullish on partial field objects', () => {
+    const compositeFieldHolder = new CompositeFieldHolder<TestFields, 'id'>(['field1', 'field2']);
+
+    expect(
+      compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields({} as TestFields),
+    ).toBeNull();
+    expect(
+      compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields({
+        field1: 'value',
+      } as TestFields),
+    ).toBeNull();
+    expect(
+      compositeFieldHolder.extractCompositeFieldValueHolderFromObjectFields({
+        field1: 'value',
+        field2: null,
+      } as unknown as TestFields),
+    ).toBeNull();
+  });
+
   it('gives different Date and Buffer values different cache keys', () => {
     type CacheKeyTestFields = { id: string; createdAt: Date; token: Buffer };
     const configuration = new EntityConfiguration<CacheKeyTestFields, 'id'>({

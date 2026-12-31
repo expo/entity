@@ -54,8 +54,11 @@ export class CompositeFieldHolder<
     objectFields: TFields,
   ): CompositeFieldValueHolder<TFields, EntityCompositeField<TFields>> | null {
     const selection = pick(objectFields, this.compositeField);
-    if (Object.values(selection).some((value) => value === undefined || value === null)) {
-      return null;
+    for (const fieldName of this.compositeField) {
+      const value = selection[fieldName];
+      if (value === undefined || value === null) {
+        return null;
+      }
     }
     return new CompositeFieldValueHolder(selection);
   }

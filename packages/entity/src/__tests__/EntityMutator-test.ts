@@ -2052,4 +2052,58 @@ describe(EntityMutatorFactory, () => {
       'third-done',
     ]);
   });
+
+  it('skips scheduling post-commit callbacks without afterCommit triggers and preserves base helpers', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    const viewerContext = instance(mock<ViewerContext>());
+    for (const afterCommit of [undefined, []] as const) {
+      const { entityMutatorFactory } = createEntityMutatorFactory([], {
+        afterCommit: afterCommit as any,
+      });
+      await queryContextProvider.runInTransactionAsync(async (txContext) => {
+        const appendPostCommitSpy = jest.spyOn(txContext, 'appendPostCommitCallback');
+        const created = (
+          await entityMutatorFactory
+            .forCreate(viewerContext, txContext)
+            .setField('stringField', 'v1')
+            .createAsync()
+        ).enforceValue();
+        const updated = (
+          await entityMutatorFactory
+            .forUpdate(created, txContext, null)
+            .setField('stringField', 'v2')
+            .updateAsync()
+        ).enforceValue();
+        (
+          await entityMutatorFactory.forDelete(updated, txContext, null).deleteAsync()
+        ).enforceValue();
+        expect(appendPostCommitSpy).not.toHaveBeenCalled();
+      });
+    }
+
+    const { entityMutatorFactory, entityLoaderFactory } = createEntityMutatorFactory([]);
+    const invalidationUtils = entityLoaderFactory.invalidationUtils();
+    jest.spyOn(entityLoaderFactory, 'invalidationUtils').mockReturnValue(invalidationUtils);
+    const txSpy = jest.spyOn(invalidationUtils, 'invalidateFieldsForTransaction');
+    const commitSpy = jest.spyOn(invalidationUtils, 'invalidateFieldsPostCommitAsync');
+    await queryContextProvider.runInTransactionAsync(async (txContext) => {
+      const mutator = entityMutatorFactory.forCreate(viewerContext, txContext);
+      mutator['invalidateOnCommit'](txContext, {
+        customIdField: 'id-1',
+        stringField: 'v1',
+      } as TestFields);
+      expect(txSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(commitSpy).toHaveBeenCalledTimes(1);
+
+    const mutator = entityMutatorFactory.forCreate(
+      viewerContext,
+      queryContextProvider.getQueryContext(),
+    );
+    await expect(
+      mutator['executeNonTransactionalMutationTriggersAsync'](undefined, {} as TestEntity, {
+        type: EntityMutationType.CREATE,
+      }),
+    ).resolves.toBeUndefined();
+  });
 });
