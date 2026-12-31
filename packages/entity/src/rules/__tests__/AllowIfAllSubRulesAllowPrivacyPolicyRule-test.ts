@@ -1,3 +1,4 @@
+import { describe, expect, it } from '@jest/globals';
 import { anything, instance, mock } from 'ts-mockito';
 
 import type { EntityPrivacyPolicyRuleEvaluationContext } from '../../EntityPrivacyPolicy.ts';
@@ -107,3 +108,61 @@ describePrivacyPolicyRule(
     ],
   },
 );
+
+describe('AllowIfAllSubRulesAllowPrivacyPolicyRule', () => {
+  it('drains in-flight sibling sub-rules before propagating a rejection', async () => {
+    const failure = new Error('sub-rule failed');
+    let siblingSettled = false;
+    let releaseSibling!: () => void;
+    const siblingGate = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+    let markFailureStarted!: () => void;
+    const failureStarted = new Promise<void>((resolve) => {
+      markFailureStarted = resolve;
+    });
+
+    class FailingRule extends PrivacyPolicyRule<any, any, any, any, any> {
+      async evaluateAsync(): Promise<RuleEvaluationOutcome> {
+        markFailureStarted();
+        throw failure;
+      }
+    }
+    class GatedRule extends PrivacyPolicyRule<any, any, any, any, any> {
+      async evaluateAsync(): Promise<RuleEvaluationOutcome> {
+        await siblingGate;
+        siblingSettled = true;
+        return skipWithReasons('GATED');
+      }
+    }
+
+    const rule = new AllowIfAllSubRulesAllowPrivacyPolicyRule([new FailingRule(), new GatedRule()]);
+    let evaluationSettled = false;
+    const evaluationPromise = rule
+      .evaluateAsync(
+        instance(mock(ViewerContext)),
+        instance(mock(EntityQueryContext)),
+        instance(mock<EntityPrivacyPolicyRuleEvaluationContext<any, any, any, any, any>>()),
+        anything(),
+      )
+      .finally(() => {
+        evaluationSettled = true;
+      });
+    const evaluationOutcome = evaluationPromise.then(
+      () => 'settled',
+      () => 'settled',
+    );
+    try {
+      const winner = await Promise.race([failureStarted.then(() => 'failed'), evaluationOutcome]);
+      expect(winner).toBe('failed');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(evaluationSettled).toBe(false);
+      expect(siblingSettled).toBe(false);
+    } finally {
+      releaseSibling();
+      await Promise.allSettled([evaluationPromise]);
+    }
+    await expect(evaluationPromise).rejects.toBe(failure);
+    expect(siblingSettled).toBe(true);
+  });
+});

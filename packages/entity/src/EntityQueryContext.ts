@@ -2,7 +2,7 @@ import assert from 'assert';
 
 import type { EntityQueryContextProvider } from './EntityQueryContextProvider.ts';
 import type { DataLoaderMap } from './internal/EntityDataManager.ts';
-import { settleAllThenRethrowFirstAsync } from './internal/promiseUtils.ts';
+import { runAllCallbacksAsync } from './internal/promiseUtils.ts';
 
 export type PostCommitCallback = (...args: any) => Promise<any>;
 export type PreCommitCallback = (
@@ -398,7 +398,7 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
     try {
       // Wait for every invalidation callback to settle before running post-commit callbacks or
       // rejecting so no sibling invalidation or DataLoader cleanup stays in flight
-      await settleAllThenRethrowFirstAsync(invalidationCallbacks);
+      await runAllCallbacksAsync(invalidationCallbacks);
     } catch (e) {
       firstFailure = { error: e };
     }
@@ -406,7 +406,7 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
     // Run regular post-commit callbacks even when cache invalidation fails, since the database
     // transaction has already committed and side effects like afterCommit triggers still apply
     try {
-      await settleAllThenRethrowFirstAsync(postCommitCallbacks);
+      await runAllCallbacksAsync(postCommitCallbacks);
     } catch (e) {
       firstFailure ??= { error: e };
     }
@@ -511,6 +511,6 @@ export class EntityNestedTransactionalQueryContext extends EntityTransactionalQu
     for (const callback of postCommitCallbacks) {
       this.parentQueryContext.appendPostCommitCallback(callback);
     }
-    await settleAllThenRethrowFirstAsync(invalidationCallbacks);
+    await runAllCallbacksAsync(invalidationCallbacks);
   }
 }
