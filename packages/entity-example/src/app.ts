@@ -1,5 +1,4 @@
-import { ApolloServer, type BaseContext } from '@apollo/server';
-import { koaMiddleware } from '@as-integrations/koa';
+import { ApolloServer, type BaseContext, HeaderMap } from '@apollo/server';
 import type { EntityCompanionProvider } from '@expo/entity';
 import { bodyParser } from '@koa/bodyparser';
 import cors from '@koa/cors';
@@ -53,14 +52,37 @@ export async function createAppAsync(): Promise<Koa<ExampleState, ExampleContext
     resolvers,
   });
   await server.start();
-  router.post(
-    '/graphql',
-    koaMiddleware<GraphQLContext, ExampleState, ExampleContext>(server, {
-      context: async ({ ctx }: { ctx: ExampleContext }) => ({
+  router.post('/graphql', async (ctx) => {
+    const requestHeaders = new HeaderMap();
+    for (const [key, value] of Object.entries(ctx.headers)) {
+      if (value !== undefined) {
+        requestHeaders.set(key, Array.isArray(value) ? value.join(', ') : value);
+      }
+    }
+
+    const { body, headers, status } = await server.executeHTTPGraphQLRequest({
+      httpGraphQLRequest: {
+        method: ctx.method.toUpperCase(),
+        headers: requestHeaders,
+        search: ctx.search,
+        body: ctx.request.body,
+      },
+      context: async () => ({
         viewerContext: ctx.state.viewerContext,
       }),
-    }),
-  );
+    });
+
+    if (body.kind !== 'complete') {
+      throw new Error(`Unsupported GraphQL response body kind "${body.kind}".`);
+    }
+
+    // Set headers and status after `ctx.body` so Koa does not reset `Content-Type` or status
+    ctx.body = body.string;
+    for (const [key, value] of headers) {
+      ctx.set(key, value);
+    }
+    ctx.status = status ?? 200;
+  });
 
   app.use(router.routes()).use(router.allowedMethods());
 
