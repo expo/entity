@@ -99,10 +99,7 @@ export class EntityConstructionUtils<
     const selectedFields =
       !this.entitySelectedFields && isSchemaOnlyFieldsObject(this.entityConfiguration, fieldsObject)
         ? fieldsObject
-        : pick(
-            fieldsObject,
-            this.entitySelectedFields ?? Array.from(this.entityConfiguration.schema.keys()),
-          );
+        : pick(fieldsObject, this.entitySelectedFields ?? this.entityConfiguration.schemaKeys);
     return new this.entityClass({
       viewerContext: this.viewerContext,
       id,

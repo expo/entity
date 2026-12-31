@@ -32,21 +32,19 @@ export class EntityInvalidationUtils<
    */
   private getKeyValuePairsFromObjectFieldsList(
     objectFieldsList: readonly Readonly<TFields>[],
-    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
+    excludedObjectFieldsList?: readonly Readonly<TFields>[],
   ): readonly EntityLoadKeyValuePair<TFields, TIDField>[] {
     const compositeFieldHolders =
       this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
     const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
-    const seenObjectFieldsList = [...excludedObjectFieldsList];
+    const seenObjectFieldsList = excludedObjectFieldsList ? [...excludedObjectFieldsList] : [];
     for (const objectFields of objectFieldsList) {
       for (const fieldName of Object.keys(objectFields) as (keyof TFields)[]) {
         const value = objectFields[fieldName];
         if (
           value !== undefined &&
           value !== null &&
-          !seenObjectFieldsList.some((seen) =>
-            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], value),
-          )
+          !hasSeenFieldValue(seenObjectFieldsList, fieldName, value)
         ) {
           keyValuePairs.push([
             new SingleFieldHolder<TFields, TIDField, typeof fieldName>(fieldName),
@@ -56,12 +54,13 @@ export class EntityInvalidationUtils<
       }
 
       for (const compositeFieldHolder of compositeFieldHolders) {
-        const isSeen = seenObjectFieldsList.some((seen) =>
-          compositeFieldHolder.compositeField.every((fieldName) =>
-            EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], objectFields[fieldName]),
-          ),
-        );
-        if (isSeen) {
+        if (
+          hasSeenCompositeFieldValues(
+            seenObjectFieldsList,
+            compositeFieldHolder.compositeField,
+            objectFields,
+          )
+        ) {
           continue;
         }
         const compositeFieldValueHolder =
@@ -118,7 +117,7 @@ export class EntityInvalidationUtils<
   public invalidateFieldsListForTransaction(
     queryContext: EntityTransactionalQueryContext,
     objectFieldsList: readonly Readonly<TFields>[],
-    excludedObjectFieldsList: readonly Readonly<TFields>[] = [],
+    excludedObjectFieldsList?: readonly Readonly<TFields>[],
   ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
@@ -190,4 +189,37 @@ export class EntityInvalidationUtils<
       return false;
     }
   }
+}
+
+function hasSeenFieldValue<TFields extends Record<string, any>>(
+  seenObjectFieldsList: readonly Readonly<TFields>[],
+  fieldName: keyof TFields,
+  value: unknown,
+): boolean {
+  for (const seen of seenObjectFieldsList) {
+    if (EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSeenCompositeFieldValues<TFields extends Record<string, any>>(
+  seenObjectFieldsList: readonly Readonly<TFields>[],
+  compositeField: readonly (keyof TFields)[],
+  objectFields: Readonly<TFields>,
+): boolean {
+  for (const seen of seenObjectFieldsList) {
+    let matchesAll = true;
+    for (const fieldName of compositeField) {
+      if (!EntityInvalidationUtils.areFieldValuesEqual(seen[fieldName], objectFields[fieldName])) {
+        matchesAll = false;
+        break;
+      }
+    }
+    if (matchesAll) {
+      return true;
+    }
+  }
+  return false;
 }

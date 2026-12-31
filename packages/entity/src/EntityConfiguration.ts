@@ -54,6 +54,7 @@ export class CompositeFieldInfo<
       readonly cache: boolean;
     }
   >;
+  private allCompositeFieldHolders: readonly CompositeFieldHolder<TFields, TIDField>[] | undefined;
 
   constructor(compositeFieldsDefinitions: readonly EntityCompositeFieldDefinition<TFields>[]) {
     this.compositeFieldInfoMap = new Map(
@@ -86,7 +87,10 @@ export class CompositeFieldInfo<
   }
 
   public getAllCompositeFieldHolders(): readonly CompositeFieldHolder<TFields, TIDField>[] {
-    return Array.from(this.compositeFieldInfoMap.values()).map((v) => v.compositeFieldHolder);
+    this.allCompositeFieldHolders ??= Object.freeze(
+      Array.from(this.compositeFieldInfoMap.values(), (v) => v.compositeFieldHolder),
+    );
+    return this.allCompositeFieldHolders;
   }
 
   public canCacheCompositeField(compositeField: EntityCompositeField<TFields>): boolean {
@@ -128,6 +132,14 @@ export class EntityConfiguration<
    * @internal
    */
   readonly fieldTypeNames: ReadonlyMap<keyof TFields, string>;
+
+  /**
+   * Cached schema field names in schema order so the unmarked-row construction fallback avoids
+   * allocating a fresh array from `schema.keys()`.
+   *
+   * @internal
+   */
+  readonly schemaKeys: readonly (keyof TFields)[];
 
   readonly databaseAdapterFlavor: DatabaseAdapterFlavor;
   readonly cacheAdapterFlavor: CacheAdapterFlavor;
@@ -202,6 +214,7 @@ export class EntityConfiguration<
     );
     this.dbToEntityFieldsKeyMapping = invertMap(this.entityToDBFieldsKeyMapping);
     this.fieldTypeNames = mapMap(this.schema, (v) => v.constructor.name);
+    this.schemaKeys = Array.from(this.schema.keys());
   }
 
   private validateSchemaMap(
