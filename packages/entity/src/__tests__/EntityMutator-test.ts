@@ -14,6 +14,7 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 
 import { AuthorizationResultBasedEntityLoader } from '../AuthorizationResultBasedEntityLoader.ts';
+import { AuthorizationResultBasedCreateMutator } from '../AuthorizationResultBasedEntityMutator.ts';
 import { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
@@ -2051,5 +2052,142 @@ describe(EntityMutatorFactory, () => {
       'first-reject',
       'third-done',
     ]);
+  });
+
+  it('skips scheduling post-commit callbacks without afterCommit triggers and preserves base helpers', async () => {
+    const queryContextProvider = new StubQueryContextProvider();
+    const viewerContext = instance(mock<ViewerContext>());
+    for (const afterCommit of [undefined, []] as const) {
+      const { entityMutatorFactory } = createEntityMutatorFactory([], {
+        afterCommit: afterCommit as any,
+      });
+      await queryContextProvider.runInTransactionAsync(async (txContext) => {
+        const appendPostCommitSpy = jest.spyOn(txContext, 'appendPostCommitCallback');
+        const created = (
+          await entityMutatorFactory
+            .forCreate(viewerContext, txContext)
+            .setField('stringField', 'v1')
+            .createAsync()
+        ).enforceValue();
+        const updated = (
+          await entityMutatorFactory
+            .forUpdate(created, txContext, null)
+            .setField('stringField', 'v2')
+            .updateAsync()
+        ).enforceValue();
+        (
+          await entityMutatorFactory.forDelete(updated, txContext, null).deleteAsync()
+        ).enforceValue();
+        expect(appendPostCommitSpy).not.toHaveBeenCalled();
+      });
+    }
+
+    const { entityMutatorFactory, entityLoaderFactory } = createEntityMutatorFactory([]);
+    const invalidationUtils = entityLoaderFactory.invalidationUtils();
+    jest.spyOn(entityLoaderFactory, 'invalidationUtils').mockReturnValue(invalidationUtils);
+    const txSpy = jest.spyOn(invalidationUtils, 'invalidateFieldsForTransaction');
+    const commitSpy = jest.spyOn(invalidationUtils, 'invalidateFieldsPostCommitAsync');
+    const initialVersion = { customIdField: 'id-1', stringField: 'v1' } as TestFields;
+    const appendedVersion = { customIdField: 'id-1', stringField: 'v2' } as TestFields;
+
+    const scheduledSnapshots: (readonly Readonly<Partial<TestFields>>[])[] = [];
+    class TestSubclassCreateMutator extends AuthorizationResultBasedCreateMutator<
+      TestFields,
+      'customIdField',
+      ViewerContext,
+      TestEntity,
+      TestEntityPrivacyPolicy,
+      keyof TestFields
+    > {
+      public callInvalidateOnCommit(
+        txContext: EntityTransactionalQueryContext,
+        ...versions: readonly Readonly<TestFields>[]
+      ): void {
+        this.invalidateOnCommit(txContext, ...versions);
+      }
+
+      public callInvalidateFieldsListOnCommit(
+        txContext: EntityTransactionalQueryContext,
+        versions: readonly Readonly<TestFields>[],
+      ): void {
+        this.invalidateFieldsListOnCommit(txContext, versions);
+      }
+
+      protected override schedulePostCommitInvalidation(
+        txContext: EntityTransactionalQueryContext,
+        versions: readonly Readonly<Partial<TestFields>>[],
+      ): ReturnType<
+        AuthorizationResultBasedCreateMutator<
+          TestFields,
+          'customIdField',
+          ViewerContext,
+          TestEntity,
+          TestEntityPrivacyPolicy,
+          keyof TestFields
+        >['schedulePostCommitInvalidation']
+      > {
+        scheduledSnapshots.push(versions);
+        return super.schedulePostCommitInvalidation(txContext, versions);
+      }
+    }
+
+    let endedTxContext!: EntityTransactionalQueryContext;
+    await queryContextProvider.runInTransactionAsync(async (txContext) => {
+      endedTxContext = txContext;
+      const baseMutator = entityMutatorFactory.forCreate(viewerContext, txContext);
+      const subclassMutator = new TestSubclassCreateMutator(
+        baseMutator['companionProvider'],
+        baseMutator['viewerContext'],
+        baseMutator['queryContext'],
+        baseMutator['entityConfiguration'],
+        baseMutator['entityClass'],
+        baseMutator['privacyPolicy'],
+        baseMutator['mutationValidators'],
+        baseMutator['mutationTriggers'],
+        baseMutator['entityLoaderFactory'],
+        baseMutator['databaseAdapter'],
+        baseMutator['metricsAdapter'],
+      );
+      subclassMutator.callInvalidateOnCommit(txContext, initialVersion);
+      expect(txSpy).toHaveBeenCalledWith(txContext, initialVersion);
+
+      const mutableVersion = { ...initialVersion };
+      const callerVersions: TestFields[] = [mutableVersion];
+      subclassMutator.callInvalidateFieldsListOnCommit(txContext, callerVersions);
+      // Mutating either the list or its entries after scheduling must not change the snapshot
+      mutableVersion.stringField = 'mutated';
+      callerVersions.push(appendedVersion);
+      expect(txSpy).toHaveBeenNthCalledWith(2, txContext, initialVersion);
+
+      // A real createAsync() routes publication through schedulePostCommitInvalidation once
+      const created = (
+        await subclassMutator.setField('stringField', 'via-subclass').createAsync()
+      ).enforceValue();
+      expect(scheduledSnapshots).toHaveLength(3);
+      expect(scheduledSnapshots[2]?.[0]?.customIdField).toBe(created.getID());
+    });
+    expect(commitSpy).toHaveBeenCalledTimes(3);
+    expect(commitSpy).toHaveBeenNthCalledWith(1, expect.anything(), initialVersion);
+    expect(commitSpy).toHaveBeenNthCalledWith(2, expect.anything(), initialVersion);
+
+    // Writing on a closed transaction fails before issuing SQL
+    const closedMutator = entityMutatorFactory
+      .forCreate(viewerContext, endedTxContext)
+      .setField('stringField', 'after-end');
+    const insertSpy = jest.spyOn(closedMutator['databaseAdapter'], 'insertAsync');
+    await expect(closedMutator.createAsync()).rejects.toThrow(
+      'Cannot schedule a post-commit callback',
+    );
+    expect(insertSpy).not.toHaveBeenCalled();
+
+    const mutator = entityMutatorFactory.forCreate(
+      viewerContext,
+      queryContextProvider.getQueryContext(),
+    );
+    await expect(
+      mutator['executeNonTransactionalMutationTriggersAsync'](undefined, {} as TestEntity, {
+        type: EntityMutationType.CREATE,
+      }),
+    ).resolves.toBeUndefined();
   });
 });

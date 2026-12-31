@@ -412,4 +412,404 @@ describe(EntityMutatorFactory, () => {
     const loadedEntity = await TestEntity.loader(viewerContext).loadByIDAsync(entity.getID());
     expect(loadedEntity.getField('stringField')).toBe('after');
   });
+
+  test('create invalidates cached keys when insertAsync writes before throwing even if builder is mutated or cleanup fails', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter, dataManager } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+
+    // Prime negative cache on cacheable testIndexedField before insertAsync writes and throws
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'created-key',
+      ),
+    ).toBeNull();
+    const insertError = new Error('insert failed after write');
+    const originalInsertAsync = databaseAdapter.insertAsync.bind(databaseAdapter);
+    let markInsertStarted!: () => void;
+    const insertStarted = new Promise<void>((resolve) => {
+      markInsertStarted = resolve;
+    });
+    let releaseInsert!: () => void;
+    const insertGate = new Promise<void>((resolve) => {
+      releaseInsert = resolve;
+    });
+    const authorizeCreateSpy = jest.spyOn(
+      companionProvider.getCompanionForEntity(TestEntity).privacyPolicy,
+      'authorizeCreateAsync',
+    );
+    const boundInputs: Readonly<Partial<Record<string, unknown>>>[] = [];
+    jest
+      .spyOn(databaseAdapter, 'insertAsync')
+      .mockImplementationOnce(async (qc, object) => {
+        markInsertStarted();
+        await insertGate;
+        boundInputs.push({ ...object });
+        await originalInsertAsync(qc, object);
+        throw insertError;
+      })
+      .mockImplementationOnce(async (qc, object) => {
+        await originalInsertAsync(qc, object);
+        throw insertError;
+      });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = TestEntity.loader(viewerContext, queryContext);
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'created-key')).toBeNull();
+        const creator = TestEntity.creator(viewerContext, queryContext).setField(
+          'testIndexedField',
+          'created-key',
+        );
+        const createPromise = creator.createAsync();
+        const createSettled = createPromise.then(
+          () => 'settled',
+          () => 'settled',
+        );
+        // Mutating the builder right after dispatch and while insertAsync is paused must not
+        // change what is authorized, written, or invalidated
+        creator.setField('testIndexedField', 'mutated-immediately');
+        try {
+          const winner = await Promise.race([
+            insertStarted.then(() => 'insertStarted'),
+            createSettled,
+          ]);
+          expect(winner).toBe('insertStarted');
+          creator.setField('testIndexedField', 'mutated-in-flight');
+        } finally {
+          releaseInsert();
+          await Promise.allSettled([createPromise]);
+        }
+        await expect(createPromise).rejects.toBe(insertError);
+        expect(authorizeCreateSpy.mock.calls[0]?.[3]?.getField('testIndexedField')).toBe(
+          'created-key',
+        );
+        expect(boundInputs).toEqual([{ testIndexedField: 'created-key' }]);
+        expect(
+          (await loader.loadByFieldEqualingAsync('testIndexedField', 'created-key'))?.getField(
+            'testIndexedField',
+          ),
+        ).toBe('created-key');
+      },
+    );
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'created-key',
+        )
+      )?.getField('testIndexedField'),
+    ).toBe('created-key');
+
+    // Write failure clears the entire live transaction tree directly without invoking keyed
+    // serialization, preserves exact rejection identity (including non-Error rejections), and
+    // still schedules post-commit invalidation for known supplied keys
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'created-mask',
+      ),
+    ).toBeNull();
+    const keyedCleanupSpy = jest.spyOn(dataManager, 'invalidateKeyValuePairsForTransaction');
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (outerQueryContext) => {
+        const outerLoader = TestEntity.loader(viewerContext, outerQueryContext);
+        expect(
+          await outerLoader.loadByFieldEqualingAsync('testIndexedField', 'created-mask'),
+        ).toBeNull();
+        await outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+          const innerLoader = TestEntity.loader(viewerContext, innerQueryContext);
+          expect(
+            await innerLoader.loadByFieldEqualingAsync('testIndexedField', 'created-mask'),
+          ).toBeNull();
+          keyedCleanupSpy.mockClear();
+          await expect(
+            TestEntity.creator(viewerContext, innerQueryContext)
+              .setField('testIndexedField', 'created-mask')
+              .createAsync(),
+          ).rejects.toBe(insertError);
+          expect(keyedCleanupSpy).not.toHaveBeenCalled();
+          expect(
+            (
+              await innerLoader.loadByFieldEqualingAsync('testIndexedField', 'created-mask')
+            )?.getField('testIndexedField'),
+          ).toBe('created-mask');
+        });
+        expect(
+          (
+            await outerLoader.loadByFieldEqualingAsync('testIndexedField', 'created-mask')
+          )?.getField('testIndexedField'),
+        ).toBe('created-mask');
+      },
+    );
+    keyedCleanupSpy.mockRestore();
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'created-mask',
+        )
+      )?.getField('testIndexedField'),
+    ).toBe('created-mask');
+
+    // Targeted local cleanup failure after a successful insert still clears the live transaction
+    // tree, propagates the cleanup error, and invalidates the inserted row on commit
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'created-cleanup-fail',
+      ),
+    ).toBeNull();
+    const cleanupError = new Error('post-insert local cleanup failed');
+    const failCleanupSpy = jest
+      .spyOn(dataManager, 'invalidateKeyValuePairsForTransaction')
+      .mockImplementationOnce(() => {
+        throw cleanupError;
+      });
+    try {
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const loader = TestEntity.loader(viewerContext, queryContext);
+          expect(
+            await loader.loadByFieldEqualingAsync('testIndexedField', 'created-cleanup-fail'),
+          ).toBeNull();
+          await expect(
+            TestEntity.creator(viewerContext, queryContext)
+              .setField('testIndexedField', 'created-cleanup-fail')
+              .createAsync(),
+          ).rejects.toBe(cleanupError);
+          expect(
+            (
+              await loader.loadByFieldEqualingAsync('testIndexedField', 'created-cleanup-fail')
+            )?.getField('testIndexedField'),
+          ).toBe('created-cleanup-fail');
+        },
+      );
+    } finally {
+      failCleanupSpy.mockRestore();
+    }
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'created-cleanup-fail',
+        )
+      )?.getField('testIndexedField'),
+    ).toBe('created-cleanup-fail');
+  });
+
+  test('update invalidates old and new cached keys when updateAsync writes before throwing and ignores builder mutations in flight', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const entity = await TestEntity.creator(viewerContext)
+      .setField('testIndexedField', 'before-key')
+      .createAsync();
+
+    const expectKeysAsync = async (
+      queryContext: EntityQueryContext | undefined,
+      expected: { idFieldValue: string; oldKeyExists: boolean; newKeyExists: boolean },
+    ): Promise<void> => {
+      const loader = TestEntity.loader(viewerContext, queryContext);
+      expect((await loader.loadByIDAsync(entity.getID())).getField('testIndexedField')).toBe(
+        expected.idFieldValue,
+      );
+      expect(
+        (await loader.loadByFieldEqualingAsync('testIndexedField', 'before-key'))?.getID() ?? null,
+      ).toBe(expected.oldKeyExists ? entity.getID() : null);
+      expect(
+        (await loader.loadByFieldEqualingAsync('testIndexedField', 'after-key'))?.getID() ?? null,
+      ).toBe(expected.newKeyExists ? entity.getID() : null);
+    };
+
+    // Prime both the existing key (hit) and the target key (negative hit) in shared cache
+    await expectKeysAsync(undefined, {
+      idFieldValue: 'before-key',
+      oldKeyExists: true,
+      newKeyExists: false,
+    });
+
+    const updateError = new Error('update failed after write');
+    const originalUpdateAsync = databaseAdapter.updateAsync.bind(databaseAdapter);
+    const boundInputs: Readonly<Partial<Record<string, unknown>>>[] = [];
+    jest.spyOn(databaseAdapter, 'updateAsync').mockImplementationOnce(async (qc, f, id, obj) => {
+      boundInputs.push({ ...obj });
+      await originalUpdateAsync(qc, f, id, obj);
+      throw updateError;
+    });
+
+    const privacyPolicy = companionProvider.getCompanionForEntity(TestEntity).privacyPolicy;
+    const originalAuthorizeUpdateAsync = privacyPolicy.authorizeUpdateAsync.bind(privacyPolicy);
+    let markAuthStarted!: () => void;
+    const authStarted = new Promise<void>((resolve) => {
+      markAuthStarted = resolve;
+    });
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((resolve) => {
+      releaseAuth = resolve;
+    });
+    let authorizedIndexedField: string | null | undefined;
+    jest
+      .spyOn(privacyPolicy, 'authorizeUpdateAsync')
+      .mockImplementationOnce(async (vc, qc, ctx, candidate, metrics) => {
+        markAuthStarted();
+        await authGate;
+        authorizedIndexedField = candidate.getField('testIndexedField');
+        return await originalAuthorizeUpdateAsync(vc, qc, ctx, candidate, metrics);
+      });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expectKeysAsync(queryContext, {
+          idFieldValue: 'before-key',
+          oldKeyExists: true,
+          newKeyExists: false,
+        });
+
+        const updater = TestEntity.updater(entity, queryContext).setField(
+          'testIndexedField',
+          'after-key',
+        );
+        const updatePromise = updater.updateAsync();
+        const updateSettled = updatePromise.then(
+          () => 'settled',
+          () => 'settled',
+        );
+        try {
+          const winner = await Promise.race([authStarted.then(() => 'authStarted'), updateSettled]);
+          expect(winner).toBe('authStarted');
+          // Mutating the builder while authorization is paused must not alter authorization, SQL
+          // bindings, or invalidation
+          updater.setField('testIndexedField', 'mutated-in-flight');
+        } finally {
+          releaseAuth();
+          await Promise.allSettled([updatePromise]);
+        }
+        await expect(updatePromise).rejects.toBe(updateError);
+        // Mutating the builder after rejection must not alter the live post-commit list
+        updater.setField('testIndexedField', 'mutated-before-commit');
+
+        expect(authorizedIndexedField).toBe('after-key');
+        expect(boundInputs).toEqual([{ testIndexedField: 'after-key' }]);
+        await expectKeysAsync(queryContext, {
+          idFieldValue: 'after-key',
+          oldKeyExists: false,
+          newKeyExists: true,
+        });
+      },
+    );
+
+    await expectKeysAsync(undefined, {
+      idFieldValue: 'after-key',
+      oldKeyExists: false,
+      newKeyExists: true,
+    });
+  });
+
+  test('update omits undefined assignments from predicted composite keys on reload, failed reload, and write-then-throw', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const { privacyPolicy } = companionProvider.getCompanionForEntity(TestEntity);
+    const entity = await TestEntity.creator(viewerContext)
+      .setField('stringField', 'string-1')
+      .setField('testIndexedField', 'index-1')
+      .createAsync();
+
+    // Mirror Knex, which drops keys assigned `undefined` from the SQL UPDATE statement
+    const originalUpdateAsync = databaseAdapter.updateAsync.bind(databaseAdapter);
+    const omitUndefined = (obj: Record<string, any>): Record<string, any> =>
+      Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
+
+    const invalidateTxSpy = jest.spyOn(
+      EntityInvalidationUtils.prototype,
+      'invalidateFieldsListForTransaction',
+    );
+    jest.spyOn(databaseAdapter, 'updateAsync').mockImplementationOnce(async (qc, f, id, obj) => {
+      return await originalUpdateAsync(qc, f, id, omitUndefined(obj));
+    });
+    const updatedEntity = await TestEntity.updater(entity)
+      .setField('stringField', 'string-2')
+      .setField('testIndexedField', undefined as any)
+      .updateAsync();
+    // Reload matches the predicted fields once `undefined` is omitted, so no extra reload cleanup
+    // runs (only immediate pre-reload cleanup + post-commit cleanup)
+    expect(invalidateTxSpy).toHaveBeenCalledTimes(2);
+    expect(updatedEntity.getField('testIndexedField')).toBe('index-1');
+    invalidateTxSpy.mockRestore();
+
+    // Failed reload on an unchanged row with an `undefined` assignment must still invalidate the
+    // predicted composite key combining the updated stringField with the unchanged index
+    expect(
+      await TestEntity.loader(viewerContext).loadByCompositeFieldEqualingAsync(
+        ['stringField', 'testIndexedField'],
+        { stringField: 'string-3', testIndexedField: 'index-1' },
+      ),
+    ).toBeNull();
+    const reloadError = new Error('reload failed');
+    jest.spyOn(databaseAdapter, 'updateAsync').mockImplementationOnce(async (qc, f, id, obj) => {
+      return await originalUpdateAsync(qc, f, id, omitUndefined(obj));
+    });
+    jest.spyOn(privacyPolicy, 'authorizeReadAsync').mockRejectedValueOnce(reloadError);
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          TestEntity.updater(updatedEntity, queryContext)
+            .setField('stringField', 'string-3')
+            .setField('testIndexedField', undefined as any)
+            .updateAsync(),
+        ).rejects.toBe(reloadError);
+      },
+    );
+    const reloadedAfterFail = await TestEntity.loader(
+      viewerContext,
+    ).loadByCompositeFieldEqualingAsync(['stringField', 'testIndexedField'], {
+      stringField: 'string-3',
+      testIndexedField: 'index-1',
+    });
+    expect(reloadedAfterFail?.getID()).toBe(entity.getID());
+
+    // Write-then-throw with an `undefined` assignment must also invalidate the predicted composite
+    expect(
+      await TestEntity.loader(viewerContext).loadByCompositeFieldEqualingAsync(
+        ['stringField', 'testIndexedField'],
+        { stringField: 'string-4', testIndexedField: 'index-1' },
+      ),
+    ).toBeNull();
+    const updateError = new Error('update failed after write');
+    jest.spyOn(databaseAdapter, 'updateAsync').mockImplementationOnce(async (qc, f, id, obj) => {
+      await originalUpdateAsync(qc, f, id, omitUndefined(obj));
+      throw updateError;
+    });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          TestEntity.updater(reloadedAfterFail!, queryContext)
+            .setField('stringField', 'string-4')
+            .setField('testIndexedField', undefined as any)
+            .updateAsync(),
+        ).rejects.toBe(updateError);
+      },
+    );
+
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByCompositeFieldEqualingAsync(
+          ['stringField', 'testIndexedField'],
+          { stringField: 'string-4', testIndexedField: 'index-1' },
+        )
+      )?.getID(),
+    ).toBe(entity.getID());
+  });
 });
