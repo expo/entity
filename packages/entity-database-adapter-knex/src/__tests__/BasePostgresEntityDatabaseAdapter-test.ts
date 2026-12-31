@@ -141,8 +141,8 @@ class TestEntityDatabaseAdapter extends BasePostgresEntityDatabaseAdapter<
     _tableName: string,
     _tableIdField: string,
     _id: any,
-  ): Promise<number> {
-    return this.deleteCount;
+  ): Promise<{ deletedRowCount: number }> {
+    return { deletedRowCount: this.deleteCount };
   }
 }
 

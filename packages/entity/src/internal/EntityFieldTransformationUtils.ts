@@ -73,13 +73,46 @@ export const transformDatabaseObjectToFields = <
   const fields: Partial<TFields> = {};
   for (const [columnName, fieldName] of entityConfiguration.dbToEntityFieldsKeyMapping) {
     if (Object.hasOwn(databaseObject, columnName)) {
-      const val = databaseObject[columnName];
-      const read = getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldName)?.read;
-      fields[fieldName] = read ? read(val) : val;
+      fields[fieldName] = readFieldValue(
+        entityConfiguration,
+        fieldTransformerMap,
+        fieldName,
+        databaseObject[columnName],
+      );
     }
   }
   configurationsBySchemaOnlyFieldsObject.set(fields, entityConfiguration);
   return fields as Readonly<TFields>;
+};
+
+/**
+ * Transform the own columns of a partial database row, such as the columns that an update or
+ * delete returns, into entity fields. Unlike `transformDatabaseObjectToFields`, it takes time
+ * proportional to the columns present and doesn't mark the result as a full row.
+ *
+ * @internal
+ */
+export const transformPartialDatabaseObjectToFields = <
+  TFields extends Record<string, any>,
+  TIDField extends keyof TFields,
+>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  fieldTransformerMap: FieldTransformerMap,
+  databaseObject: { [key: string]: any },
+): Partial<TFields> => {
+  const fields: Partial<TFields> = {};
+  for (const columnName of Object.getOwnPropertyNames(databaseObject)) {
+    const fieldName = entityConfiguration.dbToEntityFieldsKeyMapping.get(columnName);
+    if (fieldName !== undefined) {
+      fields[fieldName] = readFieldValue(
+        entityConfiguration,
+        fieldTransformerMap,
+        fieldName,
+        databaseObject[columnName],
+      );
+    }
+  }
+  return fields;
 };
 
 /**
@@ -153,11 +186,24 @@ export const transformFieldsToCacheObject = <
   return cacheObject;
 };
 
+const readFieldValue = <TFields extends Record<string, any>, TIDField extends keyof TFields>(
+  entityConfiguration: EntityConfiguration<TFields, TIDField>,
+  fieldTransformerMap: FieldTransformerMap,
+  fieldName: keyof TFields,
+  value: any,
+): any => {
+  const read = getFieldTransformer(entityConfiguration, fieldTransformerMap, fieldName)?.read;
+  return read ? read(value) : value;
+};
+
 const getFieldTransformer = <TFields extends Record<string, any>, TIDField extends keyof TFields>(
   entityConfiguration: EntityConfiguration<TFields, TIDField>,
   fieldTransformerMap: FieldTransformerMap,
   fieldName: keyof TFields,
 ): FieldTransformer<any> | undefined => {
+  if (fieldTransformerMap.size === 0) {
+    return undefined;
+  }
   const fieldTypeName = entityConfiguration.fieldTypeNames.get(fieldName);
   return fieldTypeName !== undefined ? fieldTransformerMap.get(fieldTypeName) : undefined;
 };

@@ -57,6 +57,34 @@ describe(EntityConfiguration, () => {
       expect(blahEntityConfiguration.cacheableKeys).toEqual(new Set(['cacheable']));
     });
 
+    it('computes cacheable non-ID database columns from single and composite keys', () => {
+      type MultiCacheT = {
+        id: string;
+        email: string;
+        name: string;
+        uncached: string;
+      };
+      const config = new EntityConfiguration<MultiCacheT, 'id'>({
+        idField: 'id',
+        tableName: 'multi_cache_table',
+        schema: {
+          id: new UUIDField({ columnName: 'id_col', cache: true }),
+          email: new StringField({ columnName: 'email_col', cache: true }),
+          name: new StringField({ columnName: 'name_col', cache: false }),
+          uncached: new StringField({ columnName: 'uncached_col', cache: false }),
+        },
+        compositeFieldDefinitions: [
+          { compositeField: ['id', 'email'], cache: true },
+          { compositeField: ['email', 'name'], cache: true },
+          { compositeField: ['email', 'uncached'], cache: false },
+        ],
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+      expect(config.cacheableNonIDDatabaseColumns).toEqual(['email_col', 'name_col']);
+      expect(blahEntityConfiguration.cacheableNonIDDatabaseColumns).toEqual(['cacheable']);
+    });
+
     it('correctly returns cacheable composite fields', () => {
       expect(
         blahEntityConfiguration.compositeFieldInfo.canCacheCompositeField(['id', 'cacheable']),

@@ -54,6 +54,12 @@ describe(InMemoryDatabaseAdapterProvider, () => {
         id,
         label: 'original',
       });
+      await expect(
+        freshPopulatedAdapter.updateAsync(queryContext, 'id', id, { label: 'second' }, ['label']),
+      ).resolves.toEqual({ label: 'original' });
+      await expect(
+        freshPopulatedAdapter.deleteAsync(queryContext, 'id', id, ['label']),
+      ).resolves.toEqual({ label: 'second' });
     } finally {
       await populatedAdapter.deleteAsync(queryContext, 'id', id);
     }

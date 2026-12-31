@@ -14,10 +14,13 @@ import {
   getDatabaseFieldForEntityField,
   transformDatabaseObjectToFields,
   transformFieldsToDatabaseObject,
+  transformPartialDatabaseObjectToFields,
 } from './internal/EntityFieldTransformationUtils.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInterfaces.ts';
 
 export const RESERVED_ENTITY_COUNT_QUERY_ALIAS = '__entity_count__';
+
+const EMPTY_PARTIAL_FIELDS: Readonly<Record<string, never>> = Object.freeze({});
 
 /**
  * A database adapter is an interface by which entity objects can be
@@ -210,25 +213,30 @@ export abstract class EntityDatabaseAdapter<
    * @param idField - the field in the object that is the ID
    * @param id - the value of the ID field in the object
    * @param object - the object to update
+   * @param columnsToReturn - database columns to return from the row before the update
+   * @returns the values of `columnsToReturn` before the update as entity fields, or an empty object
+   *          if the adapter doesn't return them
    */
   async updateAsync<K extends keyof TFields>(
     queryContext: EntityQueryContext,
     idField: K,
     id: any,
     object: Readonly<Partial<TFields>>,
-  ): Promise<void> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<Readonly<Partial<TFields>>> {
     const idColumn = getDatabaseFieldForEntityField(this.entityConfiguration, idField);
     const dbObject = transformFieldsToDatabaseObject(
       this.entityConfiguration,
       this.fieldTransformerMap,
       object,
     );
-    const { updatedRowCount } = await this.updateInternalAsync(
+    const { updatedRowCount, objectBefore } = await this.updateInternalAsync(
       queryContext.getQueryInterface(),
       this.entityConfiguration.tableName,
       idColumn,
       id,
       dbObject,
+      columnsToReturn,
     );
 
     if (updatedRowCount > 1) {
@@ -243,15 +251,25 @@ export abstract class EntityDatabaseAdapter<
         `Empty results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
       );
     }
+
+    return this.transformPartialDatabaseObject(objectBefore);
   }
 
+  /**
+   * Update the row in `tableName` whose `tableIdField` equals `id` with the database columns in
+   * `object`. Return the affected row count as `updatedRowCount`. For a single match and a
+   * nonempty projection, return the previous values of `columnsToReturn` from that same statement
+   * in `objectBefore`. Adapters that cannot return those values may omit them, though updating a
+   * stale entity can then leave another writer's keys cached.
+   */
   protected abstract updateInternalAsync(
     queryInterface: any,
     tableName: string,
     tableIdField: string,
     id: any,
     object: object,
-  ): Promise<{ updatedRowCount: number }>;
+    columnsToReturn: readonly string[],
+  ): Promise<{ updatedRowCount: number; objectBefore?: object | undefined }>;
 
   /**
    * Delete an object by ID.
@@ -259,31 +277,59 @@ export abstract class EntityDatabaseAdapter<
    * @param queryContext - query context with which to perform the deletion
    * @param idField - the field in the object that is the ID
    * @param id - the value of the ID field in the object
+   * @param columnsToReturn - database columns to return from the deleted row
+   * @returns the values of `columnsToReturn` in the deleted row as entity fields, or an empty object
+   *          if no row was deleted or the adapter doesn't return them
    */
   async deleteAsync<K extends keyof TFields>(
     queryContext: EntityQueryContext,
     idField: K,
     id: any,
-  ): Promise<void> {
+    columnsToReturn: readonly string[] = [],
+  ): Promise<Readonly<Partial<TFields>>> {
     const idColumn = getDatabaseFieldForEntityField(this.entityConfiguration, idField);
-    const numDeleted = await this.deleteInternalAsync(
+    const { deletedRowCount, deletedObject } = await this.deleteInternalAsync(
       queryContext.getQueryInterface(),
       this.entityConfiguration.tableName,
       idColumn,
       id,
+      columnsToReturn,
     );
 
-    if (numDeleted > 1) {
+    if (deletedRowCount > 1) {
       throw new EntityDatabaseAdapterExcessiveDeleteResultError(
         `Excessive deletions from database adapter delete: ${this.entityConfiguration.tableName}(id = ${id})`,
       );
+    } else if (deletedRowCount === 0) {
+      return EMPTY_PARTIAL_FIELDS as Readonly<Partial<TFields>>;
     }
+
+    return this.transformPartialDatabaseObject(deletedObject);
   }
 
+  /**
+   * Delete the row in `tableName` whose `tableIdField` equals `id`. Return the affected row count
+   * as `deletedRowCount`. For a single match and a nonempty projection, return the deleted values
+   * of `columnsToReturn` from that same statement in `deletedObject`. Adapters that cannot return
+   * those values may omit them, though deleting a stale entity can then leave another writer's
+   * keys cached.
+   */
   protected abstract deleteInternalAsync(
     queryInterface: any,
     tableName: string,
     tableIdField: string,
     id: any,
-  ): Promise<number>;
+    columnsToReturn: readonly string[],
+  ): Promise<{ deletedRowCount: number; deletedObject?: object | undefined }>;
+
+  private transformPartialDatabaseObject(object?: object): Readonly<Partial<TFields>> {
+    if (!object) {
+      return EMPTY_PARTIAL_FIELDS as Readonly<Partial<TFields>>;
+    }
+    return transformPartialDatabaseObjectToFields(
+      this.entityConfiguration,
+      this.fieldTransformerMap,
+      object,
+    );
+  }
 }
