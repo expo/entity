@@ -1352,6 +1352,7 @@ export class AuthorizationResultBasedDeleteMutator<
    * Build the update mutator that nullifies a surviving entity's reference to this mutator's
    * entity.
    */
+  // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private createNullificationUpdater(
     queryContext: EntityTransactionalQueryContext,
     { edge, referencingEntity }: InboundReference,
@@ -1371,6 +1372,7 @@ export class AuthorizationResultBasedDeleteMutator<
    * transaction's DataLoaders. The entity's deletion is already authorized and covers this write, so
    * update privacy rules, validators, and triggers don't run.
    */
+  // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async clearFieldBeforeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
     { edge, referencingEntity }: InboundReference,
@@ -1389,6 +1391,7 @@ export class AuthorizationResultBasedDeleteMutator<
       .invalidateFieldsForTransaction(queryContext, referencingEntity.getAllDatabaseFields());
   }
 
+  // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async executeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
     deletesDatabaseRow: boolean,

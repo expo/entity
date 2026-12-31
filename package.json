@@ -24,21 +24,21 @@
     "bench:compare": "yarn workspace @expo/entity-benchmarks bench:compare"
   },
   "devDependencies": {
-    "@tsconfig/bases": "1.0.28",
-    "@types/node": "24.19.2",
+    "@tsconfig/bases": "1.0.31",
+    "@types/node": "24.19.5",
     "ctix": "2.8.2",
     "jest": "30.5.2",
     "lerna": "9.0.7",
-    "oxfmt": "0.73.0",
-    "oxlint": "1.88.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
     "oxlint-config-universe": "0.2.0",
     "oxlint-tsgolint": "0.25.0",
-    "prettier": "3.9.10",
+    "prettier": "3.10.3",
     "typedoc": "0.28.20",
     "typescript": "6.0.3"
   },
   "resolutions": {
     "collect-v8-coverage": "^1.0.3"
   },
-  "packageManager": "yarn@4.18.1+sha512.b2e1e7524f654f2749d32b4ebcb4622473cb5bcbc485df2007e12a154e50162a4d795526768bc5f5b8f81717bfd79deb2472813d86fb5ae2eb551fa9c872b08f"
+  "packageManager": "yarn@4.19.0"
 }

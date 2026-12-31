@@ -182,17 +182,15 @@ export class PostgresEntityDatabaseAdapter<
         tableValue === null ? result.whereNull(tableField) : result.where(tableField, tableValue);
     }
 
-    if (tableFieldMultiValueEqualityOperands.length > 0) {
-      for (const { tableField, tableValues } of tableFieldMultiValueEqualityOperands) {
-        const nonNullTableValues = tableValues.filter((tableValue) => tableValue !== null);
-        result = result.where((builder) => {
-          builder.whereRaw('?? = ANY(?)', [tableField, [...nonNullTableValues]]);
-          // there was at least one null, allow null in this equality clause
-          if (nonNullTableValues.length !== tableValues.length) {
-            builder.orWhereNull(tableField);
-          }
-        });
-      }
+    for (const { tableField, tableValues } of tableFieldMultiValueEqualityOperands) {
+      const nonNullTableValues = tableValues.filter((tableValue) => tableValue !== null);
+      result = result.where((builder) => {
+        builder.whereRaw('?? = ANY(?)', [tableField, [...nonNullTableValues]]);
+        // there was at least one null, allow null in this equality clause
+        if (nonNullTableValues.length !== tableValues.length) {
+          builder.orWhereNull(tableField);
+        }
+      });
     }
 
     return result;
