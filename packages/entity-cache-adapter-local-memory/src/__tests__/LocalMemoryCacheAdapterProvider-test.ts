@@ -34,7 +34,12 @@ describe(LocalMemoryCacheAdapterProvider, () => {
 
     const key = new SingleFieldHolder<UserFields, 'id', 'id'>('id');
     const value = new SingleFieldValueHolder<UserFields, 'id'>('user-1');
-    await primaryAdapter.cacheHitsAndMissesAsync(key, new Map([[value, { id: 'user-1' }]]), []);
+    await primaryAdapter.cacheHitsAndMissesAsync(
+      key,
+      new Map([[value, { id: 'user-1' }]]),
+      [],
+      undefined,
+    );
 
     const primaryResults = await primaryAdapter.loadManyAsync(key, [value]);
     expect(primaryResults.get(value)).toEqual({ status: CacheStatus.HIT, item: { id: 'user-1' } });

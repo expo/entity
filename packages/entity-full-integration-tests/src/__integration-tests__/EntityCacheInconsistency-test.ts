@@ -8,7 +8,7 @@ import {
   UUIDField,
   ViewerContext,
 } from '@expo/entity';
-import type { GenericRedisCacheContext } from '@expo/entity-cache-adapter-redis';
+import type { GenericRedisCacheContext, IRedis } from '@expo/entity-cache-adapter-redis';
 import { RedisCacheInvalidationStrategy } from '@expo/entity-cache-adapter-redis';
 import nullthrows from '@expo/nullthrows';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from '@jest/globals';
@@ -82,11 +82,13 @@ const testEntityConfiguration = new EntityConfiguration<TestFields, 'id'>({
 });
 
 async function createOrTruncatePostgresTablesAsync(knex: Knex): Promise<void> {
-  await knex.schema.createTable('testentities', (table) => {
-    table.uuid('id').defaultTo(knex.raw('gen_random_uuid()')).primary();
-    table.string('other_string').notNullable().unique();
-    table.string('third_string').notNullable();
-  });
+  if (!(await knex.schema.hasTable('testentities'))) {
+    await knex.schema.createTable('testentities', (table) => {
+      table.uuid('id').defaultTo(knex.raw('gen_random_uuid()')).primary();
+      table.string('other_string').notNullable().unique();
+      table.string('third_string').notNullable();
+    });
+  }
   await knex.into('testentities').truncate();
 }
 
@@ -202,5 +204,84 @@ describe('Entity cache inconsistency', () => {
 
     expect(loadedById.getField('third_string')).toEqual('updated');
     expect(loadedByField!.getField('third_string')).toEqual('updated');
+  });
+  test('load that reads before a commit and fills the cache after its invalidation', async () => {
+    const contextWithMarkers = { ...genericRedisCacheContext, ttlSecondsInvalidationMarker: 10 };
+    const viewerContext = new ViewerContext(
+      createFullIntegrationTestEntityCompanionProvider(knexInstance, contextWithMarkers),
+    );
+    const entity1 = await TestEntity.creator(viewerContext)
+      .setField('other_string', 'hello')
+      .setField('third_string', 'initial')
+      .createAsync();
+
+    let openFillBarrier: () => void;
+    const fillBarrier = new Promise<void>((resolve) => {
+      openFillBarrier = resolve;
+    });
+    let fillReached: () => void;
+    const fillReachedPromise = new Promise<void>((resolve) => {
+      fillReached = resolve;
+    });
+    // fills the cache like redisClient, except that the first fill waits for fillBarrier
+    let holdNextFill = true;
+    const holdingRedisClient: IRedis = {
+      mget: async (...keys) => await redisClient.mget(...keys),
+      multi: () => redisClient.multi(),
+      del: async (...keys) => await redisClient.del(...keys),
+      eval: async (script, numberOfKeys, ...args) => {
+        if (holdNextFill) {
+          holdNextFill = false;
+          fillReached!();
+          await fillBarrier;
+        }
+        return await redisClient.eval(script, numberOfKeys, ...args);
+      },
+      time: async () => await redisClient.time(),
+    };
+    const readerViewerContext = new ViewerContext(
+      createFullIntegrationTestEntityCompanionProvider(knexInstance, {
+        ...contextWithMarkers,
+        redisClient: holdingRedisClient,
+      }),
+    );
+
+    // the reader reads the row before the update and fills the cache after the update is invalidated
+    const readerLoad = TestEntity.loader(readerViewerContext).loadByIDAsync(entity1.getID());
+    await fillReachedPromise;
+    await TestEntity.updater(entity1).setField('third_string', 'updated').updateAsync();
+    openFillBarrier!();
+    await readerLoad;
+
+    const viewerContextLast = new ViewerContext(
+      createFullIntegrationTestEntityCompanionProvider(knexInstance, contextWithMarkers),
+    );
+    const loadedById = await TestEntity.loader(viewerContextLast).loadByIDAsync(entity1.getID());
+    expect(loadedById.getField('third_string')).toEqual('updated');
+  });
+  test('load after an update caches the entity again when markers are on', async () => {
+    const contextWithMarkers = { ...genericRedisCacheContext, ttlSecondsInvalidationMarker: 10 };
+    const viewerContext = new ViewerContext(
+      createFullIntegrationTestEntityCompanionProvider(knexInstance, contextWithMarkers),
+    );
+    const entity1 = await TestEntity.creator(viewerContext)
+      .setField('other_string', 'hello')
+      .setField('third_string', 'initial')
+      .createAsync();
+    await TestEntity.updater(entity1).setField('third_string', 'updated').updateAsync();
+
+    await TestEntity.loader(
+      new ViewerContext(
+        createFullIntegrationTestEntityCompanionProvider(knexInstance, contextWithMarkers),
+      ),
+    ).loadByIDAsync(entity1.getID());
+
+    const cachedKeys = (await redisClient.keys(`*:id:${entity1.getID()}`)).filter(
+      (cacheKey) => !cacheKey.endsWith(':\\!'),
+    );
+    expect(cachedKeys).toHaveLength(1);
+    expect(JSON.parse((await redisClient.get(cachedKeys[0]!))!)).toMatchObject({
+      third_string: 'updated',
+    });
   });
 });

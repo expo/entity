@@ -144,6 +144,33 @@ describe(RedisSecondaryEntityCache, () => {
     expect(secondaryCacheLoader.databaseLoadCount).toEqual(2);
   });
 
+  it('does not cache a load that read the database before an invalidation, with invalidation markers', async () => {
+    const secondaryEntityCache = new RedisSecondaryEntityCache<
+      RedisTestEntityFields,
+      'id',
+      TestLoadParams
+    >(
+      redisTestEntityConfiguration,
+      { ...genericRedisCacheContext, ttlSecondsInvalidationMarker: 10 },
+      'test-namespace',
+      (loadParams) => ['test-key', loadParams.id],
+    );
+    const loadParams = { id: 'marker-id' };
+
+    // a write commits and invalidates after the fetcher read the old row and before the fill
+    await secondaryEntityCache.loadManyThroughAsync([loadParams], async (loadParamsArray) => {
+      await secondaryEntityCache.invalidateManyAsync([loadParams]);
+      return new Map(loadParamsArray.map((p) => [p, { id: p.id, name: 'old' }]));
+    });
+    const results = await secondaryEntityCache.loadManyThroughAsync(
+      [loadParams],
+      async (loadParamsArray) =>
+        new Map(loadParamsArray.map((p) => [p, { id: p.id, name: 'new' }])),
+    );
+
+    expect(results.get(loadParams)).toEqual({ id: 'marker-id', name: 'new' });
+  });
+
   it('correctly handles uncached and unfetchable load params', async () => {
     const viewerContext = new TestViewerContext(
       createRedisIntegrationTestEntityCompanionProvider(genericRedisCacheContext),

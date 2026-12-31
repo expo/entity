@@ -55,6 +55,7 @@ describe('Use within GenericEntityCacheAdapter', () => {
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
         cacheHits,
         [new SingleFieldValueHolder('test-id-2')],
+        undefined,
       );
 
       const results = await cacheAdapter.loadManyAsync(new SingleFieldHolder('id'), [
@@ -99,6 +100,7 @@ describe('Use within GenericEntityCacheAdapter', () => {
         idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
         [new SingleFieldValueHolder('test-id-2')],
+        undefined,
       );
 
       const hitCacheKey = localMemoryCacher['makeCacheKeyForStorage'](
@@ -128,6 +130,7 @@ describe('Use within GenericEntityCacheAdapter', () => {
         idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
         [new SingleFieldValueHolder('test-id-2')],
+        undefined,
       );
       await cacheAdapter.invalidateKeyValuePairsAsync([
         [idKey, new SingleFieldValueHolder('test-id-1')],

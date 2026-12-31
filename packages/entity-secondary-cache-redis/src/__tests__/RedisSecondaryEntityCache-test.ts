@@ -30,6 +30,64 @@ describe(RedisSecondaryEntityCache, () => {
     );
   });
 
+  it('sets no invalidation marker on a cache key, for any delimiter and key parts', async () => {
+    const characters = ['x', '!', '?', '\\', ':'];
+    const parts = [''];
+    for (const a of characters) {
+      parts.push(a);
+      for (const b of characters) {
+        parts.push(a + b);
+      }
+    }
+    const keyPartsUpTo = (length: number): string[][] => {
+      let lists: string[][] = [[]];
+      const all: string[][] = [];
+      for (let i = 0; i < length; i++) {
+        lists = lists.flatMap((list) => parts.map((part) => [...list, part]));
+        all.push(...lists);
+      }
+      return all;
+    };
+
+    for (const cacheKeyDelimiter of [':', '!', '?']) {
+      const markerKeys: string[] = [];
+      const cache = new RedisSecondaryEntityCache<RedisTestEntityFields, 'id', readonly string[]>(
+        redisTestEntityConfiguration,
+        {
+          redisClient: {
+            mget: async () => [],
+            multi: () => {
+              throw new Error('unused');
+            },
+            del: async () => {},
+            eval: async (_script: string, numberOfKeys: number, ...args: (string | number)[]) => {
+              markerKeys.push(...(args.slice(0, numberOfKeys) as string[]).filter((_, i) => i % 2));
+            },
+            time: async () => [],
+          },
+          cacheKeyPrefix: 'pre',
+          cacheKeyDelimiter,
+          ttlSecondsPositive: 1,
+          ttlSecondsNegative: 1,
+          ttlSecondsInvalidationMarker: 10,
+          invalidationConfig: {
+            invalidationStrategy: RedisCacheInvalidationStrategy.CURRENT_CACHE_KEY_VERSION,
+          },
+        },
+        'ns',
+        (keyParts) => keyParts,
+      );
+
+      await cache.invalidateManyAsync(keyPartsUpTo(2));
+      const cacheKeys = new Set(
+        keyPartsUpTo(3).map((keyParts) => cache['constructCacheKey'](keyParts)),
+      );
+
+      expect(markerKeys).toHaveLength(31 + 31 * 31);
+      expect(markerKeys.filter((markerKey) => cacheKeys.has(markerKey))).toEqual([]);
+    }
+  });
+
   it('keeps the prefix and delimiter captured at construction if the context object is mutated later', () => {
     const context = {
       redisClient: {} as IRedis,

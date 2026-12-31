@@ -27,6 +27,11 @@ export type CacheLoadResult<TFields extends Record<string, any>> =
     }
   | {
       readonly status: CacheStatus.MISS;
+      /**
+       * Value that a cache returns with a miss and gets back with the fill that follows the same load,
+       * or undefined. A cache adapter or cacher that wraps another must return it unchanged.
+       */
+      readonly fillToken: unknown;
     }
   | {
       readonly status: CacheStatus.NEGATIVE;
@@ -98,11 +103,13 @@ export class ReadThroughEntityCache<
     // put transformed cache hits in result map and collect cache misses to fetch from DB
     const results = key.vendNewLoadValueMap<readonly Readonly<TFields>[]>();
     const valuesToFetchFromDB: TLoadValue[] = [];
+    let hasFillTokens = false;
     for (const [value, cacheLoadResult] of cacheLoadResults) {
       if (cacheLoadResult.status === CacheStatus.HIT) {
         results.set(value, [cacheLoadResult.item]);
       } else if (cacheLoadResult.status === CacheStatus.MISS) {
         valuesToFetchFromDB.push(value);
+        hasFillTokens ||= cacheLoadResult.fillToken !== undefined;
       }
     }
 
@@ -136,7 +143,12 @@ export class ReadThroughEntityCache<
       }
 
       if (objectsToCache.size > 0 || valueDBMisses.length > 0) {
-        await this.entityCacheAdapter.cacheHitsAndMissesAsync(key, objectsToCache, valueDBMisses);
+        await this.entityCacheAdapter.cacheHitsAndMissesAsync(
+          key,
+          objectsToCache,
+          valueDBMisses,
+          hasFillTokens ? cacheLoadResults : undefined,
+        );
       }
     }
 

@@ -5,7 +5,10 @@ import type { AuthorizationResultBasedEntityLoader } from '../AuthorizationResul
 import type { EntityConstructionUtils } from '../EntityConstructionUtils.ts';
 import { EntitySecondaryCacheLoader } from '../EntitySecondaryCacheLoader.ts';
 import { GenericSecondaryEntityCache } from '../GenericSecondaryEntityCache.ts';
-import type { IEntityGenericCacher } from '../IEntityGenericCacher.ts';
+import type {
+  EntityGenericCacherFillResult,
+  IEntityGenericCacher,
+} from '../IEntityGenericCacher.ts';
 import { ViewerContext } from '../ViewerContext.ts';
 import type { IEntityLoadKey, IEntityLoadValue } from '../internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from '../internal/ReadThroughEntityCache.ts';
@@ -43,6 +46,7 @@ class TestGenericCacher implements IEntityGenericCacher<TestFields, 'customIdFie
       } else {
         cacheResults.set(key, {
           status: CacheStatus.MISS,
+          fillToken: undefined,
         });
       }
     }
@@ -52,13 +56,15 @@ class TestGenericCacher implements IEntityGenericCacher<TestFields, 'customIdFie
   public async cacheHitsAndMissesAsync(
     objectMap: ReadonlyMap<string, Readonly<TestFields>>,
     missKeys: readonly string[],
-  ): Promise<void> {
+    _fillTokens: ReadonlyMap<string, unknown> | undefined,
+  ): Promise<EntityGenericCacherFillResult> {
     for (const [key, item] of objectMap) {
       this.localMemoryCache.set(key, item);
     }
     for (const key of missKeys) {
       this.localMemoryCache.set(key, DOES_NOT_EXIST);
     }
+    return { skippedCacheKeys: [] };
   }
 
   public async invalidateManyAsync(keys: readonly string[]): Promise<void> {
@@ -304,13 +310,36 @@ describe(GenericSecondaryEntityCache, () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it('gives the cacher the fill tokens of its load', async () => {
+    const cacher = new TestGenericCacher();
+    jest.spyOn(cacher, 'loadManyAsync').mockImplementation(async (keys) => {
+      return new Map(
+        keys.map((key) => [key, { status: CacheStatus.MISS, fillToken: `${key}-token` }]),
+      );
+    });
+    const cacheHitsAndMissesSpy = jest.spyOn(cacher, 'cacheHitsAndMissesAsync');
+    const secondaryEntityCache = new TestSecondaryEntityCache<
+      TestFields,
+      'customIdField',
+      TestLoadParams
+    >(cacher, (p) => `intValue.${p.intValue}`);
+
+    await secondaryEntityCache.loadManyThroughAsync([{ intValue: 1 }], async () => new Map());
+
+    expect(cacheHitsAndMissesSpy).toHaveBeenCalledWith(
+      new Map(),
+      ['intValue.1'],
+      new Map([['intValue.1', 'intValue.1-token']]),
+    );
+  });
+
   it('combines hits and misses into one cacher call on mixed reads', async () => {
     const cacher = new TestGenericCacher();
     const cacheWriteCalls: [ReadonlyMap<string, Readonly<TestFields>>, readonly string[]][] = [];
     const originalCacheHitsAndMisses = cacher.cacheHitsAndMissesAsync.bind(cacher);
-    cacher.cacheHitsAndMissesAsync = async (objectMap, missKeys): Promise<void> => {
+    cacher.cacheHitsAndMissesAsync = async (objectMap, missKeys, fillTokens) => {
       cacheWriteCalls.push([objectMap, missKeys]);
-      await originalCacheHitsAndMisses(objectMap, missKeys);
+      return await originalCacheHitsAndMisses(objectMap, missKeys, fillTokens);
     };
 
     const fieldsA: TestFields = {

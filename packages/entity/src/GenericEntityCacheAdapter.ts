@@ -1,13 +1,18 @@
+import nullthrows from '@expo/nullthrows';
 import invariant from 'invariant';
 
-import type { IEntityCacheAdapter } from './IEntityCacheAdapter.ts';
-import type { IEntityGenericCacher } from './IEntityGenericCacher.ts';
+import type { EntityCacheAdapterFillResult, IEntityCacheAdapter } from './IEntityCacheAdapter.ts';
+import type {
+  EntityGenericCacherFillResult,
+  IEntityGenericCacher,
+} from './IEntityGenericCacher.ts';
 import type {
   EntityLoadKeyValuePair,
   IEntityLoadKey,
   IEntityLoadValue,
 } from './internal/EntityLoadInterfaces.ts';
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
+import { CacheStatus } from './internal/ReadThroughEntityCache.ts';
 import { mapKeys } from './utils/collections/maps.ts';
 
 /**
@@ -55,11 +60,38 @@ export class GenericEntityCacheAdapter<
     key: TLoadKey,
     objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
     missValues: readonly TLoadValue[],
-  ): Promise<void> {
-    await this.genericCacher.cacheHitsAndMissesAsync(
-      mapKeys(objectMap, (value) => this.genericCacher.makeCacheKeyForStorage(key, value)),
-      missValues.map((value) => this.genericCacher.makeCacheKeyForStorage(key, value)),
+    loadResults: ReadonlyMap<TLoadValue, CacheLoadResult<TFields>> | undefined,
+  ): Promise<EntityCacheAdapterFillResult<TLoadValue>> {
+    const fillTokens = loadResults ? new Map<string, unknown>() : undefined;
+    const makeCacheKey = (value: TLoadValue): string => {
+      const cacheKey = this.genericCacher.makeCacheKeyForStorage(key, value);
+      const loadResult = loadResults?.get(value);
+      if (loadResult?.status === CacheStatus.MISS && loadResult.fillToken !== undefined) {
+        fillTokens!.set(cacheKey, loadResult.fillToken);
+      }
+      return cacheKey;
+    };
+    const fillResult = await this.genericCacher.cacheHitsAndMissesAsync(
+      mapKeys(objectMap, makeCacheKey),
+      missValues.map(makeCacheKey),
+      fillTokens,
     );
+    // A reply without skippedCacheKeys, such as a Redis reply from a cacher typed as any, skipped
+    // nothing
+    const skippedCacheKeys =
+      (fillResult as Partial<EntityGenericCacherFillResult> | undefined)?.skippedCacheKeys ?? [];
+    if (skippedCacheKeys.length === 0) {
+      return { skippedValues: [] };
+    }
+    const valuesByCacheKey = new Map(
+      [...objectMap.keys(), ...missValues].map((value) => [
+        this.genericCacher.makeCacheKeyForStorage(key, value),
+        value,
+      ]),
+    );
+    return {
+      skippedValues: skippedCacheKeys.map((cacheKey) => nullthrows(valuesByCacheKey.get(cacheKey))),
+    };
   }
 
   public async invalidateKeyValuePairsAsync(

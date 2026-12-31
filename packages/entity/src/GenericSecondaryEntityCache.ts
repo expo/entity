@@ -77,9 +77,19 @@ export abstract class GenericSecondaryEntityCache<
         }
       }
 
+      const fillTokens = new Map<string, unknown>();
+      for (const [cacheKey, cacheLoadResult] of cacheLoadResults) {
+        if (
+          cacheLoadResult.status === CacheStatus.MISS &&
+          cacheLoadResult.fillToken !== undefined
+        ) {
+          fillTokens.set(cacheKey, cacheLoadResult.fillToken);
+        }
+      }
       await this.cacher.cacheHitsAndMissesAsync(
         objectsToCache,
         fetchMisses.map(this.constructCacheKey),
+        fillTokens,
       );
     }
 

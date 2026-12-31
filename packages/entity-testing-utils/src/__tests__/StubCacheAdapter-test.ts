@@ -78,7 +78,12 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('stringField'), new Map(), []);
+    await adapter.cacheHitsAndMissesAsync(
+      new SingleFieldHolder('stringField'),
+      new Map(),
+      [],
+      undefined,
+    );
     const result2 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
     ]);
@@ -101,6 +106,7 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       new SingleFieldHolder('stringField'),
       new Map([[new SingleFieldValueHolder('huh'), fields]]),
       [],
+      undefined,
     );
     const result3 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
@@ -123,9 +129,12 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       ),
     );
 
-    await adapter.cacheHitsAndMissesAsync(new SingleFieldHolder('stringField'), new Map(), [
-      new SingleFieldValueHolder('huh'),
-    ]);
+    await adapter.cacheHitsAndMissesAsync(
+      new SingleFieldHolder('stringField'),
+      new Map(),
+      [new SingleFieldValueHolder('huh')],
+      undefined,
+    );
     const result5 = await adapter.loadManyAsync(new SingleFieldHolder('stringField'), [
       new SingleFieldValueHolder('huh'),
     ]);
@@ -172,7 +181,7 @@ describe(InMemoryFullCacheStubCacheAdapter, () => {
       const cachedValue = new CompositeFieldValueHolder(cachedFields);
       const uncachedValue = new CompositeFieldValueHolder(uncachedFields);
 
-      await adapter.cacheHitsAndMissesAsync(key, new Map(), [cachedValue]);
+      await adapter.cacheHitsAndMissesAsync(key, new Map(), [cachedValue], undefined);
 
       const results = await adapter.loadManyAsync(key, [cachedValue, uncachedValue]);
       expect(results.get(cachedValue)).toEqual({ status: CacheStatus.NEGATIVE });

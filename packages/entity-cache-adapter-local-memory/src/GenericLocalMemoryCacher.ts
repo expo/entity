@@ -1,4 +1,5 @@
 import type {
+  EntityGenericCacherFillResult,
   CacheLoadResult,
   EntityConfiguration,
   IEntityGenericCacher,
@@ -92,6 +93,7 @@ export class GenericLocalMemoryCacher<
       } else {
         cacheResults.set(key, {
           status: CacheStatus.MISS,
+          fillToken: undefined,
         });
       }
     }
@@ -101,13 +103,14 @@ export class GenericLocalMemoryCacher<
   public async cacheHitsAndMissesAsync(
     objectMap: ReadonlyMap<string, Readonly<TFields>>,
     missKeys: readonly string[],
-  ): Promise<void> {
+  ): Promise<EntityGenericCacherFillResult> {
     for (const [key, item] of objectMap) {
       this.localMemoryCache.set(key, item);
     }
     for (const key of missKeys) {
       this.localMemoryCache.set(key, DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
     }
+    return { skippedCacheKeys: [] };
   }
 
   public async invalidateManyAsync(keys: readonly string[]): Promise<void> {

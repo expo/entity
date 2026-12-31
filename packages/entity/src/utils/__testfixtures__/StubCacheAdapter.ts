@@ -1,7 +1,10 @@
 import invariant from 'invariant';
 
 import type { EntityConfiguration } from '../../EntityConfiguration.ts';
-import type { IEntityCacheAdapter } from '../../IEntityCacheAdapter.ts';
+import type {
+  EntityCacheAdapterFillResult,
+  IEntityCacheAdapter,
+} from '../../IEntityCacheAdapter.ts';
 import type { IEntityCacheAdapterProvider } from '../../IEntityCacheAdapterProvider.ts';
 import type {
   EntityLoadKeyValuePair,
@@ -34,6 +37,7 @@ export class NoCacheStubCacheAdapter<
     return values.reduce((acc: Map<TLoadValue, CacheLoadResult<TFields>>, v) => {
       acc.set(v, {
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       return acc;
     }, key.vendNewLoadValueMap<CacheLoadResult<TFields>>());
@@ -47,7 +51,9 @@ export class NoCacheStubCacheAdapter<
     _key: TLoadKey,
     _objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
     _missValues: readonly TLoadValue[],
-  ): Promise<void> {}
+  ): Promise<EntityCacheAdapterFillResult<TLoadValue>> {
+    return { skippedValues: [] };
+  }
 
   public async invalidateKeyValuePairsAsync(
     _pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
@@ -94,6 +100,7 @@ export class InMemoryFullCacheStubCacheAdapter<
       if (!this.cache.has(cacheKey)) {
         results.set(value, {
           status: CacheStatus.MISS,
+          fillToken: undefined,
         });
       } else {
         const objectForFieldValue = this.cache.get(cacheKey);
@@ -121,7 +128,7 @@ export class InMemoryFullCacheStubCacheAdapter<
     key: TLoadKey,
     objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
     missValues: readonly TLoadValue[],
-  ): Promise<void> {
+  ): Promise<EntityCacheAdapterFillResult<TLoadValue>> {
     objectMap.forEach((obj, value) => {
       const cacheKey = this.createCacheKey(key, value);
       this.cache.set(cacheKey, obj);
@@ -130,6 +137,7 @@ export class InMemoryFullCacheStubCacheAdapter<
       const cacheKey = this.createCacheKey(key, value);
       this.cache.set(cacheKey, DOES_NOT_EXIST);
     });
+    return { skippedValues: [] };
   }
 
   public async invalidateKeyValuePairsAsync(

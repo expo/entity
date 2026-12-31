@@ -4,6 +4,16 @@ import type { IEntityLoadKey, IEntityLoadValue } from './internal/EntityLoadInte
 import type { CacheLoadResult } from './internal/ReadThroughEntityCache.ts';
 
 /**
+ * What a cacher returns from cacheHitsAndMissesAsync.
+ */
+export interface EntityGenericCacherFillResult {
+  /**
+   * Cache keys that the cacher did not cache.
+   */
+  readonly skippedCacheKeys: readonly string[];
+}
+
+/**
  * A generic cacher stores and loads key-value pairs. It also supports negative caching - it stores the absence
  * of keys that don't exist in the backing datastore. It is also responsible for cache key creation.
  */
@@ -26,11 +36,15 @@ export interface IEntityGenericCacher<
    *
    * @param objectMap - map from cache key to object to cache for key
    * @param missKeys - cache keys to cache negatively
+   * @param fillTokens - map from cache key to the fillToken that its load returned with a miss, or
+   * undefined when no miss had one. A cacher that wraps another must pass this through.
+   * @returns the cache keys that it did not cache. A cacher that wraps another must pass them through.
    */
   cacheHitsAndMissesAsync(
     objectMap: ReadonlyMap<string, Readonly<TFields>>,
     missKeys: readonly string[],
-  ): Promise<void>;
+    fillTokens: ReadonlyMap<string, unknown> | undefined,
+  ): Promise<EntityGenericCacherFillResult>;
 
   /**
    * Invalidate specified keys in cache. Subsequent loads for these keys may return a cache miss.

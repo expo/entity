@@ -3,7 +3,7 @@ import { describe, expect, it } from '@jest/globals';
 import { ComposedEntityCacheAdapter } from '../ComposedEntityCacheAdapter.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
 import { UUIDField } from '../EntityFields.ts';
-import type { IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
+import type { EntityCacheAdapterFillResult, IEntityCacheAdapter } from '../IEntityCacheAdapter.ts';
 import type {
   EntityLoadKeyValuePair,
   IEntityLoadKey,
@@ -67,6 +67,7 @@ class TestLocalCacheAdapter<
       } else {
         cacheResults.set(value, {
           status: CacheStatus.MISS,
+          fillToken: undefined,
         });
       }
     }
@@ -82,7 +83,7 @@ class TestLocalCacheAdapter<
     key: TLoadKey,
     objectMap: ReadonlyMap<TLoadValue, Readonly<TFields>>,
     missValues: readonly TLoadValue[],
-  ): Promise<void> {
+  ): Promise<EntityCacheAdapterFillResult<TLoadValue>> {
     for (const [value, item] of objectMap) {
       const cacheKey = this.makeCacheKey(key, value);
       this.cache.set(cacheKey, item);
@@ -91,6 +92,7 @@ class TestLocalCacheAdapter<
       const cacheKey = this.makeCacheKey(key, value);
       this.cache.set(cacheKey, DOES_NOT_EXIST_LOCAL_MEMORY_CACHE);
     }
+    return { skippedValues: [] };
   }
 
   public async invalidateKeyValuePairsAsync(
@@ -158,10 +160,15 @@ function makeRecordingCacheAdapter(
   return {
     loadManyAsync: async (key, values) => {
       const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
-      values.forEach((value) => results.set(value, { status: CacheStatus.MISS }));
+      values.forEach((value) =>
+        results.set(value, { status: CacheStatus.MISS, fillToken: undefined }),
+      );
       return results;
     },
-    cacheHitsAndMissesAsync: record('cacheHitsAndMisses'),
+    cacheHitsAndMissesAsync: async () => {
+      await record('cacheHitsAndMisses')();
+      return { skippedValues: [] };
+    },
     invalidateKeyValuePairsAsync: record('invalidateKeyValuePairs'),
     ...overrides,
   };
@@ -199,6 +206,7 @@ describe(ComposedEntityCacheAdapter, () => {
       });
       expect(results.get(new SingleFieldValueHolder('test-id-3'))).toMatchObject({
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       expect(results.size).toBe(3);
     });
@@ -233,6 +241,7 @@ describe(ComposedEntityCacheAdapter, () => {
       });
       expect(results.get(new SingleFieldValueHolder('test-id-3'))).toMatchObject({
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       expect(results.size).toBe(3);
     });
@@ -274,6 +283,7 @@ describe(ComposedEntityCacheAdapter, () => {
       });
       expect(primaryResults.get(new SingleFieldValueHolder('test-id-3'))).toMatchObject({
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       expect(primaryResults.size).toBe(3);
 
@@ -295,6 +305,7 @@ describe(ComposedEntityCacheAdapter, () => {
       });
       expect(composedResults.get(new SingleFieldValueHolder('test-id-3'))).toMatchObject({
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       expect(composedResults.size).toBe(3);
     });
@@ -333,6 +344,7 @@ describe(ComposedEntityCacheAdapter, () => {
         idKey,
         new Map([[new SingleFieldValueHolder('test-id-1'), { id: 'test-id-1' }]]),
         [new SingleFieldValueHolder('test-id-2')],
+        undefined,
       );
 
       expect(
@@ -367,6 +379,7 @@ describe(ComposedEntityCacheAdapter, () => {
               resolveFallback = resolve;
             });
             calls.push('fallback end');
+            return { skippedValues: [] };
           },
         }),
       ]);
@@ -374,6 +387,7 @@ describe(ComposedEntityCacheAdapter, () => {
         idKey,
         new Map([[new SingleFieldValueHolder('a'), { id: 'a' }]]),
         [new SingleFieldValueHolder('b')],
+        undefined,
       );
       await new Promise((resolve) => setImmediate(resolve));
       expect(calls).toEqual(['fallback start']);
@@ -398,9 +412,196 @@ describe(ComposedEntityCacheAdapter, () => {
           idKey,
           new Map([[new SingleFieldValueHolder('a'), { id: 'a' }]]),
           [],
+          undefined,
         ),
       ).rejects.toBe(fallbackError);
       expect(calls).toEqual(['fallback cacheHitsAndMisses']);
+    });
+  });
+
+  describe('fill tokens', () => {
+    const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+    const value = new SingleFieldValueHolder<BlahFields, 'id'>('wat');
+    const upperMiss: CacheLoadResult<BlahFields> = { status: CacheStatus.MISS, fillToken: 'upper' };
+    const lowerMiss: CacheLoadResult<BlahFields> = { status: CacheStatus.MISS, fillToken: 'lower' };
+    const lowerHit: CacheLoadResult<BlahFields> = { status: CacheStatus.HIT, item: { id: 'wat' } };
+
+    // records, for each fill, the adapter and the load results that it got back
+    const makeAdapter = (
+      name: string,
+      loadResult: CacheLoadResult<BlahFields>,
+      fills: [string, readonly CacheLoadResult<BlahFields>[]][],
+    ): IEntityCacheAdapter<BlahFields, 'id'> =>
+      makeRecordingCacheAdapter(name, [], {
+        loadManyAsync: async (key, values) => {
+          const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+          values.forEach((loadValue) => results.set(loadValue, loadResult));
+          return results;
+        },
+        cacheHitsAndMissesAsync: async (_key, _objectMap, _missValues, loadResults) => {
+          fills.push([name, [...(loadResults?.values() ?? [])]]);
+          return { skippedValues: [] };
+        },
+      });
+
+    it('gives each layer its own miss result back with the fill', async () => {
+      const fills: [string, readonly CacheLoadResult<BlahFields>[]][] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeAdapter('upper', upperMiss, fills),
+        makeAdapter('lower', lowerMiss, fills),
+      ]);
+
+      const loadResults = await cacheAdapter.loadManyAsync(idKey, [value]);
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([[value, { id: 'wat' }]]),
+        [],
+        loadResults,
+      );
+
+      expect(fills).toEqual([
+        ['lower', [lowerMiss]],
+        ['upper', [upperMiss]],
+      ]);
+    });
+
+    it('gives a layer its own miss result back when filling it from a lower layer', async () => {
+      const fills: [string, readonly CacheLoadResult<BlahFields>[]][] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeAdapter('upper', upperMiss, fills),
+        makeAdapter('lower', lowerHit, fills),
+      ]);
+
+      await cacheAdapter.loadManyAsync(idKey, [value]);
+
+      expect(fills).toEqual([['upper', [upperMiss]]]);
+    });
+
+    it('does not fill higher layers with values that a lower layer skipped', async () => {
+      const fills: [string, number][] = [];
+      const other = new SingleFieldValueHolder<BlahFields, 'id'>('other');
+      const kept = new SingleFieldValueHolder<BlahFields, 'id'>('kept');
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('upper', [], {
+          cacheHitsAndMissesAsync: async (_key, objectMap, missValues) => {
+            fills.push(['upper', objectMap.size + missValues.length]);
+            return { skippedValues: [] };
+          },
+        }),
+        makeRecordingCacheAdapter('lower', [], {
+          cacheHitsAndMissesAsync: async (_key, objectMap, missValues) => {
+            fills.push(['lower', objectMap.size + missValues.length]);
+            return {
+              skippedValues: [...objectMap.keys()].filter(
+                (loadValue) => loadValue.serialize() === 'wat',
+              ),
+            };
+          },
+        }),
+      ]);
+
+      const skipped = await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([
+          [value, { id: 'wat' }],
+          [kept, { id: 'kept' }],
+        ]),
+        [other],
+        undefined,
+      );
+
+      expect(fills).toEqual([
+        ['lower', 3],
+        ['upper', 2],
+      ]);
+      expect(skipped).toEqual({ skippedValues: [value] });
+    });
+
+    it('does not back-fill higher layers with values that a lower layer skipped', async () => {
+      const fills: [string, number][] = [];
+      const loadingAs =
+        (
+          loadResult: CacheLoadResult<BlahFields>,
+        ): IEntityCacheAdapter<BlahFields, 'id'>['loadManyAsync'] =>
+        async (key, values) => {
+          const results = key.vendNewLoadValueMap<CacheLoadResult<BlahFields>>();
+          values.forEach((loadValue) => results.set(loadValue, loadResult));
+          return results;
+        };
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('top', [], {
+          loadManyAsync: loadingAs(upperMiss),
+          cacheHitsAndMissesAsync: async (_key, objectMap) => {
+            fills.push(['top', objectMap.size]);
+            return { skippedValues: [] };
+          },
+        }),
+        makeRecordingCacheAdapter('middle', [], {
+          loadManyAsync: loadingAs(lowerMiss),
+          cacheHitsAndMissesAsync: async (_key, objectMap) => {
+            fills.push(['middle', objectMap.size]);
+            return { skippedValues: [...objectMap.keys()] };
+          },
+        }),
+        makeRecordingCacheAdapter('bottom', [], { loadManyAsync: loadingAs(lowerHit) }),
+      ]);
+
+      await cacheAdapter.loadManyAsync(idKey, [value]);
+
+      expect(fills).toEqual([['middle', 1]]);
+    });
+
+    it('reads nothing as skipped from a layer that returns something else', async () => {
+      const fills: [string, number][] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeRecordingCacheAdapter('upper', [], {
+          cacheHitsAndMissesAsync: async (_key, objectMap) => {
+            fills.push(['upper', objectMap.size]);
+            return { skippedValues: [] };
+          },
+        }),
+        makeRecordingCacheAdapter('lower', [], {
+          cacheHitsAndMissesAsync: (async () => [[null, 'OK']]) as any,
+        }),
+      ]);
+
+      await expect(
+        cacheAdapter.cacheHitsAndMissesAsync(
+          idKey,
+          new Map([[value, { id: 'wat' }]]),
+          [],
+          undefined,
+        ),
+      ).resolves.toEqual({ skippedValues: [] });
+      expect(fills).toEqual([['upper', 1]]);
+    });
+
+    it('gives layers no load results when the fill has none', async () => {
+      const fills: [string, readonly CacheLoadResult<BlahFields>[]][] = [];
+      const cacheAdapter = new ComposedEntityCacheAdapter([
+        makeAdapter('upper', upperMiss, fills),
+        makeAdapter('lower', lowerMiss, fills),
+      ]);
+
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([[value, { id: 'wat' }]]),
+        [],
+        undefined,
+      );
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([[value, { id: 'wat' }]]),
+        [],
+        new Map([[value, { status: CacheStatus.MISS, fillToken: undefined }]]),
+      );
+
+      expect(fills).toEqual([
+        ['lower', []],
+        ['upper', []],
+        ['lower', []],
+        ['upper', []],
+      ]);
     });
   });
 

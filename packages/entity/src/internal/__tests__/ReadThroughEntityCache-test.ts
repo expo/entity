@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { anything, instance, mock, verify, when } from 'ts-mockito';
+import { anything, instance, mock, strictEqual, verify, when } from 'ts-mockito';
 
 import { EntityConfiguration } from '../../EntityConfiguration.ts';
 import { StringField, UUIDField } from '../../EntityFields.ts';
@@ -8,6 +8,7 @@ import {
   deepEqualEntityAware,
   isEqualWithEntityAware,
 } from '../../utils/__testfixtures__/TSMockitoExtensions.ts';
+import type { CacheLoadResult } from '../ReadThroughEntityCache.ts';
 import { CacheStatus, ReadThroughEntityCache } from '../ReadThroughEntityCache.ts';
 import {
   SingleFieldHolder,
@@ -74,6 +75,16 @@ describe(ReadThroughEntityCache, () => {
       const entityCache = new ReadThroughEntityCache(makeEntityConfiguration(true), cacheAdapter);
       const fetcher = createIdFetcher(['wat', 'who']);
 
+      const loadResults = new SingleFieldValueHolderMap<
+        BlahFields,
+        'id',
+        CacheLoadResult<BlahFields>
+      >(
+        new Map([
+          [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS, fillToken: 'wat-token' }],
+          [new SingleFieldValueHolder('who'), { status: CacheStatus.MISS, fillToken: undefined }],
+        ]),
+      );
       when(
         cacheAdapterMock.loadManyAsync(
           deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
@@ -82,14 +93,7 @@ describe(ReadThroughEntityCache, () => {
             new SingleFieldValueHolder('who'),
           ]),
         ),
-      ).thenResolve(
-        new SingleFieldValueHolderMap(
-          new Map([
-            [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS }],
-            [new SingleFieldValueHolder('who'), { status: CacheStatus.MISS }],
-          ]),
-        ),
-      );
+      ).thenResolve(loadResults);
 
       const result = await entityCache.readManyThroughAsync(
         new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
@@ -121,6 +125,7 @@ describe(ReadThroughEntityCache, () => {
             ),
           ),
           deepEqualEntityAware([] as SingleFieldValueHolder<BlahFields, 'id'>[]),
+          strictEqual(loadResults),
         ),
       ).once();
       expect(result).toEqual(
@@ -172,7 +177,9 @@ describe(ReadThroughEntityCache, () => {
           ]),
         ),
       ).once();
-      verify(cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything())).never();
+      verify(
+        cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything(), anything()),
+      ).never();
       expect(result).toEqual(
         new SingleFieldValueHolderMap(
           new Map([
@@ -198,7 +205,9 @@ describe(ReadThroughEntityCache, () => {
         ),
       ).thenResolve(
         new SingleFieldValueHolderMap(
-          new Map([[new SingleFieldValueHolder('why'), { status: CacheStatus.MISS }]]),
+          new Map([
+            [new SingleFieldValueHolder('why'), { status: CacheStatus.MISS, fillToken: undefined }],
+          ]),
         ),
       );
 
@@ -219,6 +228,7 @@ describe(ReadThroughEntityCache, () => {
           deepEqualEntityAware(new SingleFieldHolder<BlahFields, 'id', 'id'>('id')),
           deepEqualEntityAware(new SingleFieldValueHolderMap(new Map())),
           deepEqualEntityAware([new SingleFieldValueHolder('why')]),
+          undefined,
         ),
       ).once();
       expect(result).toEqual(new SingleFieldValueHolderMap(new Map()));
@@ -257,6 +267,7 @@ describe(ReadThroughEntityCache, () => {
           new SingleFieldHolder<BlahFields, 'id', 'id'>('id'),
           anything(),
           anything(),
+          anything(),
         ),
       ).never();
       expect(result).toEqual(new SingleFieldValueHolderMap(new Map()));
@@ -281,10 +292,10 @@ describe(ReadThroughEntityCache, () => {
       ).thenResolve(
         new SingleFieldValueHolderMap(
           new Map([
-            [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS }],
+            [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS, fillToken: undefined }],
             [new SingleFieldValueHolder('who'), { status: CacheStatus.NEGATIVE }],
             [new SingleFieldValueHolder('why'), { status: CacheStatus.HIT, item: { id: 'why' } }],
-            [new SingleFieldValueHolder('how'), { status: CacheStatus.MISS }],
+            [new SingleFieldValueHolder('how'), { status: CacheStatus.MISS, fillToken: undefined }],
           ]),
         ),
       );
@@ -319,6 +330,7 @@ describe(ReadThroughEntityCache, () => {
             ),
           ),
           deepEqualEntityAware([new SingleFieldValueHolder('how')]),
+          anything(),
         ),
       ).once();
       expect(
@@ -376,8 +388,8 @@ describe(ReadThroughEntityCache, () => {
       ).thenResolve(
         new SingleFieldValueHolderMap(
           new Map([
-            [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS }],
-            [new SingleFieldValueHolder('who'), { status: CacheStatus.MISS }],
+            [new SingleFieldValueHolder('wat'), { status: CacheStatus.MISS, fillToken: undefined }],
+            [new SingleFieldValueHolder('who'), { status: CacheStatus.MISS, fillToken: undefined }],
           ]),
         ),
       );
@@ -400,7 +412,9 @@ describe(ReadThroughEntityCache, () => {
           ]),
         ),
       ).once();
-      verify(cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything())).never();
+      verify(
+        cacheAdapterMock.cacheHitsAndMissesAsync(anything(), anything(), anything(), anything()),
+      ).never();
       expect(result).toEqual(new SingleFieldValueHolderMap(new Map()));
 
       expect(consoleSpy).toHaveBeenCalledWith(

@@ -4,6 +4,7 @@ import { anything, deepEqual, instance, mock, verify, when } from 'ts-mockito';
 import { GenericEntityCacheAdapter } from '../GenericEntityCacheAdapter.ts';
 import type { IEntityGenericCacher } from '../IEntityGenericCacher.ts';
 import { EntityCacheAdapterTransientError } from '../errors/EntityCacheAdapterError.ts';
+import type { CacheLoadResult } from '../internal/ReadThroughEntityCache.ts';
 import { CacheStatus } from '../internal/ReadThroughEntityCache.ts';
 import {
   SingleFieldHolder,
@@ -32,7 +33,7 @@ describe(GenericEntityCacheAdapter, () => {
         new Map([
           ['id.wat', { status: CacheStatus.HIT, item: { id: 'wat' } }],
           ['id.who', { status: CacheStatus.NEGATIVE }],
-          ['id.why', { status: CacheStatus.MISS }],
+          ['id.why', { status: CacheStatus.MISS, fillToken: undefined }],
         ]),
       );
 
@@ -55,6 +56,7 @@ describe(GenericEntityCacheAdapter, () => {
       });
       expect(results.get(new SingleFieldValueHolder('why'))).toMatchObject({
         status: CacheStatus.MISS,
+        fillToken: undefined,
       });
       expect(results.size).toBe(3);
 
@@ -98,6 +100,59 @@ describe(GenericEntityCacheAdapter, () => {
   });
 
   describe('cacheHitsAndMissesAsync', () => {
+    it('returns the load values whose cache keys the cacher skipped', async () => {
+      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      when(
+        mockGenericCacher.makeCacheKeyForStorage(deepEqualEntityAware(idKey), anything()),
+      ).thenCall((fieldHolder, fieldValueHolder) => {
+        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
+      });
+      when(
+        mockGenericCacher.cacheHitsAndMissesAsync(anything(), anything(), anything()),
+      ).thenResolve({
+        skippedCacheKeys: ['id.who'],
+      });
+      const wat = new SingleFieldValueHolder<BlahFields, 'id'>('wat');
+      const who = new SingleFieldValueHolder<BlahFields, 'id'>('who');
+
+      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
+
+      await expect(
+        cacheAdapter.cacheHitsAndMissesAsync(
+          idKey,
+          new Map([[wat, { id: 'wat' }]]),
+          [who],
+          undefined,
+        ),
+      ).resolves.toEqual({ skippedValues: [who] });
+    });
+
+    it('reads nothing as skipped from a cacher that returns something else', async () => {
+      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      when(
+        mockGenericCacher.makeCacheKeyForStorage(deepEqualEntityAware(idKey), anything()),
+      ).thenCall((fieldHolder, fieldValueHolder) => {
+        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
+      });
+      // what a cacher that returns its Redis transaction's reply would give back
+      when(
+        mockGenericCacher.cacheHitsAndMissesAsync(anything(), anything(), anything()),
+      ).thenResolve([[null, 'OK']] as any);
+
+      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
+
+      await expect(
+        cacheAdapter.cacheHitsAndMissesAsync(
+          idKey,
+          new Map(),
+          [new SingleFieldValueHolder<BlahFields, 'id'>('who')],
+          undefined,
+        ),
+      ).resolves.toEqual({ skippedValues: [] });
+    });
+
     it('caches objects and misses in one cacher call', async () => {
       const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
       const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
@@ -112,12 +167,45 @@ describe(GenericEntityCacheAdapter, () => {
         idKey,
         new Map([[new SingleFieldValueHolder('wat'), { id: 'wat' }]]),
         [new SingleFieldValueHolder('who')],
+        undefined,
       );
 
       verify(
         mockGenericCacher.cacheHitsAndMissesAsync(
           deepEqual(new Map([['id.wat', { id: 'wat' }]])),
           deepEqual(['id.who']),
+          undefined,
+        ),
+      ).once();
+    });
+
+    it('passes the fill tokens of misses by cache key', async () => {
+      const mockGenericCacher = mock<IEntityGenericCacher<BlahFields, 'id'>>();
+      const idKey = new SingleFieldHolder<BlahFields, 'id', 'id'>('id');
+      when(
+        mockGenericCacher.makeCacheKeyForStorage(deepEqualEntityAware(idKey), anything()),
+      ).thenCall((fieldHolder, fieldValueHolder) => {
+        return `${fieldHolder.fieldName}.${fieldValueHolder.fieldValue}`;
+      });
+
+      const cacheAdapter = new GenericEntityCacheAdapter(instance(mockGenericCacher));
+      const wat = new SingleFieldValueHolder<BlahFields, 'id'>('wat');
+      const who = new SingleFieldValueHolder<BlahFields, 'id'>('who');
+      await cacheAdapter.cacheHitsAndMissesAsync(
+        idKey,
+        new Map([[wat, { id: 'wat' }]]),
+        [who],
+        new Map<SingleFieldValueHolder<BlahFields, 'id'>, CacheLoadResult<BlahFields>>([
+          [wat, { status: CacheStatus.MISS, fillToken: 'wat-token' }],
+          [who, { status: CacheStatus.MISS, fillToken: undefined }],
+        ]),
+      );
+
+      verify(
+        mockGenericCacher.cacheHitsAndMissesAsync(
+          deepEqual(new Map([['id.wat', { id: 'wat' }]])),
+          deepEqual(['id.who']),
+          deepEqual(new Map([['id.wat', 'wat-token']])),
         ),
       ).once();
     });
@@ -131,7 +219,7 @@ describe(GenericEntityCacheAdapter, () => {
     ): IEntityGenericCacher<BlahFields, 'id'> {
       return {
         loadManyAsync: async () => new Map(),
-        cacheHitsAndMissesAsync: jest.fn(async () => {}),
+        cacheHitsAndMissesAsync: jest.fn(async () => ({ skippedCacheKeys: [] })),
         invalidateManyAsync: jest.fn(async () => {}),
         makeCacheKeyForStorage: (_key, value) => `id.${String(value.serialize())}`,
         makeCacheKeysForInvalidation: (_key, value) => [
