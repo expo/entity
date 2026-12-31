@@ -1376,7 +1376,6 @@ async function _verifyPolymorphicKnexCompileTimeTypes(
     KnexSelected<typeof resultLoader>,
     'id' | 'kind' | 'groupId' | 'username' | 'createdAt' | 'numericKind'
   > = true;
-  void loaded;
 
   // @ts-expect-error - base ViewerContext does not satisfy ActorViewerContext
   polymorphicKnexLoader(HumanActorEntities, baseViewer);
@@ -1516,14 +1515,13 @@ async function _verifyPolymorphicKnexCompileTimeTypes(
     // @ts-expect-error - username is excluded from inferred RobotEntity loader
     { fieldName: 'username', fieldValue: 'x' },
   ]);
-  void [
-    interfaceAuthLoader,
-    badInferredLoader,
-    badExplicitLoader,
-    missingFilterLoader,
-    singleClassParamCheck,
-  ];
   return [
+    Boolean(loaded),
+    Boolean(interfaceAuthLoader),
+    Boolean(badInferredLoader),
+    Boolean(badExplicitLoader),
+    Boolean(missingFilterLoader),
+    Boolean(singleClassParamCheck),
     polyViewerExact,
     polySubViewerExact,
     polyResultSelectedExact,
@@ -1535,4 +1533,5 @@ async function _verifyPolymorphicKnexCompileTimeTypes(
     inferredEnforcingSelectedExact,
   ];
 }
-void _verifyPolymorphicKnexCompileTimeTypes;
+
+export { _verifyPolymorphicKnexCompileTimeTypes };

@@ -1157,7 +1157,7 @@ describe(AuthorizationResultBasedEntityLoader, () => {
         'customIdField' | 'stringField'
       >,
       unionTarget: EntityClassTarget<RestrictedEntity>,
-    ): Promise<void> => {
+    ): Promise<unknown[]> => {
       const restrictedLoader = new AuthorizationResultBasedEntityLoader(
         queryContext,
         testEntityConfiguration,
@@ -1190,7 +1190,7 @@ describe(AuthorizationResultBasedEntityLoader, () => {
       // @ts-expect-error - intField is not in restricted union-target selection
       await unionTargetLoader.loadByFieldEqualingAsync('intField', 1);
       const unionError = new EntityInvalidFieldValueError(unionTarget, 'stringField', 'bad');
-      void [invalidStringLoader, unionTargetLoader, unionError];
+      return [invalidStringLoader, unionTargetLoader, unionError];
     };
 
     expect(typeof checkInference).toBe('function');

@@ -55,7 +55,6 @@ export async function createAppAsync(): Promise<Koa<ExampleState, ExampleContext
   await server.start();
   router.post(
     '/graphql',
-    // @ts-expect-error - @as-integrations/koa peers on @apollo/server ^4 (CJS types) but we use v5 (ESM types)
     koaMiddleware<GraphQLContext, ExampleState, ExampleContext>(server, {
       context: async ({ ctx }: { ctx: ExampleContext }) => ({
         viewerContext: ctx.state.viewerContext,

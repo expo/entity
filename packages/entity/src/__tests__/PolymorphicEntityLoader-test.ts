@@ -1230,7 +1230,7 @@ describe(PolymorphicEntityLoader, () => {
           PolymorphicEntityLoader.byField('kind', bad);
           PolymorphicEntityLoader.byField('kind', good);
         };
-        void checkUnionMapping;
+        expect(typeof checkUnionMapping).toBe('function');
 
         // @ts-expect-error - cannot mix entity classes with different TFields
         PolymorphicEntityLoader.byField('id', {

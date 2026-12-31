@@ -788,7 +788,7 @@ export class AuthorizationResultBasedKnexEntityLoader<
         const entityResult = await this.constructionUtils.constructAndAuthorizeEntityAsync(
           edge.node,
         );
-        if (!entityResult || !entityResult.ok) {
+        if (!entityResult?.ok) {
           return null;
         }
         return {

@@ -233,7 +233,8 @@ describe('polymorphic knex entity loader integration', () => {
 
   it('pushes string and integer discriminators into counts, LIMIT 1, SQL fragments, and forward/backward pagination', async () => {
     const vc = new ViewerContext(createKnexIntegrationTestEntityCompanionProvider(knexInstance));
-    const robotEarly = await TextUserEntity.creator(vc)
+    // Create an earlier robot row so LIMIT 1 and pagination must skip it in SQL
+    await TextUserEntity.creator(vc)
       .setField('kind', 'robot')
       .setField('groupId', 'g1')
       .setField('numericKind', 3)
@@ -251,7 +252,6 @@ describe('polymorphic knex entity loader integration', () => {
       .setField('numericKind', 2)
       .setField('createdAt', new Date('2026-01-03T00:00:00.000Z'))
       .createAsync();
-    void robotEarly;
 
     for (const def of [HumanTextActors, HumanNumericActors]) {
       const loader = polymorphicKnexLoader(def, vc);
