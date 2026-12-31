@@ -1,5 +1,6 @@
 [tools]
-node = "24.24.0"
+node = "26.15.1"
+"npm:corepack" = "0.37.0"
 
 [tasks.yarn]
 run = "yarn install --immutable"

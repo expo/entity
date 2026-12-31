@@ -1,11 +1,18 @@
-import { stripTypeScriptTypes } from 'node:module';
+import ts from 'typescript';
 
 export function process(sourceText, sourcePath) {
-  return {
-    code: stripTypeScriptTypes(sourceText, {
-      mode: 'transform',
+  const result = ts.transpileModule(sourceText, {
+    fileName: sourcePath,
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ESNext,
       sourceMap: true,
-      sourceUrl: sourcePath,
-    }),
+      inlineSources: true,
+      verbatimModuleSyntax: true,
+    },
+  });
+  return {
+    code: result.outputText,
+    map: result.sourceMapText,
   };
 }

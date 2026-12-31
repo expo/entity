@@ -38,7 +38,7 @@
   },
   "devDependencies": {
     "@expo/entity-testing-utils": "workspace:^",
-    "@isaacs/ttlcache": "2.1.5",
+    "@isaacs/ttlcache": "3.0.2",
     "@jest/globals": "30.5.2",
     "typescript": "6.0.3"
   },

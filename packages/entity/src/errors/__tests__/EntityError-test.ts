@@ -40,7 +40,7 @@ describe('EntityError subclasses', () => {
         }),
     ).toThrow('Entity class set must not be empty');
 
-    const checkNotFoundTypes = (): void => {
+    const checkNotFoundTypes = (): unknown[] => {
       // @ts-expect-error - unknown field is rejected for single-class EntityNotFoundError
       const badFieldSingle = new EntityNotFoundError({
         entityClass: SimpleTestEntity,
@@ -59,7 +59,7 @@ describe('EntityError subclasses', () => {
         fieldName: 'id',
         fieldValue: '1',
       });
-      void [badFieldSingle, badFieldPoly, badClassPoly];
+      return [badFieldSingle, badFieldPoly, badClassPoly];
     };
     expect(typeof checkNotFoundTypes).toBe('function');
   });
