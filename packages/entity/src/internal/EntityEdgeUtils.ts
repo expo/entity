@@ -2,6 +2,7 @@ import type { AnyEntityClass } from '../Entity.ts';
 import type { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
 import type { EntityConfiguration } from '../EntityConfiguration.ts';
 import type { EntityAssociationDefinition } from '../EntityFieldDefinition.ts';
+import { EntityEdgeDeletionBehavior } from '../EntityFieldDefinition.ts';
 import type { ReadonlyEntity } from '../ReadonlyEntity.ts';
 
 /**
@@ -48,6 +49,64 @@ export function getInboundEdges(
     companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition;
 
   const inboundEdges: InboundEdge[] = [];
+  for (const declared of iterateDeclaredInboundAssociations(
+    companionProvider,
+    entityConfiguration,
+  )) {
+    // Read the database fields since the entity's class might not select the lookup field
+    const fieldValue = declared.association.associatedEntityLookupByField
+      ? entity.getAllDatabaseFields()[declared.association.associatedEntityLookupByField]
+      : entity.getID();
+    if (fieldValue === null || fieldValue === undefined) {
+      continue;
+    }
+
+    inboundEdges.push({
+      ...declared,
+      fieldValue,
+    });
+  }
+  return inboundEdges;
+}
+
+/**
+ * Whether any declared inbound edge targeting `entityClass`'s configuration uses a database-managed
+ * deletion behavior (`CASCADE_DELETE_INVALIDATE_CACHE_ONLY` or `SET_NULL_INVALIDATE_CACHE_ONLY`),
+ * regardless of the entity's current in-memory lookup field values.
+ *
+ * @internal
+ */
+export function hasDeclaredDatabaseManagedInboundEdges(
+  companionProvider: EntityCompanionProvider,
+  entityClass: AnyEntityClass,
+): boolean {
+  const { entityConfiguration } =
+    companionProvider.getCompanionForEntity(entityClass).entityCompanionDefinition;
+
+  for (const { association } of iterateDeclaredInboundAssociations(
+    companionProvider,
+    entityConfiguration,
+  )) {
+    const { edgeDeletionBehavior } = association;
+    if (
+      edgeDeletionBehavior === EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY ||
+      edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function* iterateDeclaredInboundAssociations(
+  companionProvider: EntityCompanionProvider,
+  entityConfiguration: EntityConfiguration<any, any>,
+): Generator<{
+  readonly entityClass: AnyEntityClass;
+  readonly entityConfiguration: EntityConfiguration<any, any>;
+  readonly fieldName: string;
+  readonly association: EntityAssociationDefinition<any, any, any, any, any, any>;
+}> {
   for (const inboundEntityClass of entityConfiguration.inboundEdges) {
     const inboundEntityConfiguration =
       companionProvider.getCompanionForEntity(inboundEntityClass).entityCompanionDefinition
@@ -65,22 +124,12 @@ export function getInboundEdges(
         continue;
       }
 
-      // Read the database fields since the entity's class might not select the lookup field
-      const fieldValue = association.associatedEntityLookupByField
-        ? entity.getAllDatabaseFields()[association.associatedEntityLookupByField]
-        : entity.getID();
-      if (fieldValue === null || fieldValue === undefined) {
-        continue;
-      }
-
-      inboundEdges.push({
+      yield {
         entityClass: inboundEntityClass,
         entityConfiguration: inboundEntityConfiguration,
         fieldName: String(fieldName),
-        fieldValue,
         association,
-      });
+      };
     }
   }
-  return inboundEdges;
 }
