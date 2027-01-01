@@ -151,6 +151,7 @@ export class EntityConfiguration<
 
   readonly databaseAdapterFlavor: DatabaseAdapterFlavor;
   readonly cacheAdapterFlavor: CacheAdapterFlavor;
+  readonly reloadAfterCreate: boolean;
 
   constructor({
     idField,
@@ -161,6 +162,7 @@ export class EntityConfiguration<
     compositeFieldDefinitions,
     databaseAdapterFlavor,
     cacheAdapterFlavor,
+    reloadAfterCreate = false,
   }: {
     /**
      * The field used to identify this entity. Must be a unique field in the table.
@@ -203,12 +205,24 @@ export class EntityConfiguration<
      * Cache system for this entity.
      */
     cacheAdapterFlavor: CacheAdapterFlavor;
+
+    /**
+     * Whether creating an entity should reload the inserted row from the database by ID instead of
+     * using the row returned by `EntityDatabaseAdapter.insertInternalAsync`. Defaults to `false`.
+     *
+     * Set to `true` when the underlying table has `AFTER INSERT` triggers that modify or delete
+     * the inserted row, when inserting through an updatable filtered view without
+     * `WITH CASCADED CHECK OPTION`, or when the database adapter's `SELECT` path filters,
+     * transforms, or returns columns differently from `insertInternalAsync`.
+     */
+    reloadAfterCreate?: boolean;
   }) {
     this.idField = idField;
     this.tableName = tableName;
     this.cacheKeyVersion = cacheKeyVersion;
     this.databaseAdapterFlavor = databaseAdapterFlavor;
     this.cacheAdapterFlavor = cacheAdapterFlavor;
+    this.reloadAfterCreate = reloadAfterCreate;
     this.inboundEdges = inboundEdges;
 
     // external schema is a Record to typecheck that all fields have FieldDefinitions,

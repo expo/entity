@@ -91,6 +91,7 @@ export abstract class EntityQueryContextProvider {
   ): Promise<T> {
     let innerQueryContextForCleanup: EntityNestedTransactionalQueryContext | undefined;
     let committed = false;
+    outerQueryContext.beginTreeSavepoint();
     try {
       const [returnedValue, innerQueryContext] = await this.createNestedTransactionRunner<
         [T, EntityNestedTransactionalQueryContext]
@@ -103,9 +104,16 @@ export abstract class EntityQueryContextProvider {
           outerQueryContext.transactionConfig,
         );
         innerQueryContextForCleanup = innerQueryContext;
-        const result = await transactionScope(innerQueryContext);
-        await innerQueryContext.runPreCommitCallbacksAsync();
-        return [result, innerQueryContext];
+        try {
+          const result = await transactionScope(innerQueryContext);
+          await innerQueryContext.runPreCommitCallbacksAsync();
+          return [result, innerQueryContext];
+        } catch (e) {
+          // Bump before the runner executes ROLLBACK TO SAVEPOINT so any concurrent insert
+          // settling before rollback cleanup completes falls back to reloading
+          innerQueryContext.bumpTreeInvalidationGeneration();
+          throw e;
+        }
       });
       committed = true;
       // behavior of this call differs for nested transaction query contexts from regular transaction query contexts
@@ -119,7 +127,11 @@ export abstract class EntityQueryContextProvider {
           );
         }
       } finally {
-        innerQueryContextForCleanup?.runTransactionEndCallbacks();
+        try {
+          innerQueryContextForCleanup?.runTransactionEndCallbacks();
+        } finally {
+          outerQueryContext.endTreeSavepoint();
+        }
       }
     }
   }

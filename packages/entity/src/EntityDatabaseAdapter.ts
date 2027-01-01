@@ -1,7 +1,7 @@
 import invariant from 'invariant';
 
 import type { EntityConfiguration } from './EntityConfiguration.ts';
-import type { EntityQueryContext } from './EntityQueryContext.ts';
+import type { EntityQueryContext, EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import {
   EntityDatabaseAdapterEmptyInsertResultError,
   EntityDatabaseAdapterEmptyUpdateResultError,
@@ -169,37 +169,49 @@ export abstract class EntityDatabaseAdapter<
     queryContext: EntityQueryContext,
     object: Readonly<Partial<TFields>>,
   ): Promise<Readonly<TFields>> {
-    const dbObject = transformFieldsToDatabaseObject(
-      this.entityConfiguration,
-      this.fieldTransformerMap,
-      object,
-    );
-    const results = await this.insertInternalAsync(
-      queryContext.getQueryInterface(),
-      this.entityConfiguration.tableName,
-      dbObject,
-    );
-
-    // These should never happen with a properly implemented database adapter unless the underlying database has weird triggers
-    // or something.
-    // These errors are exposed to help application developers detect and diagnose such issues.
-    if (results.length > 1) {
-      throw new EntityDatabaseAdapterExcessiveInsertResultError(
-        `Excessive results from database adapter insert: ${this.entityConfiguration.tableName}`,
+    return await this.runTrackedTransactionalWriteAsync(queryContext, object, async () => {
+      const dbObject = transformFieldsToDatabaseObject(
+        this.entityConfiguration,
+        this.fieldTransformerMap,
+        object,
       );
-    } else if (results.length === 0) {
-      throw new EntityDatabaseAdapterEmptyInsertResultError(
-        `Empty results from database adapter insert: ${this.entityConfiguration.tableName}`,
+      const results = await this.insertInternalAsync(
+        queryContext.getQueryInterface(),
+        this.entityConfiguration.tableName,
+        dbObject,
       );
-    }
 
-    return transformDatabaseObjectToFields(
-      this.entityConfiguration,
-      this.fieldTransformerMap,
-      results[0]!,
-    );
+      // These should never happen with a properly implemented database adapter unless the underlying database has weird triggers
+      // or something.
+      // These errors are exposed to help application developers detect and diagnose such issues.
+      if (results.length > 1) {
+        throw new EntityDatabaseAdapterExcessiveInsertResultError(
+          `Excessive results from database adapter insert: ${this.entityConfiguration.tableName}`,
+        );
+      } else if (results.length === 0) {
+        throw new EntityDatabaseAdapterEmptyInsertResultError(
+          `Empty results from database adapter insert: ${this.entityConfiguration.tableName}`,
+        );
+      }
+
+      return transformDatabaseObjectToFields(
+        this.entityConfiguration,
+        this.fieldTransformerMap,
+        results[0]!,
+      );
+    });
   }
 
+  /**
+   * Insert a row with the database columns in `object` into `tableName`. Return the inserted row
+   * with every column of the table, including defaults and generated values, as readers will
+   * observe it, since the created entity is constructed from it without loading the row unless
+   * `EntityConfiguration.reloadAfterCreate` is `true` or an automatic fallback applies. Filtered
+   * updatable views should use `WITH CASCADED CHECK OPTION` (or set `reloadAfterCreate: true` on
+   * `EntityConfiguration`) so inserts outside the view predicate are not returned as unreadable
+   * rows. ID values must round-trip losslessly through the database driver and field codecs to
+   * address the inserted row reliably.
+   */
   protected abstract insertInternalAsync(
     queryInterface: any,
     tableName: string,
@@ -230,29 +242,31 @@ export abstract class EntityDatabaseAdapter<
       this.fieldTransformerMap,
       object,
     );
-    const { updatedRowCount, objectBefore } = await this.updateInternalAsync(
-      queryContext.getQueryInterface(),
-      this.entityConfiguration.tableName,
-      idColumn,
-      id,
-      dbObject,
-      columnsToReturn,
-    );
-
-    if (updatedRowCount > 1) {
-      // This should never happen with a properly implemented database adapter unless the underlying table has a non-unique
-      // primary key column.
-      throw new EntityDatabaseAdapterExcessiveUpdateResultError(
-        `Excessive results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
+    return await this.runTrackedTransactionalWriteAsync(queryContext, undefined, async () => {
+      const { updatedRowCount, objectBefore } = await this.updateInternalAsync(
+        queryContext.getQueryInterface(),
+        this.entityConfiguration.tableName,
+        idColumn,
+        id,
+        dbObject,
+        columnsToReturn,
       );
-    } else if (updatedRowCount === 0) {
-      // This happens when the object to update does not exist. It may have been deleted by another process.
-      throw new EntityDatabaseAdapterEmptyUpdateResultError(
-        `Empty results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
-      );
-    }
 
-    return this.transformPartialDatabaseObject(objectBefore);
+      if (updatedRowCount > 1) {
+        // This should never happen with a properly implemented database adapter unless the underlying table has a non-unique
+        // primary key column.
+        throw new EntityDatabaseAdapterExcessiveUpdateResultError(
+          `Excessive results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
+        );
+      } else if (updatedRowCount === 0) {
+        // This happens when the object to update does not exist. It may have been deleted by another process.
+        throw new EntityDatabaseAdapterEmptyUpdateResultError(
+          `Empty results from database adapter update: ${this.entityConfiguration.tableName}(id = ${id})`,
+        );
+      }
+
+      return this.transformPartialDatabaseObject(objectBefore);
+    });
   }
 
   /**
@@ -288,23 +302,25 @@ export abstract class EntityDatabaseAdapter<
     columnsToReturn: readonly string[] = [],
   ): Promise<Readonly<Partial<TFields>>> {
     const idColumn = getDatabaseFieldForEntityField(this.entityConfiguration, idField);
-    const { deletedRowCount, deletedObject } = await this.deleteInternalAsync(
-      queryContext.getQueryInterface(),
-      this.entityConfiguration.tableName,
-      idColumn,
-      id,
-      columnsToReturn,
-    );
-
-    if (deletedRowCount > 1) {
-      throw new EntityDatabaseAdapterExcessiveDeleteResultError(
-        `Excessive deletions from database adapter delete: ${this.entityConfiguration.tableName}(id = ${id})`,
+    return await this.runTrackedTransactionalWriteAsync(queryContext, undefined, async () => {
+      const { deletedRowCount, deletedObject } = await this.deleteInternalAsync(
+        queryContext.getQueryInterface(),
+        this.entityConfiguration.tableName,
+        idColumn,
+        id,
+        columnsToReturn,
       );
-    } else if (deletedRowCount === 0) {
-      return EMPTY_PARTIAL_FIELDS as Readonly<Partial<TFields>>;
-    }
 
-    return this.transformPartialDatabaseObject(deletedObject);
+      if (deletedRowCount > 1) {
+        throw new EntityDatabaseAdapterExcessiveDeleteResultError(
+          `Excessive deletions from database adapter delete: ${this.entityConfiguration.tableName}(id = ${id})`,
+        );
+      } else if (deletedRowCount === 0) {
+        return EMPTY_PARTIAL_FIELDS as Readonly<Partial<TFields>>;
+      }
+
+      return this.transformPartialDatabaseObject(deletedObject);
+    });
   }
 
   /**
@@ -322,6 +338,30 @@ export abstract class EntityDatabaseAdapter<
     columnsToReturn: readonly string[],
   ): Promise<{ deletedRowCount: number; deletedObject?: object | undefined }>;
 
+  private async runTrackedTransactionalWriteAsync<T>(
+    queryContext: EntityQueryContext,
+    pendingInsertObject: Readonly<Partial<TFields>> | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const transactionalQueryContext = getTransactionalQueryContext(queryContext);
+    const shouldTrack =
+      transactionalQueryContext !== null &&
+      !(
+        pendingInsertObject !== undefined &&
+        transactionalQueryContext.consumePendingCreateInsert(this, pendingInsertObject)
+      );
+    if (shouldTrack) {
+      transactionalQueryContext.beginTreeWrite();
+    }
+    try {
+      return await fn();
+    } finally {
+      if (shouldTrack) {
+        transactionalQueryContext.endTreeWrite();
+      }
+    }
+  }
+
   private transformPartialDatabaseObject(object?: object): Readonly<Partial<TFields>> {
     if (!object) {
       return EMPTY_PARTIAL_FIELDS as Readonly<Partial<TFields>>;
@@ -332,4 +372,12 @@ export abstract class EntityDatabaseAdapter<
       object,
     );
   }
+}
+
+function getTransactionalQueryContext(
+  queryContext: EntityQueryContext,
+): EntityTransactionalQueryContext | null {
+  // Optional chaining tolerates mocked abstract EntityQueryContext instances without a runtime
+  // isInTransaction method while matching transactional contexts across module instances
+  return queryContext.isInTransaction?.() ? queryContext : null;
 }

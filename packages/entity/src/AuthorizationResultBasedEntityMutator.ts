@@ -392,11 +392,16 @@ export abstract class AuthorizationResultBasedBaseMutator<
   protected invalidateFieldsForTransactionOrClearTree(
     queryContext: EntityTransactionalQueryContext,
     objectFieldsVersions: readonly Readonly<Partial<TFields>>[],
+    excludedObjectFieldsList?: readonly Readonly<Partial<TFields>>[],
   ): void {
     try {
       this.entityLoaderFactory
         .invalidationUtils()
-        .invalidateFieldsListForTransaction(queryContext, objectFieldsVersions);
+        .invalidateFieldsListForTransaction(
+          queryContext,
+          objectFieldsVersions,
+          excludedObjectFieldsList,
+        );
     } catch (e) {
       EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
       throw e;
@@ -443,6 +448,33 @@ export class AuthorizationResultBasedCreateMutator<
   /**
    * Commit the new entity after authorizing against creation privacy rules. Invalidates all caches for
    * queries that would return new entity.
+   *
+   * By default, the post-insert `loadByIDAsync` call uses the row returned by
+   * `EntityDatabaseAdapter.insertInternalAsync` without querying the database or populating
+   * external caches. Read privacy rules, `afterCreate`, `afterAll`, and `afterCommit` receive that
+   * snapshot, and later loads by ID in the same query context reuse it until eviction only when
+   * `TransactionalDataLoaderMode.ENABLED` is active (parent and nested contexts keep separate
+   * loaders, and `ENABLED_BATCH_ONLY` and `DISABLED` query the database).
+   *
+   * In PostgreSQL, `RETURNING *` includes column defaults and `BEFORE` trigger changes but not
+   * `AFTER` trigger changes, and an updatable filtered view without `WITH CASCADED CHECK OPTION`
+   * can return a row that readers would not select. Set `reloadAfterCreate: true` on
+   * `EntityConfiguration` for tables with `AFTER INSERT` triggers that modify or delete the
+   * inserted row, filtered views without `WITH CASCADED CHECK OPTION`, or adapters whose `SELECT`
+   * path differs from `insertInternalAsync`.
+   *
+   * Even when `reloadAfterCreate` is `false`, creates reload by ID when another Entity mutator
+   * write, direct `EntityDatabaseAdapter` write, savepoint, invalidation, or rollback overlaps the
+   * insert or load, when the ID field's `canReuseReturnedID` is `false` on either the class or
+   * table coordinator schema or the ID is not a string, safe integer, or `Buffer` (such as `Date`,
+   * unsafe numbers, or reference-keyed values that may not round-trip losslessly), or when
+   * `constructEntity` returns an ID that does not match the returned row. ID values must
+   * round-trip losslessly through database drivers and field codecs to address the inserted row
+   * reliably (disabling reuse falls back to an ID lookup and cannot recover lost precision if a
+   * lossy ID collides with another row). Raw SQL writes executed outside Entity mutators and
+   * database adapters must be serialized (along with their manual transactional invalidation) with
+   * `createAsync` in the same transaction tree.
+   *
    * @returns authorized, cached, newly-created entity result, where result error can be UnauthorizedError
    */
   async createAsync(): Promise<Result<TEntity>> {
@@ -521,25 +553,75 @@ export class AuthorizationResultBasedCreateMutator<
     // invalidation is scheduled once with a finalized snapshot after the write settles
     queryContext.assertOpenForPostCommitCallbacks();
 
-    let insertResult: Readonly<TFields> | undefined;
+    let fieldsToInvalidate: readonly Readonly<Partial<TFields>>[] = [fieldsForEntity];
+    let newEntity: TEntity;
+    const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
     try {
-      insertResult = await this.databaseAdapter.insertAsync(queryContext, fieldsForEntity);
-      // Evict the inserted row from transactional DataLoaders so previously negatively cached
-      // loads are cleared inside this transaction
-      this.entityLoaderFactory
-        .invalidationUtils()
-        .invalidateFieldsForTransaction(queryContext, insertResult);
-    } catch (e) {
-      EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
-      throw e;
-    } finally {
-      this.schedulePostCommitInvalidation(queryContext, [insertResult ?? fieldsForEntity]);
-    }
+      const { generation: generationBeforeInsert, hadOverlapAtStart } =
+        queryContext.beginTreeWrite();
+      const expectedGenerationAfterEviction = generationBeforeInsert + 1;
+      let insertResult: Readonly<TFields>;
+      let hasConcurrentActivity = hadOverlapAtStart || queryContext.hasActiveOtherSavepoint();
+      try {
+        queryContext.setPendingCreateInsert({
+          adapter: this.databaseAdapter,
+          object: fieldsForEntity,
+        });
+        let insertPromise: Promise<Readonly<TFields>>;
+        try {
+          insertPromise = this.databaseAdapter.insertAsync(queryContext, fieldsForEntity);
+        } finally {
+          queryContext.setPendingCreateInsert(undefined);
+        }
+        insertResult = await insertPromise;
+        fieldsToInvalidate = [insertResult];
+        // Evict the inserted row from transactional DataLoaders so previously negatively cached
+        // loads are cleared inside this transaction
+        invalidationUtils.invalidateFieldsForTransaction(queryContext, insertResult);
+        hasConcurrentActivity ||=
+          queryContext.getTreeInvalidationGeneration() !== expectedGenerationAfterEviction ||
+          queryContext.hasActiveOtherSavepoint();
+      } catch (e) {
+        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+        throw e;
+      } finally {
+        queryContext.endTreeWrite();
+      }
 
-    const unauthorizedEntityAfterInsert = constructionUtils.constructEntity(insertResult);
-    const newEntity = await enforceAsyncResult(
-      entityLoader.loadByIDAsync(unauthorizedEntityAfterInsert.getID()),
-    );
+      // Construct the candidate before loading so missing IDs and entity constructor checks reject
+      // first, and derive the ID from the class configuration rather than the shared table coordinator
+      const unauthorizedEntityAfterInsert = constructionUtils.constructEntity(insertResult);
+      const insertedID = unauthorizedEntityAfterInsert.getID();
+      const canUseInsertedRow =
+        !hasConcurrentActivity &&
+        !invalidationUtils.shouldReloadAfterCreate() &&
+        canPrimeReturnedIDValue(insertedID);
+      newEntity = await enforceAsyncResult(
+        invalidationUtils.runWithInsertedRowAsync(
+          queryContext,
+          insertedID,
+          canUseInsertedRow ? insertResult : undefined,
+          expectedGenerationAfterEviction,
+          () => entityLoader.loadByIDAsync(insertedID),
+        ),
+      );
+      const reloadedFields = newEntity.getAllDatabaseFields();
+      if (hasDifferentNonNullField(insertResult, reloadedFields)) {
+        fieldsToInvalidate = [insertResult, reloadedFields];
+        // Evict keys modified after INSERT (such as by an AFTER INSERT trigger when
+        // reloadAfterCreate is enabled) and clear live non-ID transactional DataLoaders
+        // (including sibling classes' composite loaders), leaving the class's reloaded ID entry
+        // intact
+        this.invalidateFieldsForTransactionOrClearTree(
+          queryContext,
+          [reloadedFields],
+          [insertResult],
+        );
+        invalidationUtils.clearNonIDTransactionalDataLoaders(queryContext, true);
+      }
+    } finally {
+      this.schedulePostCommitInvalidation(queryContext, fieldsToInvalidate);
+    }
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterCreate,
@@ -796,6 +878,7 @@ export class AuthorizationResultBasedUpdateMutator<
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
 
     let updatedEntity: TEntity;
+    queryContext.beginTreeWrite();
     try {
       let rowBeforeUpdate: Readonly<Partial<TFields>> | undefined;
       let fieldsAfterUpdate = initialFieldsAfterUpdate;
@@ -860,6 +943,7 @@ export class AuthorizationResultBasedUpdateMutator<
       EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
       throw e;
     } finally {
+      queryContext.endTreeWrite();
       this.schedulePostCommitInvalidation(queryContext, fieldsToInvalidate);
     }
 
@@ -1699,29 +1783,36 @@ export class AuthorizationResultBasedDeleteMutator<
     if (!skipDatabaseUpdate) {
       queryContext.assertOpenForPostCommitCallbacks();
       deletion.writeVersions ??= deletion.plannedFields;
+      queryContext.beginTreeWrite();
       try {
-        const rowBeforeClear = await this.databaseAdapter.updateAsync(
-          queryContext,
-          this.entityConfiguration.idField,
-          this.entity.getID(),
-          { [edge.fieldName]: null } as Partial<TFields>,
-          this.entityConfiguration.cacheableNonIDDatabaseColumns,
-        );
-        if (hasDifferentNonNullField(baseFields, rowBeforeClear)) {
-          const priorVersion: Readonly<TFields> = { ...baseFields, ...rowBeforeClear };
-          // Read deletion.writeVersions synchronously after the await so concurrent clears on the
-          // same row never overwrite each other's recorded versions
-          deletion.writeVersions = [...deletion.writeVersions, priorVersion];
-          localFieldsToEvict = [baseFields, priorVersion];
+        try {
+          const rowBeforeClear = await this.databaseAdapter.updateAsync(
+            queryContext,
+            this.entityConfiguration.idField,
+            this.entity.getID(),
+            { [edge.fieldName]: null } as Partial<TFields>,
+            this.entityConfiguration.cacheableNonIDDatabaseColumns,
+          );
+          if (hasDifferentNonNullField(baseFields, rowBeforeClear)) {
+            const priorVersion: Readonly<TFields> = { ...baseFields, ...rowBeforeClear };
+            // Read deletion.writeVersions synchronously after the await so concurrent clears on the
+            // same row never overwrite each other's recorded versions
+            deletion.writeVersions = [...deletion.writeVersions, priorVersion];
+            localFieldsToEvict = [baseFields, priorVersion];
+          }
+        } catch (e) {
+          EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+          throw e;
         }
-      } catch (e) {
-        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
-        throw e;
+        this.invalidateFieldsForTransactionOrClearTree(queryContext, localFieldsToEvict);
+        this.entityLoaderFactory
+          .invalidationUtils()
+          .clearNonIDTransactionalDataLoaders(queryContext);
+      } finally {
+        queryContext.endTreeWrite();
       }
-    }
-    this.invalidateFieldsForTransactionOrClearTree(queryContext, localFieldsToEvict);
-    if (!skipDatabaseUpdate) {
-      this.entityLoaderFactory.invalidationUtils().clearNonIDTransactionalDataLoaders(queryContext);
+    } else {
+      this.invalidateFieldsForTransactionOrClearTree(queryContext, localFieldsToEvict);
     }
   }
 
@@ -1762,34 +1853,39 @@ export class AuthorizationResultBasedDeleteMutator<
       queryContext.assertOpenForPostCommitCallbacks();
       deletion.attemptedPhysicalDelete = true;
       deletion.writeVersions ??= deletion.plannedFields;
+      queryContext.beginTreeWrite();
       try {
-        const deletedRow = await this.databaseAdapter.deleteAsync(
-          queryContext,
-          this.entityConfiguration.idField,
-          this.entity.getID(),
-          this.entityConfiguration.cacheableNonIDDatabaseColumns,
-        );
-        const originalFields = this.entity.getAllDatabaseFields();
-        if (hasDifferentNonNullField(originalFields, deletedRow)) {
-          deletion.writeVersions = [
-            ...deletion.writeVersions,
-            { ...originalFields, ...deletedRow },
-          ];
+        try {
+          const deletedRow = await this.databaseAdapter.deleteAsync(
+            queryContext,
+            this.entityConfiguration.idField,
+            this.entity.getID(),
+            this.entityConfiguration.cacheableNonIDDatabaseColumns,
+          );
+          const originalFields = this.entity.getAllDatabaseFields();
+          if (hasDifferentNonNullField(originalFields, deletedRow)) {
+            deletion.writeVersions = [
+              ...deletion.writeVersions,
+              { ...originalFields, ...deletedRow },
+            ];
+          }
+        } catch (e) {
+          EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+          throw e;
         }
-      } catch (e) {
-        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
-        throw e;
-      }
-      if (deletion.hasDatabaseManagedInboundEdges) {
-        // Clear the live transaction tree at the physical delete boundary so any rows cascaded or
-        // nullified by database foreign keys (including rows reloaded or recreated by triggers)
-        // are read fresh inside afterDelete and the enclosing transaction
-        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
-      } else {
-        this.invalidateFieldsForTransactionOrClearTree(queryContext, deletion.writeVersions);
-        this.entityLoaderFactory
-          .invalidationUtils()
-          .clearNonIDTransactionalDataLoaders(queryContext);
+        if (deletion.hasDatabaseManagedInboundEdges) {
+          // Clear the live transaction tree at the physical delete boundary so any rows cascaded or
+          // nullified by database foreign keys (including rows reloaded or recreated by triggers)
+          // are read fresh inside afterDelete and the enclosing transaction
+          EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+        } else {
+          this.invalidateFieldsForTransactionOrClearTree(queryContext, deletion.writeVersions);
+          this.entityLoaderFactory
+            .invalidationUtils()
+            .clearNonIDTransactionalDataLoaders(queryContext);
+        }
+      } finally {
+        queryContext.endTreeWrite();
       }
     } else {
       // Logical cache-only cascade: preserve intra-cascade local eviction of the planned copies;
@@ -1831,4 +1927,11 @@ export class AuthorizationResultBasedDeleteMutator<
       );
     }
   }
+}
+
+// Allowlist IDs that round-trip losslessly and compare by value in DataLoader and database
+// adapters. Fall back to reloading for Date (PostgreSQL timestamptz microseconds), unsafe numbers
+// (such as int8 parsed as JS Number or lossy floats), and other non-Buffer object/function IDs.
+function canPrimeReturnedIDValue(id: unknown): boolean {
+  return typeof id === 'string' || Number.isSafeInteger(id) || Buffer.isBuffer(id);
 }

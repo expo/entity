@@ -180,6 +180,17 @@ export abstract class EntityFieldDefinition<T, TRequireExplicitCache extends boo
   readonly cache: boolean;
   readonly association: EntityAssociationDefinition<any, any, any, any, any, any> | undefined;
 
+  /**
+   * Whether a scalar ID value returned by `EntityDatabaseAdapter.insertInternalAsync` for this
+   * field can be reused without reloading from the database. Defaults to `true` (subject to the
+   * mutator's runtime scalar allowlist of strings, safe integers, and `Buffer`s); override to
+   * `false` for field types whose database driver can decode distinct database keys into the same
+   * JavaScript value (such as JSON numbers parsed with `JSON.parse`) so creates fall back to an ID
+   * lookup instead of reusing the returned value. Disabling reuse does not recover lost precision:
+   * an ID must still round-trip losslessly to address the inserted row reliably.
+   */
+  readonly canReuseReturnedID: boolean = true;
+
   // @ts-expect-error this is to ensure that different constructor requirements produce incompatible
   // objects in the eyes of the type system
   protected readonly _cacheRawSentinel: TRequireExplicitCache;

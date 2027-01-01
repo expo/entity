@@ -132,6 +132,12 @@ enum TransactionLifecyclePhase {
   ENDED = 3,
 }
 
+type TransactionTreeState = {
+  invalidationGeneration: number;
+  activeWriteCount: number;
+  activeSavepointCount: number;
+};
+
 /**
  * Entity framework representation of a transactional query execution unit. When supplied
  * to EntityMutator and EntityLoader methods, those methods and their
@@ -148,6 +154,13 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   public readonly childQueryContexts: EntityNestedTransactionalQueryContext[] = [];
 
   private lifecyclePhase: TransactionLifecyclePhase = TransactionLifecyclePhase.ACTIVE;
+  private treeState: TransactionTreeState = {
+    invalidationGeneration: 0,
+    activeWriteCount: 0,
+    activeSavepointCount: 0,
+  };
+  private nestingDepth = 0;
+  private pendingCreateInsert: { readonly adapter: object; readonly object: object } | undefined;
   private readonly postCommitInvalidationCallbacks: PostCommitCallback[] = [];
   private readonly postCommitCallbacks: PostCommitCallback[] = [];
   private readonly preCommitCallbacks: { callback: PreCommitCallback; order: number }[] = [];
@@ -309,6 +322,119 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
   }
 
   /**
+   * Return a monotonic counter that advances whenever any transactional write, savepoint,
+   * DataLoader invalidation, or tree-wide clear runs in this transaction tree.
+   *
+   * @internal
+   */
+  public getTreeInvalidationGeneration(): number {
+    return this.treeState.invalidationGeneration;
+  }
+
+  /**
+   * Advance the transaction tree's invalidation counter so in-flight writes detect concurrent
+   * invalidations, mutations, or rollbacks before priming.
+   *
+   * @internal
+   */
+  public bumpTreeInvalidationGeneration(): void {
+    this.treeState.invalidationGeneration++;
+  }
+
+  /**
+   * Record the start of a transactional database write in this transaction tree, advancing the
+   * invalidation generation and reporting whether another write is already in flight. Pair with
+   * `endTreeWrite` in a `finally` block after transactional invalidation or tree cleanup completes.
+   *
+   * @internal
+   */
+  public beginTreeWrite(): { generation: number; hadOverlapAtStart: boolean } {
+    this.treeState.invalidationGeneration++;
+    const hadOverlapAtStart = this.treeState.activeWriteCount > 0;
+    this.treeState.activeWriteCount++;
+    return { generation: this.treeState.invalidationGeneration, hadOverlapAtStart };
+  }
+
+  /**
+   * Release a transactional database write recorded by `beginTreeWrite`.
+   *
+   * @internal
+   */
+  public endTreeWrite(): void {
+    this.treeState.activeWriteCount--;
+  }
+
+  /**
+   * Mark the next synchronous `EntityDatabaseAdapter.insertAsync` invocation on this context for
+   * `(adapter, object)` as already tracked by `AuthorizationResultBasedCreateMutator`'s
+   * `beginTreeWrite`, or pass `undefined` to clear any unconsumed marker.
+   *
+   * @internal
+   */
+  public setPendingCreateInsert(
+    pending: { readonly adapter: object; readonly object: object } | undefined,
+  ): void {
+    this.pendingCreateInsert = pending;
+  }
+
+  /**
+   * Consume the marker set by `setPendingCreateInsert` if it matches both `adapter` and `object`.
+   * Returns `true` when the insert is already tracked by the create mutator, or `false` for
+   * direct or reentrant adapter inserts (leaving any unmatched marker intact).
+   *
+   * @internal
+   */
+  public consumePendingCreateInsert(adapter: object, object: object): boolean {
+    if (
+      this.pendingCreateInsert === undefined ||
+      this.pendingCreateInsert.adapter !== adapter ||
+      this.pendingCreateInsert.object !== object
+    ) {
+      return false;
+    }
+    this.pendingCreateInsert = undefined;
+    return true;
+  }
+
+  /**
+   * Record the start of a nested savepoint in this transaction tree and advance the invalidation
+   * generation. Pair with `endTreeSavepoint` in a `finally` block after rollback cleanup completes.
+   *
+   * @internal
+   */
+  public beginTreeSavepoint(): void {
+    this.treeState.invalidationGeneration++;
+    this.treeState.activeSavepointCount++;
+  }
+
+  /**
+   * Release a nested savepoint recorded by `beginTreeSavepoint`.
+   *
+   * @internal
+   */
+  public endTreeSavepoint(): void {
+    this.treeState.activeSavepointCount--;
+  }
+
+  /**
+   * Share `parentQueryContext`'s transaction-tree state and record this context's nesting depth.
+   */
+  protected attachToParentTreeState(parentQueryContext: EntityTransactionalQueryContext): void {
+    this.treeState = parentQueryContext.treeState;
+    this.nestingDepth = parentQueryContext.nestingDepth + 1;
+  }
+
+  /**
+   * Return whether any savepoint outside this context's own ancestor chain is currently active or
+   * rolling back in the transaction tree.
+   *
+   * @internal
+   */
+  public hasActiveOtherSavepoint(): boolean {
+    return this.treeState.activeSavepointCount > this.nestingDepth;
+  }
+
+  /**
    * Clear every live transactional DataLoader map in the transaction tree containing
    * `queryContext`. Called on nested-transaction rollbacks, write or cleanup failures, and
    * database-managed cascade boundaries so surviving contexts do not retain stale reads.
@@ -322,6 +448,7 @@ export class EntityTransactionalQueryContext extends EntityQueryContext {
     while (root.isInNestedTransaction()) {
       root = root.parentQueryContext;
     }
+    root.bumpTreeInvalidationGeneration();
     const stack: EntityTransactionalQueryContext[] = [root];
     while (stack.length > 0) {
       const current = stack.pop()!;
@@ -465,6 +592,7 @@ export class EntityNestedTransactionalQueryContext extends EntityTransactionalQu
     transactionConfig: ResolvedTransactionConfig,
   ) {
     super(queryInterface, entityQueryContextProvider, transactionId, transactionConfig);
+    this.attachToParentTreeState(parentQueryContext);
     // Register on the parent so transactional invalidation traverses active nested contexts;
     // removed in runTransactionEndCallbacks when this nested transaction ends
     parentQueryContext.addChildQueryContext(this);
