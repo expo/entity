@@ -128,11 +128,25 @@ import { computeIfAbsent } from './utils/collections/maps.ts';
  * There still exists a very short moment in time between when invalidation occurs and when the transaction is committed,
  * so dirty cache writes are still possible, especially in systems reading an object frequently and writing to the same object.
  *
- * Invalidation also covers only the field values that the mutator knows. When a row changes after an entity is loaded,
- * and the entity is then used to overwrite the changed field or delete the row, loads by the overwritten or deleted value
- * can stay cached. The same is true when an updated entity cannot be reloaded (such as when the viewer can no longer read
- * it) and the transaction still commits, or when another concurrent update modifies a different field of the row between
- * this update's write and its reload so the reconstructed pre-update composite key misses the prior combination.
+ * Invalidation covers the field values that the mutator knows, including cacheable non-ID columns
+ * returned under the row lock by adapters that support `RETURNING` prior rows on update and
+ * delete. Limits remain when:
+ * - an adapter omits prior columns (so values overwritten by another writer are unknown)
+ * - a write fails reload (such as when the viewer can no longer read the row) and the transaction
+ *   commits while a database trigger or stored generated column produces a key absent from the
+ *   supplied, predicted, and returned values (even with a single writer)
+ * - a database foreign-key cascade modifies child rows missed by planning because the parent's
+ *   alternate lookup value was stale (those children also bypass child authorization and hooks)
+ *   or modifies child rows whose keys changed outside the planned cascade (PostgreSQL `DELETE
+ *   RETURNING` describes only the deleted parent row)
+ * - an unprojected (`cache: false`) field or arbitrary intermediate state was cached outside the
+ *   transaction (inside the transaction, non-ID transactional DataLoaders for entity classes
+ *   sharing the table coordinator — same database flavor, cache flavor, and table — are cleared
+ *   at each update, pre-deletion clear, and delete).
+ *
+ * Do not mutate lookup field values (such as `Date`, `Buffer`, arrays, or objects) in place after
+ * loading an entity or passing them to a mutator, because caches and DataLoaders key on those
+ * values.
  *
  * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
  * solutions will be case-specific. Some fun reads on the topic:
@@ -770,23 +784,52 @@ export class AuthorizationResultBasedUpdateMutator<
     // Omit `undefined` assignments from invalidation predictions to match Knex, which leaves those
     // columns unchanged
     const assignedFields = omitUndefinedFields(updatedFields);
-    const fieldsAfterUpdate: Readonly<TFields> = { ...originalFields, ...assignedFields };
-    let fieldsToInvalidate: readonly Readonly<TFields>[] = [originalFields, fieldsAfterUpdate];
+    const initialFieldsAfterUpdate: Readonly<TFields> = { ...originalFields, ...assignedFields };
+    let fieldsToInvalidate: readonly Readonly<TFields>[] = [
+      originalFields,
+      initialFieldsAfterUpdate,
+    ];
     const invalidationUtils = this.entityLoaderFactory.invalidationUtils();
 
     let updatedEntity: TEntity;
     try {
+      let rowBeforeUpdate: Readonly<Partial<TFields>> | undefined;
+      let fieldsAfterUpdate = initialFieldsAfterUpdate;
       // skip the database update when specified
       if (!skipDatabaseUpdate) {
-        await this.databaseAdapter.updateAsync(
+        rowBeforeUpdate = await this.databaseAdapter.updateAsync(
           queryContext,
           this.entityConfiguration.idField,
           entityAboutToBeUpdated.getID(),
           updatedFields,
+          this.entityConfiguration.cacheableNonIDDatabaseColumns,
         );
+        // When another writer changed the row after originalEntity was loaded, also invalidate the
+        // locked prior row and the corrected post-update prediction while keeping the initial
+        // prediction (which can still match when PostgreSQL recomputes a stored generated column
+        // back to its original value and reload fails)
+        if (hasDifferentNonNullField(originalFields, rowBeforeUpdate)) {
+          const fieldsBeforeUpdate: Readonly<TFields> = {
+            ...originalFields,
+            ...rowBeforeUpdate,
+          };
+          fieldsAfterUpdate = { ...fieldsBeforeUpdate, ...assignedFields };
+          fieldsToInvalidate = [
+            originalFields,
+            initialFieldsAfterUpdate,
+            fieldsBeforeUpdate,
+            fieldsAfterUpdate,
+          ];
+        }
       }
 
       invalidationUtils.invalidateFieldsListForTransaction(queryContext, fieldsToInvalidate);
+      if (!skipDatabaseUpdate) {
+        // Clear live non-ID transactional DataLoaders for this table so unprojected (`cache: false`)
+        // columns and arbitrary intermediate composite keys cannot stay memoized in the transaction
+        // while keeping the ID loader (including the upcoming reload and other rows' IDs) intact
+        invalidationUtils.clearNonIDTransactionalDataLoaders(queryContext);
+      }
 
       updatedEntity = await enforceAsyncResult(
         entityLoader.loadByIDAsync(entityAboutToBeUpdated.getID()),
@@ -795,6 +838,7 @@ export class AuthorizationResultBasedUpdateMutator<
       const reloadedFields = updatedEntity.getAllDatabaseFields();
       const additionalFieldsList = this.getAdditionalReloadedFieldsToInvalidate(
         originalFields,
+        rowBeforeUpdate,
         assignedFields,
         fieldsAfterUpdate,
         reloadedFields,
@@ -856,53 +900,92 @@ export class AuthorizationResultBasedUpdateMutator<
 
   private getAdditionalReloadedFieldsToInvalidate(
     originalFields: Readonly<TFields>,
-    updatedFields: Readonly<Partial<TFields>>,
-    fieldsForEntity: Readonly<TFields>,
+    rowBeforeUpdate: Readonly<Partial<TFields>> | undefined,
+    assignedFields: Readonly<Partial<TFields>>,
+    fieldsAfterUpdate: Readonly<TFields>,
     reloadedFields: Readonly<TFields>,
   ): readonly Readonly<TFields>[] {
-    let hasNewReloadedField = false;
-    let changedUnupdatedFields: Set<keyof TFields> | undefined;
-    for (const fieldName of Object.keys(reloadedFields) as (keyof TFields)[]) {
-      const value = reloadedFields[fieldName];
-      if (
-        value !== undefined &&
-        value !== null &&
-        !EntityInvalidationUtils.areFieldValuesEqual(fieldsForEntity[fieldName], value)
-      ) {
-        hasNewReloadedField = true;
-        if (!Object.hasOwn(updatedFields, fieldName)) {
-          changedUnupdatedFields ??= new Set();
-          changedUnupdatedFields.add(fieldName);
-        }
-      }
-    }
-    if (!hasNewReloadedField) {
+    const hasNewReloadedField = hasDifferentNonNullField(fieldsAfterUpdate, reloadedFields);
+    const compositeFieldHolders =
+      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+
+    const hasMixedCompositeChange = (
+      baseline: Readonly<TFields>,
+      candidate: Readonly<Partial<TFields>>,
+    ): boolean =>
+      compositeFieldHolders.some(
+        ({ compositeField }) =>
+          compositeField.some((fieldName) => Object.hasOwn(assignedFields, fieldName)) &&
+          compositeField.some((fieldName) => {
+            if (Object.hasOwn(assignedFields, fieldName)) {
+              return false;
+            }
+            const value = candidate[fieldName];
+            return (
+              value !== undefined &&
+              value !== null &&
+              !EntityInvalidationUtils.areFieldValuesEqual(baseline[fieldName], value)
+            );
+          }),
+      );
+
+    const hasReturnedAssignedChange =
+      rowBeforeUpdate !== undefined &&
+      Object.keys(assignedFields).some(
+        (fieldName) =>
+          Object.hasOwn(rowBeforeUpdate, fieldName) &&
+          !EntityInvalidationUtils.areFieldValuesEqual(
+            originalFields[fieldName],
+            rowBeforeUpdate[fieldName],
+          ),
+      );
+    const needsReturnedPriorEstimate =
+      hasNewReloadedField && hasMixedCompositeChange(fieldsAfterUpdate, reloadedFields);
+    const needsOriginalPriorFromReload =
+      (needsReturnedPriorEstimate || hasReturnedAssignedChange) &&
+      hasMixedCompositeChange(originalFields, reloadedFields);
+    const needsOriginalPriorFromReturned =
+      hasReturnedAssignedChange &&
+      rowBeforeUpdate !== undefined &&
+      hasMixedCompositeChange(originalFields, rowBeforeUpdate) &&
+      hasMixedCompositeChange(reloadedFields, rowBeforeUpdate);
+
+    if (!hasNewReloadedField && !needsOriginalPriorFromReload && !needsOriginalPriorFromReturned) {
       return [];
     }
 
-    // fieldsBeforeUpdate can only add a key when a composite field mixes an updated field with a
-    // concurrently changed unupdated field; every single-field value is already in originalFields
-    // or reloadedFields
-    const needsFieldsBeforeUpdate =
-      changedUnupdatedFields !== undefined &&
-      this.entityConfiguration.compositeFieldInfo
-        .getAllCompositeFieldHolders()
-        .some(
-          ({ compositeField }) =>
-            compositeField.some((fieldName) => Object.hasOwn(updatedFields, fieldName)) &&
-            compositeField.some((fieldName) => changedUnupdatedFields.has(fieldName)),
-        );
-    if (!needsFieldsBeforeUpdate) {
-      return [reloadedFields];
+    const additionalFields: Readonly<TFields>[] = [];
+    if (needsOriginalPriorFromReturned && rowBeforeUpdate) {
+      // Recover an earlier intermediate composite for request-loader and shared-cache invalidation
+      // before a second writer changed an assigned field, even if a generated column reset the
+      // unupdated member back to its original value on reload
+      additionalFields.push({
+        ...originalFields,
+        ...rowBeforeUpdate,
+        ...pick(originalFields, Object.keys(assignedFields)),
+      });
     }
-
-    // Estimate the prior row by restoring original values for the fields this update sets, since
-    // the values overwritten by this update are not known
-    const fieldsBeforeUpdate = {
-      ...reloadedFields,
-      ...pick(originalFields, Object.keys(updatedFields)),
-    };
-    return [fieldsBeforeUpdate, reloadedFields];
+    if (needsOriginalPriorFromReload) {
+      // Preserve the composite estimate combining original assigned fields with reloaded unupdated
+      // fields for request-loader and shared-cache invalidation (transactional non-ID loaders are
+      // already cleared on write), plus the returned prior row if it differs
+      const originalPriorEstimate: Readonly<TFields> = {
+        ...reloadedFields,
+        ...pick(originalFields, Object.keys(assignedFields)),
+      };
+      additionalFields.push(originalPriorEstimate);
+      if (
+        needsReturnedPriorEstimate &&
+        rowBeforeUpdate &&
+        hasDifferentNonNullField(originalPriorEstimate, rowBeforeUpdate)
+      ) {
+        additionalFields.push({ ...originalPriorEstimate, ...rowBeforeUpdate });
+      }
+    }
+    if (hasNewReloadedField) {
+      additionalFields.push(reloadedFields);
+    }
+    return additionalFields;
   }
 
   private ensureStableIDField(updatedFields: Partial<TFields>): void {
@@ -931,6 +1014,23 @@ function omitUndefinedFields<TFields extends Record<string, any>>(
     }
   }
   return copied ?? fields;
+}
+
+function hasDifferentNonNullField<TFields extends Record<string, any>>(
+  baseline: Readonly<TFields>,
+  candidate: Readonly<Partial<TFields>>,
+): boolean {
+  for (const fieldName of Object.keys(candidate) as (keyof TFields)[]) {
+    const value = candidate[fieldName];
+    if (
+      value !== undefined &&
+      value !== null &&
+      !EntityInvalidationUtils.areFieldValuesEqual(baseline[fieldName], value)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1590,24 +1690,35 @@ export class AuthorizationResultBasedDeleteMutator<
     { edge, referencingEntity }: InboundReference,
     skipDatabaseUpdate: boolean,
   ): Promise<void> {
+    const baseFields = referencingEntity.getAllDatabaseFields() as Readonly<TFields>;
+    let localFieldsToEvict: readonly Readonly<TFields>[] = [baseFields];
     if (!skipDatabaseUpdate) {
       queryContext.assertOpenForPostCommitCallbacks();
       deletion.writeVersions ??= deletion.plannedFields;
       try {
-        await this.databaseAdapter.updateAsync(
+        const rowBeforeClear = await this.databaseAdapter.updateAsync(
           queryContext,
           this.entityConfiguration.idField,
           this.entity.getID(),
           { [edge.fieldName]: null } as Partial<TFields>,
+          this.entityConfiguration.cacheableNonIDDatabaseColumns,
         );
+        if (hasDifferentNonNullField(baseFields, rowBeforeClear)) {
+          const priorVersion: Readonly<TFields> = { ...baseFields, ...rowBeforeClear };
+          // Read deletion.writeVersions synchronously after the await so concurrent clears on the
+          // same row never overwrite each other's recorded versions
+          deletion.writeVersions = [...deletion.writeVersions, priorVersion];
+          localFieldsToEvict = [baseFields, priorVersion];
+        }
       } catch (e) {
         EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
         throw e;
       }
     }
-    this.invalidateFieldsForTransactionOrClearTree(queryContext, [
-      referencingEntity.getAllDatabaseFields(),
-    ]);
+    this.invalidateFieldsForTransactionOrClearTree(queryContext, localFieldsToEvict);
+    if (!skipDatabaseUpdate) {
+      this.entityLoaderFactory.invalidationUtils().clearNonIDTransactionalDataLoaders(queryContext);
+    }
   }
 
   // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
@@ -1648,11 +1759,19 @@ export class AuthorizationResultBasedDeleteMutator<
       deletion.attemptedPhysicalDelete = true;
       deletion.writeVersions ??= deletion.plannedFields;
       try {
-        await this.databaseAdapter.deleteAsync(
+        const deletedRow = await this.databaseAdapter.deleteAsync(
           queryContext,
           this.entityConfiguration.idField,
           this.entity.getID(),
+          this.entityConfiguration.cacheableNonIDDatabaseColumns,
         );
+        const originalFields = this.entity.getAllDatabaseFields();
+        if (hasDifferentNonNullField(originalFields, deletedRow)) {
+          deletion.writeVersions = [
+            ...deletion.writeVersions,
+            { ...originalFields, ...deletedRow },
+          ];
+        }
       } catch (e) {
         EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
         throw e;
@@ -1664,6 +1783,9 @@ export class AuthorizationResultBasedDeleteMutator<
         EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
       } else {
         this.invalidateFieldsForTransactionOrClearTree(queryContext, deletion.writeVersions);
+        this.entityLoaderFactory
+          .invalidationUtils()
+          .clearNonIDTransactionalDataLoaders(queryContext);
       }
     } else {
       // Logical cache-only cascade: preserve intra-cascade local eviction of the planned copies;

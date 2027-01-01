@@ -2,17 +2,26 @@ import { describe, expect, jest, test } from '@jest/globals';
 
 import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
+import { EntityCompanionProvider } from '../EntityCompanionProvider.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
-import { UUIDField } from '../EntityFields.ts';
+import { EntityEdgeDeletionBehavior } from '../EntityFieldDefinition.ts';
+import { StringField, UUIDField } from '../EntityFields.ts';
 import { EntityInvalidationUtils } from '../EntityInvalidationUtils.ts';
 import type { EntityTriggerMutationInfo } from '../EntityMutationInfo.ts';
 import { EntityMutationType } from '../EntityMutationInfo.ts';
-import { EntityNonTransactionalMutationTrigger } from '../EntityMutationTriggerConfiguration.ts';
+import {
+  EntityMutationTrigger,
+  EntityNonTransactionalMutationTrigger,
+} from '../EntityMutationTriggerConfiguration.ts';
 import { EntityMutatorFactory } from '../EntityMutatorFactory.ts';
 import { EntityPrivacyPolicy } from '../EntityPrivacyPolicy.ts';
-import type { EntityQueryContext } from '../EntityQueryContext.ts';
+import type { EntityQueryContext, EntityTransactionalQueryContext } from '../EntityQueryContext.ts';
 import { ViewerContext } from '../ViewerContext.ts';
+import { NoOpEntityMetricsAdapter } from '../metrics/NoOpEntityMetricsAdapter.ts';
 import { AlwaysAllowPrivacyPolicyRule } from '../rules/AlwaysAllowPrivacyPolicyRule.ts';
+import { InMemoryFullCacheStubCacheAdapterProvider } from '../utils/__testfixtures__/StubCacheAdapter.ts';
+import { StubDatabaseAdapterProvider } from '../utils/__testfixtures__/StubDatabaseAdapterProvider.ts';
+import { StubQueryContextProvider } from '../utils/__testfixtures__/StubQueryContextProvider.ts';
 import { TestEntity } from '../utils/__testfixtures__/TestEntity.ts';
 import { createUnitTestEntityCompanionProvider } from '../utils/__testfixtures__/createUnitTestEntityCompanionProvider.ts';
 
@@ -205,12 +214,9 @@ describe(EntityMutatorFactory, () => {
         expect(invalidateCommitSpy).toHaveBeenCalledTimes(1);
         expect(invalidateCommitSpy.mock.calls[0]).toHaveLength(2);
 
-        // Concurrent change on fields that do not pair with the updated field in any composite key:
-        // invalidates the reloaded row without constructing fieldsBeforeUpdate
-        await TestEntity.updater(updatedEntity)
-          .setField('dateField', new Date(2000))
-          .setField('nullableField', 'nullable-2')
-          .updateAsync();
+        // Concurrent change on an uncached field that does not pair with the updated field in any
+        // composite key: invalidates the reloaded row without constructing fieldsBeforeUpdate
+        await TestEntity.updater(updatedEntity).setField('dateField', new Date(2000)).updateAsync();
         invalidateTxSpy.mockClear();
         invalidateCommitSpy.mockClear();
         await TestEntity.updater(updatedEntity).setField('intField', 2).updateAsync();
@@ -266,8 +272,17 @@ describe(EntityMutatorFactory, () => {
       )?.getField('stringField'),
     ).toBe('string-1');
 
-    const dataManager =
-      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator.dataManager;
+    // Omit returned prior columns so reload discovers the concurrently changed index and runs the
+    // second (post-reload) immediate transactional cleanup call
+    const { databaseAdapter, dataManager } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+    jest
+      .spyOn(databaseAdapter, 'updateAsync')
+      .mockImplementationOnce(async (qc, idField, id, obj) => {
+        await origUpdate(qc, idField, id, obj, []);
+        return {};
+      });
     const cleanupError = new Error('transactional cleanup failed');
     const originalClear = dataManager.invalidateKeyValuePairsForTransaction.bind(dataManager);
     let callCount = 0;
@@ -902,5 +917,857 @@ describe(EntityMutatorFactory, () => {
         'delete-cleanup-key',
       ),
     ).toBeNull();
+  });
+
+  describe('RETURNING prior column invalidation', () => {
+    const createDeferred = (): { promise: Promise<void>; resolve: () => void } => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const loadCompositeAsync = (
+      viewerContext: ViewerContext,
+      stringField: string,
+      testIndexedField: string,
+      queryContext?: EntityQueryContext,
+    ): Promise<TestEntity | null> =>
+      TestEntity.loader(viewerContext, queryContext).loadByCompositeFieldEqualingAsync(
+        ['stringField', 'testIndexedField'],
+        { stringField, testIndexedField },
+      );
+
+    test('invalidates concurrently written keys on stale update and delete, including two-writer intermediate composites and generated-column resets', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+
+      // Stale update and stale delete evict concurrently written single and composite keys
+      const stale = await TestEntity.creator(viewerContext)
+        .setField('stringField', 's1')
+        .setField('testIndexedField', 'i1')
+        .createAsync();
+      await TestEntity.updater(stale).setField('testIndexedField', 'i2').updateAsync();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'i2'),
+      ).not.toBeNull();
+      await TestEntity.updater(stale).setField('testIndexedField', 'i3').updateAsync();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'i2'),
+      ).toBeNull();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'i3'),
+      ).not.toBeNull();
+      await TestEntity.deleter(stale).deleteAsync();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'i3'),
+      ).toBeNull();
+
+      // Both orders of two intervening writers ((a1,k1)->(a1,k2)->(a2,k2) and
+      // (a1,k1)->(a2,k1)->(a2,k2)), plus generated-column reset and uncached (`cache: false`)
+      // single-field staleness on update and delete
+      for (const { tag, changeStringFirst, resetIndexToOriginal } of [
+        { tag: 'idx-first', changeStringFirst: false, resetIndexToOriginal: false },
+        { tag: 'gen-reset', changeStringFirst: false, resetIndexToOriginal: true },
+        { tag: 'str-first', changeStringFirst: true, resetIndexToOriginal: false },
+      ]) {
+        const a1 = `${tag}-a1`;
+        const a2 = `${tag}-a2`;
+        const a3 = `${tag}-a3`;
+        const k1 = `${tag}-k1`;
+        const k2 = `${tag}-k2`;
+        const entity = await TestEntity.creator(viewerContext)
+          .setField('stringField', a1)
+          .setField('testIndexedField', k1)
+          .setField('intField', 1)
+          .createAsync();
+        const unrelated = await TestEntity.creator(viewerContext)
+          .setField('stringField', `${tag}-other`)
+          .setField('testIndexedField', `${tag}-other-k`)
+          .setField('intField', 99)
+          .createAsync();
+        if (changeStringFirst) {
+          await TestEntity.updater(entity).setField('stringField', a2).updateAsync();
+        } else {
+          await TestEntity.updater(entity).setField('testIndexedField', k2).updateAsync();
+        }
+        const { databaseAdapter } =
+          companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+        const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+
+        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            const txLoader = TestEntity.loader(viewerContext, queryContext);
+            // Warm unrelated row by ID to verify non-ID clearing leaves ID DataLoaders intact
+            expect((await txLoader.loadByIDAsync(unrelated.getID())).getID()).toBe(
+              unrelated.getID(),
+            );
+            const intermediateS = changeStringFirst ? a2 : a1;
+            const intermediateK = changeStringFirst ? k1 : k2;
+            expect(
+              await loadCompositeAsync(viewerContext, intermediateS, intermediateK, queryContext),
+            ).not.toBeNull();
+            if (resetIndexToOriginal) {
+              // Prime (a1, k2) in the non-transactional request loader and shared cache, then
+              // apply the intervening (a1, k2)->(a2, k2) change directly via the adapter so
+              // (a1, k2) stays cached until our stale update evicts its pre-update estimate
+              expect(
+                await loadCompositeAsync(viewerContext, intermediateS, intermediateK),
+              ).not.toBeNull();
+              await origUpdate(
+                queryContext,
+                'customIdField',
+                entity.getID(),
+                { stringField: a2 },
+                [],
+              );
+            } else if (changeStringFirst) {
+              await TestEntity.updater(entity).setField('testIndexedField', k2).updateAsync();
+            } else {
+              await TestEntity.updater(entity).setField('stringField', a2).updateAsync();
+            }
+            expect(await loadCompositeAsync(viewerContext, a2, k2, queryContext)).not.toBeNull();
+
+            if (resetIndexToOriginal) {
+              jest
+                .spyOn(databaseAdapter, 'updateAsync')
+                .mockImplementationOnce((qc, idField, id, obj, cols) =>
+                  origUpdate(qc, idField, id, { ...obj, testIndexedField: k1 }, cols),
+                );
+            }
+            await TestEntity.updater(entity, queryContext)
+              .setField('stringField', a3)
+              .updateAsync();
+
+            expect(
+              await loadCompositeAsync(viewerContext, intermediateS, intermediateK, queryContext),
+            ).toBeNull();
+            expect(await loadCompositeAsync(viewerContext, a2, k2, queryContext)).toBeNull();
+            expect(
+              await loadCompositeAsync(
+                viewerContext,
+                a3,
+                resetIndexToOriginal ? k1 : k2,
+                queryContext,
+              ),
+            ).not.toBeNull();
+
+            // Unrelated row's ID loader and the reloaded row's ID loader both stayed warm
+            const fetchSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+            expect((await txLoader.loadByIDAsync(unrelated.getID())).getID()).toBe(
+              unrelated.getID(),
+            );
+            expect((await txLoader.loadByIDAsync(entity.getID())).getField('stringField')).toBe(a3);
+            expect(fetchSpy).not.toHaveBeenCalled();
+            fetchSpy.mockRestore();
+          },
+        );
+        expect(await loadCompositeAsync(viewerContext, a2, k2)).toBeNull();
+        if (resetIndexToOriginal) {
+          expect(await loadCompositeAsync(viewerContext, a1, k2)).toBeNull();
+        }
+      }
+
+      // Uncached (`cache: false`) field overwritten by another writer and primed in the transaction
+      // is evicted from transactional DataLoaders on both stale update and stale delete
+      const uncachedStale = await TestEntity.creator(viewerContext)
+        .setField('stringField', 'uc')
+        .setField('intField', 10)
+        .createAsync();
+      await TestEntity.updater(uncachedStale).setField('intField', 20).updateAsync();
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const txLoader = TestEntity.loader(viewerContext, queryContext);
+          expect(await txLoader.loadManyByFieldEqualingAsync('intField', 20)).toHaveLength(1);
+          await TestEntity.updater(uncachedStale, queryContext)
+            .setField('intField', 30)
+            .updateAsync();
+          expect(await txLoader.loadManyByFieldEqualingAsync('intField', 20)).toEqual([]);
+          expect(await txLoader.loadManyByFieldEqualingAsync('intField', 30)).toHaveLength(1);
+        },
+      );
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const txLoader = TestEntity.loader(viewerContext, queryContext);
+          expect(await txLoader.loadManyByFieldEqualingAsync('intField', 30)).toHaveLength(1);
+          await TestEntity.deleter(uncachedStale, queryContext).deleteAsync();
+          expect(await txLoader.loadManyByFieldEqualingAsync('intField', 30)).toEqual([]);
+        },
+      );
+    });
+
+    test.each([
+      {
+        label: 'changed column',
+        patch: { stringField: 's2' },
+        concurrentIndex: 'i2',
+        expectedComposite: ['s2', 'i2'],
+        resetToOriginal: false,
+      },
+      {
+        label: 'undefined assignment preserves locked column',
+        patch: { stringField: 's2', testIndexedField: undefined as unknown as string },
+        concurrentIndex: 'i2',
+        expectedComposite: ['s2', 'i2'],
+        resetToOriginal: false,
+      },
+      {
+        label: 'stored generated column resets to original value',
+        patch: { stringField: 's2' },
+        concurrentIndex: 'i2',
+        expectedComposite: ['s2', 'i1'],
+        resetToOriginal: true,
+      },
+    ] as const)(
+      'invalidates committed keys on failed reload ($label)',
+      async ({ patch, concurrentIndex, expectedComposite, resetToOriginal }) => {
+        const companionProvider = createUnitTestEntityCompanionProvider();
+        const viewerContext = new ViewerContext(companionProvider);
+        const { databaseAdapter } =
+          companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+        const { privacyPolicy } = companionProvider.getCompanionForEntity(TestEntity);
+
+        const stale = await TestEntity.creator(viewerContext)
+          .setField('stringField', 's1')
+          .setField('testIndexedField', 'i1')
+          .createAsync();
+        await TestEntity.updater(stale).setField('testIndexedField', concurrentIndex).updateAsync();
+        expect(await loadCompositeAsync(viewerContext, 's1', concurrentIndex)).not.toBeNull();
+        expect(
+          await loadCompositeAsync(viewerContext, expectedComposite[0], expectedComposite[1]),
+        ).toBeNull();
+
+        const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+        jest
+          .spyOn(databaseAdapter, 'updateAsync')
+          .mockImplementationOnce((qc, idField, id, obj, cols) => {
+            const clean = Object.fromEntries(
+              Object.entries(obj).filter(([, value]) => value !== undefined),
+            );
+            return origUpdate(
+              qc,
+              idField,
+              id,
+              resetToOriginal ? { ...clean, testIndexedField: 'i1' } : clean,
+              cols,
+            );
+          });
+        const reloadError = new Error('reload denied');
+        jest.spyOn(privacyPolicy, 'authorizeReadAsync').mockRejectedValueOnce(reloadError);
+
+        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            expect(
+              await loadCompositeAsync(
+                viewerContext,
+                expectedComposite[0],
+                expectedComposite[1],
+                queryContext,
+              ),
+            ).toBeNull();
+            const updater = TestEntity.updater(stale, queryContext);
+            for (const [key, value] of Object.entries(patch)) {
+              updater.setField(key as keyof typeof patch, value);
+            }
+            await expect(updater.updateAsync()).rejects.toBe(reloadError);
+            expect(
+              await loadCompositeAsync(
+                viewerContext,
+                expectedComposite[0],
+                expectedComposite[1],
+                queryContext,
+              ),
+            ).not.toBeNull();
+          },
+        );
+        expect(await loadCompositeAsync(viewerContext, 's1', concurrentIndex)).toBeNull();
+        expect(
+          await loadCompositeAsync(viewerContext, expectedComposite[0], expectedComposite[1]),
+        ).not.toBeNull();
+      },
+    );
+
+    test('reconstructs uncached composites from returned + reloaded values and falls back when adapter omits prior rows', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+      const stale = await TestEntity.creator(viewerContext)
+        .setField('stringField', 'u1')
+        .setField('intField', 1)
+        .setField('testIndexedField', 'idx1')
+        .createAsync();
+      await TestEntity.updater(stale)
+        .setField('stringField', 'u2')
+        .setField('intField', 2)
+        .updateAsync();
+
+      // Warm the same uncached composite in the request-scoped loader as well so post-commit
+      // eviction isolates reload reconstruction from the transactional non-ID clear
+      const loadUncachedFromRequestAsync = (): Promise<TestEntity | null> =>
+        TestEntity.loader(viewerContext).loadByCompositeFieldEqualingAsync(
+          ['stringField', 'intField'],
+          { stringField: 'u2', intField: 2 },
+        );
+      expect(await loadUncachedFromRequestAsync()).not.toBeNull();
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const loadUncachedAsync = (): Promise<TestEntity | null> =>
+            TestEntity.loader(viewerContext, queryContext).loadByCompositeFieldEqualingAsync(
+              ['stringField', 'intField'],
+              { stringField: 'u2', intField: 2 },
+            );
+          expect(await loadUncachedAsync()).not.toBeNull();
+          await TestEntity.updater(stale, queryContext).setField('stringField', 'u3').updateAsync();
+          expect(await loadUncachedAsync()).toBeNull();
+        },
+      );
+      expect(await loadUncachedFromRequestAsync()).toBeNull();
+
+      // Adapter omitting prior columns ({}) still reconstructs original composite from reload
+      const { databaseAdapter } =
+        companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+      const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+      const staleFallback = await TestEntity.creator(viewerContext)
+        .setField('stringField', 'f1')
+        .setField('testIndexedField', 'fi1')
+        .createAsync();
+      await TestEntity.updater(staleFallback).setField('testIndexedField', 'fi2').updateAsync();
+      expect(await loadCompositeAsync(viewerContext, 'f1', 'fi2')).not.toBeNull();
+      jest
+        .spyOn(databaseAdapter, 'updateAsync')
+        .mockImplementationOnce(async (qc, idField, id, obj) => {
+          await origUpdate(qc, idField, id, obj, []);
+          return {};
+        });
+      await TestEntity.updater(staleFallback).setField('stringField', 'f2').updateAsync();
+      expect(await loadCompositeAsync(viewerContext, 'f1', 'fi2')).toBeNull();
+      expect(await loadCompositeAsync(viewerContext, 'f2', 'fi2')).not.toBeNull();
+    });
+
+    test('clears transaction tree and schedules post-commit invalidation when decoding or inspecting returned rows throws on update and delete', async () => {
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+      const { databaseAdapter } =
+        companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+      const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+      const origDelete = databaseAdapter.deleteAsync.bind(databaseAdapter);
+
+      const entity = await TestEntity.creator(viewerContext)
+        .setField('stringField', 'd1')
+        .setField('testIndexedField', 'di1')
+        .createAsync();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di1'),
+      ).not.toBeNull();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di2'),
+      ).toBeNull();
+
+      // Returning an object whose getter throws during inspection triggers catch cleanup
+      const inspectError = new Error('returned row inspection failed');
+      const throwingRow = Object.defineProperty({}, 'testIndexedField', {
+        enumerable: true,
+        get: () => {
+          throw inspectError;
+        },
+      });
+      jest
+        .spyOn(databaseAdapter, 'updateAsync')
+        .mockImplementationOnce(async (qc, idField, id, obj, cols) => {
+          await origUpdate(qc, idField, id, obj, cols);
+          return throwingRow;
+        });
+
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const loader = TestEntity.loader(viewerContext, queryContext);
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di1')).not.toBeNull();
+          // Reuse the same updater instance after the first call fails during returned-row inspection
+          const reusableUpdater = TestEntity.updater(entity, queryContext).setField(
+            'testIndexedField',
+            'di2',
+          );
+          await expect(reusableUpdater.updateAsync()).rejects.toBe(inspectError);
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di1')).toBeNull();
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di2')).not.toBeNull();
+
+          await reusableUpdater.setField('testIndexedField', 'di3').updateAsync();
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di2')).toBeNull();
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di3')).not.toBeNull();
+        },
+      );
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di1'),
+      ).toBeNull();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di2'),
+      ).toBeNull();
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di3'),
+      ).not.toBeNull();
+
+      // Delete returned-row inspection failure clears tx tree and invalidates on commit
+      jest
+        .spyOn(databaseAdapter, 'deleteAsync')
+        .mockImplementationOnce(async (qc, idField, id, cols) => {
+          await origDelete(qc, idField, id, cols);
+          return throwingRow;
+        });
+      const current = await TestEntity.loader(viewerContext).loadByIDAsync(entity.getID());
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const loader = TestEntity.loader(viewerContext, queryContext);
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di3')).not.toBeNull();
+          await expect(TestEntity.deleter(current, queryContext).deleteAsync()).rejects.toBe(
+            inspectError,
+          );
+          expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'di3')).toBeNull();
+        },
+      );
+      expect(
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync('testIndexedField', 'di3'),
+      ).toBeNull();
+    });
+
+    test('invalidates concurrently written keys returned from pre-deletion SET_NULL clears and settled sibling deletes', async () => {
+      interface CycleNodeFields {
+        id: string;
+        slug: string;
+        parentId: string | null;
+        setNullRefId: string | null;
+      }
+      class CyclePrivacyPolicy extends EntityPrivacyPolicy<
+        CycleNodeFields,
+        'id',
+        ViewerContext,
+        CycleNodeEntity
+      > {
+        protected override readonly createRules = [
+          new AlwaysAllowPrivacyPolicyRule<any, any, any, any>(),
+        ];
+        protected override readonly readRules = [
+          new AlwaysAllowPrivacyPolicyRule<any, any, any, any>(),
+        ];
+        protected override readonly updateRules = [
+          new AlwaysAllowPrivacyPolicyRule<any, any, any, any>(),
+        ];
+        protected override readonly deleteRules = [
+          new AlwaysAllowPrivacyPolicyRule<any, any, any, any>(),
+        ];
+      }
+
+      let onBeforeDelete: ((entity: CycleNodeEntity) => Promise<void>) | undefined;
+      class CycleBeforeDeleteTrigger extends EntityMutationTrigger<
+        CycleNodeFields,
+        'id',
+        ViewerContext,
+        CycleNodeEntity
+      > {
+        async executeAsync(
+          _vc: ViewerContext,
+          _qc: EntityTransactionalQueryContext,
+          entity: CycleNodeEntity,
+        ): Promise<void> {
+          await onBeforeDelete?.(entity);
+        }
+      }
+
+      let cycleConfig!: EntityConfiguration<CycleNodeFields, 'id'>;
+      class CycleNodeEntity extends Entity<CycleNodeFields, 'id', ViewerContext> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          CycleNodeFields,
+          'id',
+          ViewerContext,
+          CycleNodeEntity,
+          CyclePrivacyPolicy
+        > {
+          return {
+            entityClass: CycleNodeEntity,
+            entityConfiguration: cycleConfig,
+            privacyPolicyClass: CyclePrivacyPolicy,
+            mutationTriggers: {
+              beforeDelete: [new CycleBeforeDeleteTrigger()],
+            },
+          };
+        }
+      }
+      cycleConfig = new EntityConfiguration<CycleNodeFields, 'id'>({
+        idField: 'id',
+        tableName: 'cycle_returning_nodes',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          slug: new StringField({ columnName: 'slug', cache: true }),
+          parentId: new UUIDField({
+            columnName: 'parent_id',
+            association: {
+              associatedEntityClass: CycleNodeEntity,
+              edgeDeletionBehavior: EntityEdgeDeletionBehavior.CASCADE_DELETE,
+            },
+          }),
+          setNullRefId: new UUIDField({
+            columnName: 'set_null_ref_id',
+            association: {
+              associatedEntityClass: CycleNodeEntity,
+              edgeDeletionBehavior: EntityEdgeDeletionBehavior.SET_NULL,
+            },
+          }),
+        },
+        inboundEdges: [CycleNodeEntity],
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      });
+
+      const companionProvider = createUnitTestEntityCompanionProvider();
+      const viewerContext = new ViewerContext(companionProvider);
+      const companion = companionProvider.getCompanionForEntity(CycleNodeEntity);
+      const { databaseAdapter } = companion.tableDataCoordinator;
+
+      // 1. Pre-deletion SET_NULL clear returns a concurrently changed slug; failing the
+      // subsequent delete before SQL proves the clear's own returned slug invalidated the cached
+      // survivor (and a subsequent successful delete publishes once per node)
+      const root1 = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'root1')
+        .setField('parentId', null)
+        .setField('setNullRefId', null)
+        .createAsync();
+      const childA = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'a-old')
+        .setField('parentId', root1.getID())
+        .setField('setNullRefId', null)
+        .createAsync();
+      const childB = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'b-old')
+        .setField('parentId', root1.getID())
+        .setField('setNullRefId', childA.getID())
+        .createAsync();
+      await CycleNodeEntity.updater(childA).setField('parentId', childB.getID()).updateAsync();
+      const origUpdate = databaseAdapter.updateAsync.bind(databaseAdapter);
+      let injectedSlugChange = false;
+      jest
+        .spyOn(databaseAdapter, 'updateAsync')
+        .mockImplementation(async (qc, idField, id, obj, cols) => {
+          if (!injectedSlugChange && id === childB.getID()) {
+            injectedSlugChange = true;
+            await origUpdate(qc, idField, id, { slug: 'b-concurrent' }, []);
+            expect(
+              (
+                await CycleNodeEntity.loader(viewerContext).loadByFieldEqualingAsync(
+                  'slug',
+                  'b-concurrent',
+                )
+              )?.getField('setNullRefId'),
+            ).toBe(childA.getID());
+          }
+          return await origUpdate(qc, idField, id, obj, cols);
+        });
+      const stopBeforeDeleteError = new Error('abort before delete after SET_NULL clear');
+      onBeforeDelete = async () => {
+        throw stopBeforeDeleteError;
+      };
+      try {
+        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            await expect(CycleNodeEntity.deleter(root1, queryContext).deleteAsync()).rejects.toBe(
+              stopBeforeDeleteError,
+            );
+          },
+        );
+      } finally {
+        onBeforeDelete = undefined;
+      }
+      expect(injectedSlugChange).toBe(true);
+      // Survivor loaded by its concurrently changed slug sees the cleared setNullRefId
+      expect(
+        (
+          await CycleNodeEntity.loader(viewerContext).loadByFieldEqualingAsync(
+            'slug',
+            'b-concurrent',
+          )
+        )?.getField('setNullRefId'),
+      ).toBeNull();
+
+      // Now delete cleanly and confirm one post-commit invalidation batch per deleted row
+      const postCommitSpy = jest.spyOn(
+        companion.tableDataCoordinator.dataManager,
+        'invalidateKeyValuePairsAsync',
+      );
+      await CycleNodeEntity.deleter(root1).deleteAsync();
+      expect(
+        await CycleNodeEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'slug',
+          'b-concurrent',
+        ),
+      ).toBeNull();
+      expect(postCommitSpy).toHaveBeenCalledTimes(3);
+      postCommitSpy.mockRestore();
+
+      // 2. Settled sibling delete records returned slug when another sibling's beforeDelete fails
+      const root2 = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'root2')
+        .setField('parentId', null)
+        .setField('setNullRefId', null)
+        .createAsync();
+      const sibA = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'sib-a-old')
+        .setField('parentId', root2.getID())
+        .setField('setNullRefId', null)
+        .createAsync();
+      const sibB = await CycleNodeEntity.creator(viewerContext)
+        .setField('slug', 'sib-b')
+        .setField('parentId', root2.getID())
+        .setField('setNullRefId', null)
+        .createAsync();
+
+      const sibAEnteredDelete = createDeferred();
+      const sibBFailed = createDeferred();
+      const releaseSibADelete = createDeferred();
+      const sibBFailError = new Error('sibB beforeDelete failed');
+      onBeforeDelete = async (entity) => {
+        if (entity.getID() === sibB.getID()) {
+          await sibAEnteredDelete.promise;
+          sibBFailed.resolve();
+          throw sibBFailError;
+        }
+      };
+      const origDelete = databaseAdapter.deleteAsync.bind(databaseAdapter);
+      jest
+        .spyOn(databaseAdapter, 'deleteAsync')
+        .mockImplementationOnce(async (qc, idField, id, cols) => {
+          if (id === sibA.getID()) {
+            try {
+              await origUpdate(qc, idField, id, { slug: 'sib-a-concurrent' }, []);
+              expect(
+                await CycleNodeEntity.loader(viewerContext).loadByFieldEqualingAsync(
+                  'slug',
+                  'sib-a-concurrent',
+                ),
+              ).not.toBeNull();
+            } finally {
+              sibAEnteredDelete.resolve();
+            }
+            await releaseSibADelete.promise;
+          }
+          return await origDelete(qc, idField, id, cols);
+        });
+      try {
+        await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+          'postgres',
+          async (queryContext) => {
+            let deleteSettled = false;
+            const deletePromise = CycleNodeEntity.deleter(root2, queryContext)
+              .deleteAsync()
+              .finally(() => {
+                deleteSettled = true;
+              });
+            const deleteSettledOutcome = deletePromise.then(
+              () => 'settled',
+              () => 'settled',
+            );
+            try {
+              // Hold sibA until sibB has failed and verify the outer delete waits to drain sibA
+              const winner = await Promise.race([
+                sibBFailed.promise.then(() => 'sibBFailed'),
+                deleteSettledOutcome,
+              ]);
+              expect(winner).toBe('sibBFailed');
+              await new Promise((resolve) => setImmediate(resolve));
+              expect(deleteSettled).toBe(false);
+            } finally {
+              releaseSibADelete.resolve();
+              await Promise.allSettled([deletePromise]);
+            }
+            await expect(deletePromise).rejects.toBe(sibBFailError);
+          },
+        );
+      } finally {
+        onBeforeDelete = undefined;
+        sibAEnteredDelete.resolve();
+        sibBFailed.resolve();
+        releaseSibADelete.resolve();
+      }
+      expect(
+        await CycleNodeEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'slug',
+          'sib-a-concurrent',
+        ),
+      ).toBeNull();
+    });
+
+    test('evicts coordinator cached composites when deleting via a same-table class that omits the composite', async () => {
+      type SharedFields = {
+        id: string;
+        tenantId: string;
+        slug: string;
+      };
+      const makeSharedSchema = (): {
+        id: UUIDField<true>;
+        tenantId: StringField<false>;
+        slug: StringField<false>;
+      } => ({
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        tenantId: new StringField({ columnName: 'tenant_id', cache: false }),
+        slug: new StringField({ columnName: 'slug', cache: false }),
+      });
+
+      class SharedPrivacyPolicy extends EntityPrivacyPolicy<
+        SharedFields,
+        'id',
+        ViewerContext,
+        any
+      > {
+        protected override readonly createRules = [new AlwaysAllowPrivacyPolicyRule()];
+        protected override readonly readRules = [new AlwaysAllowPrivacyPolicyRule()];
+        protected override readonly updateRules = [new AlwaysAllowPrivacyPolicyRule()];
+        protected override readonly deleteRules = [new AlwaysAllowPrivacyPolicyRule()];
+      }
+
+      class CompositeOwnerEntity extends Entity<SharedFields, 'id', ViewerContext> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedFields,
+          'id',
+          ViewerContext,
+          CompositeOwnerEntity,
+          SharedPrivacyPolicy
+        > {
+          return {
+            entityClass: CompositeOwnerEntity,
+            entityConfiguration: new EntityConfiguration<SharedFields, 'id'>({
+              idField: 'id',
+              tableName: 'shared_composite_table',
+              schema: makeSharedSchema(),
+              compositeFieldDefinitions: [{ compositeField: ['tenantId', 'slug'], cache: true }],
+              databaseAdapterFlavor: 'postgres',
+              cacheAdapterFlavor: 'redis',
+            }),
+            privacyPolicyClass: SharedPrivacyPolicy,
+          };
+        }
+      }
+
+      class OmitCompositeEntity extends Entity<SharedFields, 'id', ViewerContext> {
+        static defineCompanionDefinition(): EntityCompanionDefinition<
+          SharedFields,
+          'id',
+          ViewerContext,
+          OmitCompositeEntity,
+          SharedPrivacyPolicy
+        > {
+          return {
+            entityClass: OmitCompositeEntity,
+            entityConfiguration: new EntityConfiguration<SharedFields, 'id'>({
+              idField: 'id',
+              tableName: 'shared_composite_table',
+              schema: makeSharedSchema(),
+              databaseAdapterFlavor: 'postgres',
+              cacheAdapterFlavor: 'redis',
+            }),
+            privacyPolicyClass: SharedPrivacyPolicy,
+          };
+        }
+      }
+
+      const sharedDbProvider = new StubDatabaseAdapterProvider();
+      const sharedCacheProvider = new InMemoryFullCacheStubCacheAdapterProvider();
+      const sharedQueryContextProvider = new StubQueryContextProvider();
+      const makeSharedProvider = (): EntityCompanionProvider =>
+        new EntityCompanionProvider(
+          new NoOpEntityMetricsAdapter(),
+          new Map([
+            [
+              'postgres',
+              {
+                adapterProvider: sharedDbProvider,
+                queryContextProvider: sharedQueryContextProvider,
+              },
+            ],
+          ]),
+          new Map([['redis', { cacheAdapterProvider: sharedCacheProvider }]]),
+        );
+
+      const provider1 = makeSharedProvider();
+      const vc1 = new ViewerContext(provider1);
+
+      // Initialize the table coordinator with CompositeOwnerEntity, then load a stale copy through
+      // OmitCompositeEntity
+      const created = await CompositeOwnerEntity.creator(vc1)
+        .setField('tenantId', 't1')
+        .setField('slug', 'old-slug')
+        .createAsync();
+      const staleWithoutComposite = await OmitCompositeEntity.loader(vc1).loadByIDAsync(
+        created.getID(),
+      );
+
+      // Another request updates slug and primes the current composite through CompositeOwnerEntity
+      // in both vc1's request loader and the shared cache
+      await CompositeOwnerEntity.updater(created).setField('slug', 'new-slug').updateAsync();
+      const loadCurrentComposite = async (
+        vc: ViewerContext,
+      ): Promise<CompositeOwnerEntity | null> =>
+        await CompositeOwnerEntity.loader(vc).loadByCompositeFieldEqualingAsync(
+          ['tenantId', 'slug'],
+          { tenantId: 't1', slug: 'new-slug' },
+        );
+      expect((await loadCurrentComposite(vc1))?.getID()).toBe(created.getID());
+
+      // Deleting the stale row through OmitCompositeEntity returns the current slug via RETURNING
+      // and must evict the coordinator's composite key from both the request loader and shared cache
+      await OmitCompositeEntity.deleter(staleWithoutComposite).deleteAsync();
+      expect(await loadCurrentComposite(vc1)).toBeNull();
+
+      // Verify a fresh provider sharing the cache also observes the eviction
+      const freshVC = new ViewerContext(makeSharedProvider());
+      expect(await loadCurrentComposite(freshVC)).toBeNull();
+
+      // Reverse initialization order: OmitCompositeEntity initializes the table coordinator first,
+      // then CompositeOwnerEntity caches a miss inside a transaction, creates the matching row,
+      // and must evict the transactional miss (and commit cleanly without sending a class-only
+      // composite to the shared cache)
+      const reversedProvider = new EntityCompanionProvider(
+        new NoOpEntityMetricsAdapter(),
+        new Map([
+          [
+            'postgres',
+            {
+              adapterProvider: new StubDatabaseAdapterProvider(),
+              queryContextProvider: new StubQueryContextProvider(),
+            },
+          ],
+        ]),
+        new Map([
+          ['redis', { cacheAdapterProvider: new InMemoryFullCacheStubCacheAdapterProvider() }],
+        ]),
+      );
+      reversedProvider.getCompanionForEntity(OmitCompositeEntity);
+      const reversedVC = new ViewerContext(reversedProvider);
+      await reversedVC.runInTransactionForDatabaseAdapterFlavorAsync('postgres', async (tx) => {
+        const loader = CompositeOwnerEntity.loader(reversedVC, tx);
+        expect(
+          await loader.loadByCompositeFieldEqualingAsync(['tenantId', 'slug'], {
+            tenantId: 't2',
+            slug: 'created-in-tx',
+          }),
+        ).toBeNull();
+
+        const createdInTx = await CompositeOwnerEntity.creator(reversedVC, tx)
+          .setField('tenantId', 't2')
+          .setField('slug', 'created-in-tx')
+          .createAsync();
+
+        const reloadedInTx = await loader.loadByCompositeFieldEqualingAsync(['tenantId', 'slug'], {
+          tenantId: 't2',
+          slug: 'created-in-tx',
+        });
+        expect(reloadedInTx?.getID()).toBe(createdInTx.getID());
+      });
+    });
   });
 });

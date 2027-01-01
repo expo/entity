@@ -20,6 +20,7 @@ import type {
   IEntityLoadValue,
 } from './EntityLoadInterfaces.ts';
 import type { ReadThroughEntityCache } from './ReadThroughEntityCache.ts';
+import { SingleFieldHolder } from './SingleFieldHolder.ts';
 
 /**
  * @internal
@@ -431,22 +432,56 @@ export class EntityDataManager<
     queryContext: EntityTransactionalQueryContext,
     pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): void {
+    const dataLoaderMaps = this.getTransactionalDataLoaderMapsInTree(queryContext);
+    if (dataLoaderMaps.length > 0) {
+      this.clearDataLoaders(dataLoaderMaps, pairs);
+    }
+  }
+
+  /**
+   * Clear every live non-ID transactional DataLoader of this table across the transaction tree
+   * containing `queryContext`, preserving the ID loader (including any freshly reloaded ID entry
+   * and other rows loaded by ID). Used after updates, pre-deletion clears, and deletes so
+   * unprojected fields and intermediate composite keys cannot remain memoized in the transaction.
+   *
+   * @internal
+   */
+  public clearNonIDTransactionalDataLoaders(
+    queryContext: EntityTransactionalQueryContext,
+    idField: TIDField,
+  ): void {
+    const dataLoaderMaps = this.getTransactionalDataLoaderMapsInTree(queryContext);
+    if (dataLoaderMaps.length === 0) {
+      return;
+    }
+    const idLoaderKey = EntityDataManager.getDataLoaderKey(
+      new SingleFieldHolder<TFields, TIDField, TIDField>(idField),
+    );
+    for (const dataLoaders of dataLoaderMaps) {
+      for (const [loaderKey, dataLoader] of dataLoaders) {
+        if (loaderKey !== idLoaderKey) {
+          dataLoader.clearAll();
+        }
+      }
+    }
+  }
+
+  private getTransactionalDataLoaderMapsInTree(
+    queryContext: EntityTransactionalQueryContext,
+  ): readonly DataLoaderMap<TFields>[] {
     if (
       queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.DISABLED ||
       this.transactionalDataLoaders.size === 0
     ) {
-      return;
+      return [];
     }
 
     if (!queryContext.isInNestedTransaction() && queryContext.childQueryContexts.length === 0) {
       const dataLoaders = this.transactionalDataLoaders.get(queryContext.transactionId);
-      if (dataLoaders && dataLoaders.size > 0) {
-        this.clearDataLoaders([dataLoaders], pairs);
-      }
-      return;
+      return dataLoaders && dataLoaders.size > 0 ? [dataLoaders] : [];
     }
 
-    // Invalidate all query contexts in the transaction tree without instantiating idle loaders
+    // Collect existing maps across the transaction tree without instantiating idle loaders
     const outermostTransactionalQueryContext =
       EntityDataManager.getOutermostTransactionalQueryContextIfInNestedTransaction(queryContext);
     const allQueryContextsToInvalidate = [
@@ -462,9 +497,7 @@ export class EntityDataManager<
         dataLoaderMaps.push(dataLoaders);
       }
     }
-    if (dataLoaderMaps.length > 0) {
-      this.clearDataLoaders(dataLoaderMaps, pairs);
-    }
+    return dataLoaderMaps;
   }
 
   /**

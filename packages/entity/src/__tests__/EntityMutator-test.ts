@@ -1705,11 +1705,13 @@ describe(EntityMutatorFactory, () => {
         anything(),
         anything(),
         anything(),
+        anything(),
       ),
     ).thenReject(rejectionError);
     when(
       databaseAdapterMock.deleteAsync(
         anyOfClass(EntityTransactionalQueryContext),
+        anything(),
         anything(),
         anything(),
       ),

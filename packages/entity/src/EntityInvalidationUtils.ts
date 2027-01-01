@@ -2,6 +2,7 @@ import type { EntityConfiguration } from './EntityConfiguration.ts';
 import type { EntityTransactionalQueryContext } from './EntityQueryContext.ts';
 import type { ReadonlyEntity } from './ReadonlyEntity.ts';
 import type { ViewerContext } from './ViewerContext.ts';
+import type { CompositeFieldHolder } from './internal/CompositeFieldHolder.ts';
 import type { EntityDataManager } from './internal/EntityDataManager.ts';
 import type { EntityLoadKeyValuePair } from './internal/EntityLoadInterfaces.ts';
 import { SingleFieldHolder, SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
@@ -22,7 +23,38 @@ export class EntityInvalidationUtils<
     private readonly entityConfiguration: EntityConfiguration<TFields, TIDField>,
     private readonly dataManager: EntityDataManager<TFields, TIDField>,
     protected readonly metricsAdapter: IEntityMetricsAdapter,
+    private readonly classEntityConfiguration: EntityConfiguration<
+      TFields,
+      TIDField
+    > = entityConfiguration,
   ) {}
+
+  private getTransactionalCompositeFieldHolders(): readonly CompositeFieldHolder<
+    TFields,
+    TIDField
+  >[] {
+    const coordinatorHolders =
+      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+    if (this.classEntityConfiguration === this.entityConfiguration) {
+      return coordinatorHolders;
+    }
+    const classHolders =
+      this.classEntityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
+    if (classHolders.length === 0) {
+      return coordinatorHolders;
+    }
+    const union: CompositeFieldHolder<TFields, TIDField>[] = [...coordinatorHolders];
+    for (const holder of classHolders) {
+      if (
+        !this.entityConfiguration.compositeFieldInfo.getCompositeFieldHolderForCompositeField(
+          holder.compositeField,
+        )
+      ) {
+        union.push(holder);
+      }
+    }
+    return union;
+  }
 
   /**
    * Get the key-value pairs that load any of the entity data objects, leaving out each pair whose
@@ -32,10 +64,9 @@ export class EntityInvalidationUtils<
    */
   private getKeyValuePairsFromObjectFieldsList(
     objectFieldsList: readonly Readonly<Partial<TFields>>[],
+    compositeFieldHolders: readonly CompositeFieldHolder<TFields, TIDField>[],
     excludedObjectFieldsList?: readonly Readonly<Partial<TFields>>[],
   ): readonly EntityLoadKeyValuePair<TFields, TIDField>[] {
-    const compositeFieldHolders =
-      this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders();
     const keyValuePairs: EntityLoadKeyValuePair<TFields, TIDField>[] = [];
     const seenObjectFieldsList = excludedObjectFieldsList ? [...excludedObjectFieldsList] : [];
     for (const objectFields of objectFieldsList) {
@@ -87,7 +118,10 @@ export class EntityInvalidationUtils<
     ...objectFieldsVersions: readonly Readonly<Partial<TFields>>[]
   ): Promise<void> {
     await this.dataManager.invalidateKeyValuePairsAsync(
-      this.getKeyValuePairsFromObjectFieldsList(objectFieldsVersions),
+      this.getKeyValuePairsFromObjectFieldsList(
+        objectFieldsVersions,
+        this.entityConfiguration.compositeFieldInfo.getAllCompositeFieldHolders(),
+      ),
     );
   }
 
@@ -121,7 +155,25 @@ export class EntityInvalidationUtils<
   ): void {
     this.dataManager.invalidateKeyValuePairsForTransaction(
       queryContext,
-      this.getKeyValuePairsFromObjectFieldsList(objectFieldsList, excludedObjectFieldsList),
+      this.getKeyValuePairsFromObjectFieldsList(
+        objectFieldsList,
+        this.getTransactionalCompositeFieldHolders(),
+        excludedObjectFieldsList,
+      ),
+    );
+  }
+
+  /**
+   * Clear every live non-ID transactional DataLoader of this entity's table coordinator (shared
+   * by entity classes using the same database flavor, cache flavor, and table) across the
+   * transaction tree containing `queryContext`, leaving the ID loader intact.
+   *
+   * @internal
+   */
+  public clearNonIDTransactionalDataLoaders(queryContext: EntityTransactionalQueryContext): void {
+    this.dataManager.clearNonIDTransactionalDataLoaders(
+      queryContext,
+      this.entityConfiguration.idField,
     );
   }
 
