@@ -31,7 +31,10 @@ import type { ViewerContext } from './ViewerContext.ts';
 import { enforceResultsAsync, pick } from './entityUtils.ts';
 import { EntityInvalidFieldValueError } from './errors/EntityInvalidFieldValueError.ts';
 import type { InboundEdge } from './internal/EntityEdgeUtils.ts';
-import { getInboundEdges } from './internal/EntityEdgeUtils.ts';
+import {
+  getInboundEdges,
+  hasDeclaredDatabaseManagedInboundEdges,
+} from './internal/EntityEdgeUtils.ts';
 import { SingleFieldValueHolder } from './internal/SingleFieldHolder.ts';
 import {
   allOrDrainOnRejectionAsync,
@@ -369,6 +372,24 @@ export abstract class AuthorizationResultBasedBaseMutator<
       );
     });
     return invalidationUtils;
+  }
+
+  /**
+   * Evict `objectFieldsVersions` from transactional DataLoaders, falling back to clearing the
+   * entire live transaction tree before rethrowing if targeted cleanup fails.
+   */
+  protected invalidateFieldsForTransactionOrClearTree(
+    queryContext: EntityTransactionalQueryContext,
+    objectFieldsVersions: readonly Readonly<Partial<TFields>>[],
+  ): void {
+    try {
+      this.entityLoaderFactory
+        .invalidationUtils()
+        .invalidateFieldsListForTransaction(queryContext, objectFieldsVersions);
+    } catch (e) {
+      EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+      throw e;
+    }
   }
 }
 
@@ -922,22 +943,53 @@ function omitUndefinedFields<TFields extends Record<string, any>>(
 /**
  * Planned deletion of one entity in a cascade.
  */
-interface CascadeDeletion {
+interface CascadeDeletion<TFields extends Record<string, any> = Record<string, any>> {
   readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
 
   readonly inboundReferences: InboundReference[];
 
   /**
-   * Additional copies of the row loaded while planning inbound references, invalidated alongside
-   * the mutator's own copy so deleting a stale entity still evicts current cache entries.
+   * Snapshots of the row collected while planning (the mutator's own copy plus any fresher copies
+   * loaded through inbound edges). Sealed once planning and nullification preparation settle.
    */
-  readonly additionalFieldsToInvalidate: Readonly<Record<string, any>>[];
+  readonly plannedFields: Readonly<TFields>[];
 
   /**
    * False when only CASCADE_DELETE_INVALIDATE_CACHE_ONLY edges lead to the entity, in which case the
    * database deletes the row.
    */
   deletesDatabaseRow: boolean;
+
+  /**
+   * True when the entity has any declared inbound `CASCADE_DELETE_INVALIDATE_CACHE_ONLY` or
+   * `SET_NULL_INVALIDATE_CACHE_ONLY` edge, so physically deleting this row can modify other rows
+   * in the database.
+   */
+  hasDatabaseManagedInboundEdges: boolean;
+
+  /**
+   * True once a direct `deleteAsync` call has been attempted for this node.
+   */
+  attemptedPhysicalDelete: boolean;
+
+  /**
+   * Immutable snapshot of field versions known for this node once a direct database write (a
+   * pre-deletion column clear or the deletion itself) has been attempted.
+   */
+  writeVersions: readonly Readonly<TFields>[] | undefined;
+}
+
+interface PreparedNullifications {
+  readonly authorizedUpdates: readonly {
+    readonly updater: AuthorizationResultBasedUpdateMutator<any, any, any, any, any, any>;
+    readonly authorizedUpdate: AuthorizedUpdate<any, any>;
+    readonly skipDatabaseUpdate: boolean;
+  }[];
+  readonly deletedRowClears: readonly {
+    readonly deletion: CascadeDeletion;
+    readonly reference: InboundReference;
+    readonly skipDatabaseUpdate: boolean;
+  }[];
 }
 
 interface InboundReference {
@@ -1208,19 +1260,49 @@ export class AuthorizationResultBasedDeleteMutator<
     const deletions =
       plan.size > 1 ? orderReferencingEntitiesFirst(new Map([...plan].reverse())) : plan;
 
-    if (hasSetNullReferences(deletions)) {
-      await this.nullifyReferencesAsync(queryContext, deletions);
+    // Authorize every surviving SET_NULL update and finish collecting planned versions before any
+    // writes run
+    const preparedNullifications = hasSetNullReferences(deletions)
+      ? await this.prepareNullificationsAsync(queryContext, deletions)
+      : undefined;
+
+    // Drain all started nullifications and deletions before publishing one immutable post-commit
+    // invalidation snapshot per node that attempted a direct write or may have been modified by a
+    // database-managed cascade
+    try {
+      if (preparedNullifications) {
+        await this.executeNullificationsAsync(queryContext, preparedNullifications);
+      }
+      await this.executeOrderedDeletionsAsync(queryContext, deletions);
+    } finally {
+      let mayHaveDatabaseCascaded = false;
+      for (const deletion of deletions.values()) {
+        if (deletion.attemptedPhysicalDelete && deletion.hasDatabaseManagedInboundEdges) {
+          mayHaveDatabaseCascaded = true;
+          break;
+        }
+      }
+      for (const deletion of deletions.values()) {
+        const versions =
+          deletion.writeVersions ?? (mayHaveDatabaseCascaded ? deletion.plannedFields : undefined);
+        if (versions) {
+          deletion.mutator.schedulePostCommitInvalidation(queryContext, versions);
+        }
+      }
     }
 
+    return result();
+  }
+
+  private async executeOrderedDeletionsAsync(
+    queryContext: EntityTransactionalQueryContext,
+    deletions: ReadonlyMap<string, CascadeDeletion>,
+  ): Promise<void> {
     // Fast path for a single deletion with no other node to wait for
     if (deletions.size === 1) {
       const deletion = deletions.values().next().value!;
-      await deletion.mutator.executeDeletionAsync(
-        queryContext,
-        deletion.deletesDatabaseRow,
-        deletion.additionalFieldsToInvalidate,
-      );
-      return result();
+      await deletion.mutator.executeDeletionAsync(queryContext, deletion);
+      return;
     }
 
     let hasFailure = false;
@@ -1240,11 +1322,7 @@ export class AuthorizationResultBasedDeleteMutator<
           return;
         }
         try {
-          await deletion.mutator.executeDeletionAsync(
-            queryContext,
-            deletion.deletesDatabaseRow,
-            deletion.additionalFieldsToInvalidate,
-          );
+          await deletion.mutator.executeDeletionAsync(queryContext, deletion);
         } catch (e) {
           hasFailure = true;
           throw e;
@@ -1258,8 +1336,6 @@ export class AuthorizationResultBasedDeleteMutator<
     // Wait for started sibling deletions to settle before returning control to a caller that may
     // catch the error and commit or roll back the transaction
     await allOrDrainOnRejectionAsync(Array.from(startedDeletions.values()));
-
-    return result();
   }
 
   /**
@@ -1275,14 +1351,17 @@ export class AuthorizationResultBasedDeleteMutator<
     const existingDeletion = plan.get(entityIdentifier);
     if (existingDeletion) {
       existingDeletion.deletesDatabaseRow ||= deletesDatabaseRow;
-      existingDeletion.additionalFieldsToInvalidate.push(this.entity.getAllDatabaseFields());
+      existingDeletion.plannedFields.push(this.entity.getAllDatabaseFields());
       return result();
     }
     const deletion: CascadeDeletion = {
       mutator: this,
       inboundReferences: [],
-      additionalFieldsToInvalidate: [],
+      plannedFields: [this.entity.getAllDatabaseFields()],
       deletesDatabaseRow,
+      hasDatabaseManagedInboundEdges: false,
+      attemptedPhysicalDelete: false,
+      writeVersions: undefined,
     };
     plan.set(entityIdentifier, deletion);
 
@@ -1299,6 +1378,10 @@ export class AuthorizationResultBasedDeleteMutator<
       return authorizeDeleteResult;
     }
 
+    deletion.hasDatabaseManagedInboundEdges = hasDeclaredDatabaseManagedInboundEdges(
+      this.companionProvider,
+      this.entityClass,
+    );
     const inboundEdges = getInboundEdges(this.companionProvider, this.entityClass, this.entity);
     if (inboundEdges.length === 0) {
       return result();
@@ -1362,14 +1445,14 @@ export class AuthorizationResultBasedDeleteMutator<
   }
 
   /**
-   * Authorize and execute SET_NULL updates for entities that the cascade doesn't delete, and clear
-   * SET_NULL columns on rows that it does delete, unless the row is known to be deleted no later
-   * than the row it references.
+   * Plan and authorize SET_NULL updates for entities that the cascade doesn't delete, and prepare
+   * column clears on rows that it does delete, unless the row is known to be deleted no later than
+   * the row it references.
    */
-  private async nullifyReferencesAsync(
+  private async prepareNullificationsAsync(
     queryContext: EntityTransactionalQueryContext,
     deletions: ReadonlyMap<string, CascadeDeletion>,
-  ): Promise<void> {
+  ): Promise<PreparedNullifications> {
     // Key deleted rows by the class definition's entity configuration and ID (matching
     // getInboundEdges and canViewerDeleteAsync) so polymorphic entity types and projections sharing
     // a configuration recognize each other while classes with separate configurations on the same
@@ -1391,8 +1474,8 @@ export class AuthorizationResultBasedDeleteMutator<
       readonly updater: AuthorizationResultBasedUpdateMutator<any, any, any, any, any, any>;
       readonly skipDatabaseUpdate: boolean;
     }[] = [];
-    const pendingDeletedRowClears: {
-      readonly mutator: AuthorizationResultBasedDeleteMutator<any, any, any, any, any, any>;
+    const deletedRowClears: {
+      readonly deletion: CascadeDeletion;
       readonly reference: InboundReference;
       readonly skipDatabaseUpdate: boolean;
     }[] = [];
@@ -1419,8 +1502,8 @@ export class AuthorizationResultBasedDeleteMutator<
         } else {
           // Classes that share a configuration share its table and caches, so any of the row's
           // deletions can clear the column and invalidate the copy loaded during planning
-          const { mutator, additionalFieldsToInvalidate } = referencingRowDeletions[0]!.deletion;
-          additionalFieldsToInvalidate.push(reference.referencingEntity.getAllDatabaseFields());
+          const targetDeletion = referencingRowDeletions[0]!.deletion;
+          targetDeletion.plannedFields.push(reference.referencingEntity.getAllDatabaseFields());
           // The column needs no update if this deletion deletes the row itself or waits for the
           // deletion that does
           const isDeletedNoLaterThanReferenced = referencingRowDeletions.some(
@@ -1433,7 +1516,11 @@ export class AuthorizationResultBasedDeleteMutator<
           const skipDatabaseUpdate =
             edgeDeletionBehavior === EntityEdgeDeletionBehavior.SET_NULL_INVALIDATE_CACHE_ONLY ||
             isDeletedNoLaterThanReferenced;
-          pendingDeletedRowClears.push({ mutator, reference, skipDatabaseUpdate });
+          deletedRowClears.push({
+            deletion: targetDeletion,
+            reference,
+            skipDatabaseUpdate,
+          });
         }
       }
     }
@@ -1447,6 +1534,13 @@ export class AuthorizationResultBasedDeleteMutator<
       })),
     );
 
+    return { authorizedUpdates, deletedRowClears };
+  }
+
+  private async executeNullificationsAsync(
+    queryContext: EntityTransactionalQueryContext,
+    { authorizedUpdates, deletedRowClears }: PreparedNullifications,
+  ): Promise<void> {
     // Drain all started writes before rethrowing the first rejection observed by this join, so
     // none stay in flight when the caller handles the failure
     await allOrDrainOnRejectionAsync([
@@ -1459,8 +1553,13 @@ export class AuthorizationResultBasedDeleteMutator<
           ),
         ),
       ),
-      ...pendingDeletedRowClears.map(({ mutator, reference, skipDatabaseUpdate }) =>
-        mutator.clearFieldBeforeDeletionAsync(queryContext, reference, skipDatabaseUpdate),
+      ...deletedRowClears.map(({ deletion, reference, skipDatabaseUpdate }) =>
+        deletion.mutator.clearFieldBeforeDeletionAsync(
+          queryContext,
+          deletion,
+          reference,
+          skipDatabaseUpdate,
+        ),
       ),
     ]);
   }
@@ -1492,27 +1591,34 @@ export class AuthorizationResultBasedDeleteMutator<
   // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async clearFieldBeforeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
+    deletion: CascadeDeletion<TFields>,
     { edge, referencingEntity }: InboundReference,
     skipDatabaseUpdate: boolean,
   ): Promise<void> {
     if (!skipDatabaseUpdate) {
-      await this.databaseAdapter.updateAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        this.entity.getID(),
-        { [edge.fieldName]: null } as Partial<TFields>,
-      );
+      queryContext.assertOpenForPostCommitCallbacks();
+      deletion.writeVersions ??= deletion.plannedFields;
+      try {
+        await this.databaseAdapter.updateAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          this.entity.getID(),
+          { [edge.fieldName]: null } as Partial<TFields>,
+        );
+      } catch (e) {
+        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+        throw e;
+      }
     }
-    this.entityLoaderFactory
-      .invalidationUtils()
-      .invalidateFieldsForTransaction(queryContext, referencingEntity.getAllDatabaseFields());
+    this.invalidateFieldsForTransactionOrClearTree(queryContext, [
+      referencingEntity.getAllDatabaseFields(),
+    ]);
   }
 
   // eslint-disable-next-line no-unused-private-class-members -- called on sibling mutator instances in the cascade
   private async executeDeletionAsync(
     queryContext: EntityTransactionalQueryContext,
-    deletesDatabaseRow: boolean,
-    additionalFieldsToInvalidate: readonly Readonly<TFields>[],
+    deletion: CascadeDeletion<TFields>,
   ): Promise<void> {
     await this.executeMutationValidatorsAsync(
       this.mutationValidators.beforeDelete,
@@ -1542,21 +1648,34 @@ export class AuthorizationResultBasedDeleteMutator<
       },
     );
 
-    if (deletesDatabaseRow) {
-      await this.databaseAdapter.deleteAsync(
-        queryContext,
-        this.entityConfiguration.idField,
-        this.entity.getID(),
-      );
+    if (deletion.deletesDatabaseRow) {
+      queryContext.assertOpenForPostCommitCallbacks();
+      deletion.attemptedPhysicalDelete = true;
+      deletion.writeVersions ??= deletion.plannedFields;
+      try {
+        await this.databaseAdapter.deleteAsync(
+          queryContext,
+          this.entityConfiguration.idField,
+          this.entity.getID(),
+        );
+      } catch (e) {
+        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+        throw e;
+      }
+      if (deletion.hasDatabaseManagedInboundEdges) {
+        // Clear the live transaction tree at the physical delete boundary so any rows cascaded or
+        // nullified by database foreign keys (including rows reloaded or recreated by triggers)
+        // are read fresh inside afterDelete and the enclosing transaction
+        EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+      } else {
+        this.invalidateFieldsForTransactionOrClearTree(queryContext, deletion.writeVersions);
+      }
+    } else {
+      // Logical cache-only cascade: preserve intra-cascade local eviction of the planned copies;
+      // post-commit invalidation is published if any physical delete in the plan with declared
+      // database-managed inbound edges is attempted
+      this.invalidateFieldsForTransactionOrClearTree(queryContext, deletion.plannedFields);
     }
-
-    // Invalidate all caches for the entity (plus any fresher copies loaded during planning) so
-    // previously-cached loads are removed from the caches
-    this.invalidateOnCommit(
-      queryContext,
-      this.entity.getAllDatabaseFields(),
-      ...additionalFieldsToInvalidate,
-    );
 
     await this.executeMutationTriggersAsync(
       this.mutationTriggers.afterDelete,

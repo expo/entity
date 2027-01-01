@@ -812,4 +812,95 @@ describe(EntityMutatorFactory, () => {
       )?.getID(),
     ).toBe(entity.getID());
   });
+
+  test('delete invalidates cached keys when deleteAsync writes before throwing or local cleanup throws', async () => {
+    const companionProvider = createUnitTestEntityCompanionProvider();
+    const viewerContext = new ViewerContext(companionProvider);
+    const { databaseAdapter, dataManager } =
+      companionProvider.getCompanionForEntity(TestEntity).tableDataCoordinator;
+    const entity = await TestEntity.creator(viewerContext)
+      .setField('testIndexedField', 'delete-key')
+      .createAsync();
+
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'delete-key',
+        )
+      )?.getID(),
+    ).toBe(entity.getID());
+
+    const deleteError = new Error('delete failed after write');
+    const originalDeleteAsync = databaseAdapter.deleteAsync.bind(databaseAdapter);
+    jest.spyOn(databaseAdapter, 'deleteAsync').mockImplementationOnce(async (qc, f, id) => {
+      await originalDeleteAsync(qc, f, id);
+      throw deleteError;
+    });
+
+    await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = TestEntity.loader(viewerContext, queryContext);
+        expect(await loader.loadByIDNullableAsync(entity.getID())).not.toBeNull();
+        expect(
+          await loader.loadByFieldEqualingAsync('testIndexedField', 'delete-key'),
+        ).not.toBeNull();
+        await expect(TestEntity.deleter(entity, queryContext).deleteAsync()).rejects.toBe(
+          deleteError,
+        );
+        expect(await loader.loadByIDNullableAsync(entity.getID())).toBeNull();
+        expect(await loader.loadByFieldEqualingAsync('testIndexedField', 'delete-key')).toBeNull();
+      },
+    );
+
+    expect(await TestEntity.loader(viewerContext).loadByIDNullableAsync(entity.getID())).toBeNull();
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'delete-key',
+      ),
+    ).toBeNull();
+
+    // Targeted local cleanup failure on a leaf delete clears the live transaction tree, preserves
+    // the cleanup error, and still publishes post-commit invalidation
+    const cleanupEntity = await TestEntity.creator(viewerContext)
+      .setField('testIndexedField', 'delete-cleanup-key')
+      .createAsync();
+    expect(
+      (
+        await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+          'testIndexedField',
+          'delete-cleanup-key',
+        )
+      )?.getID(),
+    ).toBe(cleanupEntity.getID());
+    const cleanupError = new Error('delete local cleanup failed');
+    const cleanupSpy = jest
+      .spyOn(dataManager, 'invalidateKeyValuePairsForTransaction')
+      .mockImplementationOnce(() => {
+        throw cleanupError;
+      });
+    try {
+      await viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const loader = TestEntity.loader(viewerContext, queryContext);
+          expect(await loader.loadByIDNullableAsync(cleanupEntity.getID())).not.toBeNull();
+          await expect(TestEntity.deleter(cleanupEntity, queryContext).deleteAsync()).rejects.toBe(
+            cleanupError,
+          );
+          expect(await loader.loadByIDNullableAsync(cleanupEntity.getID())).toBeNull();
+        },
+      );
+    } finally {
+      cleanupSpy.mockRestore();
+    }
+    expect(
+      await TestEntity.loader(viewerContext).loadByFieldEqualingAsync(
+        'testIndexedField',
+        'delete-cleanup-key',
+      ),
+    ).toBeNull();
+  });
 });

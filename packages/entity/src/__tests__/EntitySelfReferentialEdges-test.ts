@@ -1,5 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
+import type { AnyEntityClass } from '../Entity.ts';
 import { Entity } from '../Entity.ts';
 import type { EntityCompanionDefinition } from '../EntityCompanionProvider.ts';
 import { EntityConfiguration } from '../EntityConfiguration.ts';
@@ -469,6 +470,7 @@ describe('EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE', () => {
 describe('cascades through several edges', () => {
   interface NodeFields {
     id: string;
+    slug?: string | null;
     cascade_id: string | null;
     other_cascade_id: string | null;
     cache_only_cascade_id: string | null;
@@ -496,7 +498,13 @@ describe('cascades through several edges', () => {
     cacheCascadeField?: boolean;
     cacheSetNullField?: boolean;
     primeTableWithOtherConfiguration?: boolean;
+    createExtraInboundEdge?: (nodeEntityClass: AnyEntityClass) => AnyEntityClass;
     onBeforeUpdate?: (
+      viewerContext: TestViewerContext,
+      queryContext: EntityTransactionalQueryContext,
+      entity: Entity<NodeFields, 'id', TestViewerContext>,
+    ) => Promise<void>;
+    onAfterUpdate?: (
       viewerContext: TestViewerContext,
       queryContext: EntityTransactionalQueryContext,
       entity: Entity<NodeFields, 'id', TestViewerContext>,
@@ -526,7 +534,9 @@ describe('cascades through several edges', () => {
       cacheCascadeField = false,
       cacheSetNullField = false,
       primeTableWithOtherConfiguration = false,
+      createExtraInboundEdge,
       onBeforeUpdate,
+      onAfterUpdate,
       onBeforeDelete,
       onAfterDelete,
     } = options;
@@ -562,6 +572,7 @@ describe('cascades through several edges', () => {
               }
             }),
           ],
+          ...(onAfterUpdate ? { afterUpdate: [createTestMutationTrigger(onAfterUpdate)] } : {}),
           beforeDelete: [
             createTestMutationTrigger(async (viewerContext, queryContext, entity) => {
               triggeredIDs.push(entity.getID());
@@ -593,6 +604,7 @@ describe('cascades through several edges', () => {
       createTestEntityConfiguration<NodeFields>(
         'nodes',
         {
+          slug: new StringField({ columnName: 'slug', cache: true }),
           cascade_id: edge('cascade_id', EntityEdgeDeletionBehavior.CASCADE_DELETE, {
             cache: cacheCascadeField,
           }),
@@ -615,7 +627,7 @@ describe('cascades through several edges', () => {
             },
           }),
         },
-        [NodeEntity],
+        [NodeEntity, ...(createExtraInboundEdge ? [createExtraInboundEdge(NodeEntity)] : [])],
       );
 
     const companionProvider = createUnitTestEntityCompanionProvider();
@@ -1076,6 +1088,526 @@ describe('cascades through several edges', () => {
     });
     return { promise, resolve };
   };
+
+  it('invalidates deleted-row SET_NULL clears when a later step fails or clear update writes before throwing', async () => {
+    const cycleRows: readonly NodeRow[] = [
+      { id: 'org' },
+      { id: 'project', cascade_id: 'org', set_null_id: 'build' },
+      { id: 'build', cascade_id: 'org', other_cascade_id: 'project' },
+    ];
+
+    // 1. Pre-deletion clear succeeds, then a later node's beforeDelete throws
+    const triggerError = new Error('beforeDelete failed after SET_NULL clear');
+    const clearThenFail = await makeNodes(cycleRows, {
+      cacheSetNullField: true,
+      onBeforeDelete: async (_vc, _qc, entity) => {
+        if (entity.getID() === 'build') {
+          throw triggerError;
+        }
+      },
+    });
+    const clearThenFailLoader = clearThenFail.NodeEntity.loader(clearThenFail.viewerContext);
+    expect((await clearThenFailLoader.loadByIDAsync('project')).getField('set_null_id')).toBe(
+      'build',
+    );
+    expect(
+      (await clearThenFailLoader.loadManyByFieldEqualingAsync('set_null_id', 'build')).map((n) =>
+        n.getID(),
+      ),
+    ).toEqual(['project']);
+    await clearThenFail.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          clearThenFail.NodeEntity.deleter(clearThenFail.org, queryContext).deleteAsync(),
+        ).rejects.toBe(triggerError);
+      },
+    );
+    expect((await clearThenFailLoader.loadByIDAsync('project')).getField('set_null_id')).toBeNull();
+    expect(await clearThenFailLoader.loadManyByFieldEqualingAsync('set_null_id', 'build')).toEqual(
+      [],
+    );
+
+    // 2. Pre-deletion clear writes before throwing
+    const clearWriteError = new Error('clear update failed after write');
+    const clearWriteFail = await makeNodes(cycleRows, { cacheSetNullField: true });
+    expect(
+      (
+        await clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext).loadByIDAsync(
+          'project',
+        )
+      ).getField('set_null_id'),
+    ).toBe('build');
+    clearWriteFail.updateSpy.mockRestore();
+    const origUpdate = clearWriteFail.databaseAdapter.updateAsync.bind(
+      clearWriteFail.databaseAdapter,
+    );
+    jest
+      .spyOn(clearWriteFail.databaseAdapter, 'updateAsync')
+      .mockImplementationOnce(async (qc, f, id, obj) => {
+        await origUpdate(qc, f, id, obj);
+        throw clearWriteError;
+      });
+    await clearWriteFail.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext, queryContext);
+        expect((await loader.loadByIDAsync('project')).getField('set_null_id')).toBe('build');
+        await expect(
+          clearWriteFail.NodeEntity.deleter(clearWriteFail.org, queryContext).deleteAsync(),
+        ).rejects.toBe(clearWriteError);
+        expect((await loader.loadByIDAsync('project')).getField('set_null_id')).toBeNull();
+      },
+    );
+    expect(
+      (
+        await clearWriteFail.NodeEntity.loader(clearWriteFail.viewerContext).loadByIDAsync(
+          'project',
+        )
+      ).getField('set_null_id'),
+    ).toBeNull();
+  });
+
+  it('clears transactional DataLoaders and shared caches at the physical delete boundary for SET_NULL_INVALIDATE_CACHE_ONLY', async () => {
+    // 1. Deleted referencing row reloaded in project.beforeDelete: project's physical delete clears
+    // the transaction tree so project.afterDelete, catch-before-commit, and post-commit see null
+    const orgError = new Error('org beforeDelete failed');
+    let orgFieldInProjectAfterDelete: string | null | undefined;
+    const deletedRefCase = await makeNodes(
+      [
+        { id: 'org', cache_only_set_null_id: 'project' },
+        { id: 'project', cascade_id: 'org' },
+      ],
+      {
+        onBeforeDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'project') {
+            expect(
+              (
+                await deletedRefCase.NodeEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                  'org',
+                )
+              ).getField('cache_only_set_null_id'),
+            ).toBe('project');
+          }
+          if (entity.getID() === 'org') {
+            throw orgError;
+          }
+        },
+        onAfterDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'project') {
+            orgFieldInProjectAfterDelete = (
+              await deletedRefCase.NodeEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                'org',
+              )
+            ).getField('cache_only_set_null_id');
+          }
+        },
+      },
+    );
+    expect(
+      (
+        await deletedRefCase.NodeEntity.loader(deletedRefCase.viewerContext).loadByIDAsync('org')
+      ).getField('cache_only_set_null_id'),
+    ).toBe('project');
+    await deletedRefCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await expect(
+          deletedRefCase.NodeEntity.deleter(deletedRefCase.org, queryContext).deleteAsync(),
+        ).rejects.toBe(orgError);
+        expect(
+          (
+            await deletedRefCase.NodeEntity.loader(
+              deletedRefCase.viewerContext,
+              queryContext,
+            ).loadByIDAsync('org')
+          ).getField('cache_only_set_null_id'),
+        ).toBeNull();
+      },
+    );
+    expect(orgFieldInProjectAfterDelete).toBeNull();
+    expect(
+      (
+        await deletedRefCase.NodeEntity.loader(deletedRefCase.viewerContext).loadByIDAsync('org')
+      ).getField('cache_only_set_null_id'),
+    ).toBeNull();
+
+    // 2. Surviving row with mixed SET_NULL and SET_NULL_INVALIDATE_CACHE_ONLY edges whose slug
+    // changes concurrently (tested for both normal delete and throw-after-delete)
+    for (const throwAfterDelete of [false, true]) {
+      const dbSetNullReloadDone = createDeferred();
+      let slugFieldInAfterDelete: string | null | undefined;
+      let idFieldInAfterDelete: string | null | undefined;
+      const postDeleteError = new Error('delete threw after physical delete');
+
+      interface OtherChildFields {
+        id: string;
+        other_set_null_id: string | null;
+      }
+      let OtherChildEntity!: ReturnType<typeof defineTestEntityClass<OtherChildFields>>;
+      const mixedCase = await makeNodes(
+        [
+          { id: 'org' },
+          {
+            id: 'survivor',
+            slug: 'old',
+            set_null_id: 'org',
+            cache_only_set_null_id: 'org',
+          },
+        ],
+        {
+          createExtraInboundEdge: (nodeEntityClass) => {
+            const otherChildConfig: EntityConfiguration<OtherChildFields, 'id'> =
+              createTestEntityConfiguration<OtherChildFields>('other_children', {
+                other_set_null_id: createTestEdgeField(
+                  'other_set_null_id',
+                  nodeEntityClass,
+                  EntityEdgeDeletionBehavior.SET_NULL,
+                ),
+              });
+            OtherChildEntity = defineTestEntityClass<OtherChildFields>(
+              'OtherChildEntity',
+              () => otherChildConfig,
+            );
+            return OtherChildEntity;
+          },
+          onBeforeUpdate: async (_vc, _qc, entity) => {
+            if (entity.getID() === 'survivor' && entity.getField('set_null_id') === null) {
+              await dbSetNullReloadDone.promise;
+              mixedCase.rows.find((row) => row['id'] === 'survivor')!['slug'] = 'new';
+            }
+          },
+          onAfterUpdate: async (_vc, _qc, entity) => {
+            if (entity.getID() === 'survivor' && entity.getField('set_null_id') === 'org') {
+              dbSetNullReloadDone.resolve();
+            }
+          },
+          onBeforeDelete: async (viewerContext, queryContext, entity) => {
+            if (entity.getID() === 'org') {
+              const loaded = await mixedCase.NodeEntity.loader(
+                viewerContext,
+                queryContext,
+              ).loadByFieldEqualingAsync('slug', 'new');
+              expect(loaded?.getID()).toBe('survivor');
+              expect(loaded?.getField('cache_only_set_null_id')).toBe('org');
+              expect(
+                (
+                  await OtherChildEntity.loader(viewerContext, queryContext).loadByIDAsync(
+                    'survivor',
+                  )
+                ).getField('other_set_null_id'),
+              ).toBeNull();
+            }
+          },
+          onAfterDelete: async (viewerContext, queryContext, entity) => {
+            if (entity.getID() === 'org') {
+              const loader = mixedCase.NodeEntity.loader(viewerContext, queryContext);
+              idFieldInAfterDelete = (await loader.loadByIDAsync('survivor')).getField(
+                'cache_only_set_null_id',
+              );
+              slugFieldInAfterDelete = (
+                await loader.loadByFieldEqualingAsync('slug', 'new')
+              )?.getField('cache_only_set_null_id');
+            }
+          },
+        },
+      );
+      const otherChildCompanion =
+        mixedCase.viewerContext.entityCompanionProvider.getCompanionForEntity(OtherChildEntity);
+      const otherChildRows = (
+        otherChildCompanion.tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<
+          OtherChildFields,
+          'id'
+        >
+      ).getObjectCollectionForTable('other_children');
+      otherChildRows.push({ id: 'survivor', other_set_null_id: 'org' });
+
+      if (throwAfterDelete) {
+        const origDelete = mixedCase.deleteSpy.getMockImplementation()!;
+        mixedCase.deleteSpy.mockImplementation(async (qc, f, id) => {
+          await origDelete(qc, f, id);
+          if (id === 'org') {
+            throw postDeleteError;
+          }
+        });
+      }
+
+      await mixedCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (queryContext) => {
+          const deletePromise = mixedCase.NodeEntity.deleter(
+            mixedCase.org,
+            queryContext,
+          ).deleteAsync();
+          if (throwAfterDelete) {
+            await expect(deletePromise).rejects.toBe(postDeleteError);
+          } else {
+            await deletePromise;
+          }
+          const loader = mixedCase.NodeEntity.loader(mixedCase.viewerContext, queryContext);
+          expect((await loader.loadByIDAsync('survivor')).getField('cache_only_set_null_id')).toBe(
+            null,
+          );
+          expect(
+            (await loader.loadByFieldEqualingAsync('slug', 'new'))?.getField(
+              'cache_only_set_null_id',
+            ),
+          ).toBeNull();
+          expect(
+            (
+              await OtherChildEntity.loader(mixedCase.viewerContext, queryContext).loadByIDAsync(
+                'survivor',
+              )
+            ).getField('other_set_null_id'),
+          ).toBeNull();
+        },
+      );
+
+      if (!throwAfterDelete) {
+        expect(idFieldInAfterDelete).toBeNull();
+        expect(slugFieldInAfterDelete).toBeNull();
+      }
+      expect(
+        (
+          await mixedCase.NodeEntity.loader(mixedCase.viewerContext).loadByFieldEqualingAsync(
+            'slug',
+            'new',
+          )
+        )?.getField('cache_only_set_null_id'),
+      ).toBeNull();
+    }
+  });
+
+  it('invalidates transitive database-cascaded cycles, write-then-throw deletes, and recreated children across transaction contexts', async () => {
+    // 1. Transitive artifact holds its beforeDelete until project's physical delete, then throws
+    const artifactGate = createDeferred();
+    const artifactTriggerError = new Error('artifact beforeDelete failed after transitive cascade');
+    const transitiveCase = await makeNodes(
+      [
+        { id: 'org' },
+        { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+        { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+        { id: 'artifact', cache_only_cascade_id: 'build' },
+      ],
+      {
+        onBeforeDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'artifact') {
+            await artifactGate.promise;
+            throw artifactTriggerError;
+          }
+        },
+        onAfterDelete: async (_vc, _qc, entity) => {
+          if (entity.getID() === 'project') {
+            artifactGate.resolve();
+          }
+        },
+      },
+    );
+    const outerTransitiveLoader = transitiveCase.NodeEntity.loader(transitiveCase.viewerContext);
+    expect(await outerTransitiveLoader.loadByIDNullableAsync('artifact')).not.toBeNull();
+    expect(await outerTransitiveLoader.loadByIDNullableAsync('build')).not.toBeNull();
+    try {
+      await transitiveCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+        'postgres',
+        async (outerQueryContext) => {
+          const outerTxLoader = transitiveCase.NodeEntity.loader(
+            transitiveCase.viewerContext,
+            outerQueryContext,
+          );
+          expect(await outerTxLoader.loadByIDNullableAsync('artifact')).not.toBeNull();
+          await outerQueryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+            const innerTxLoader = transitiveCase.NodeEntity.loader(
+              transitiveCase.viewerContext,
+              innerQueryContext,
+            );
+            expect(await innerTxLoader.loadByIDNullableAsync('build')).not.toBeNull();
+            await expect(
+              transitiveCase.NodeEntity.deleter(
+                transitiveCase.org,
+                innerQueryContext,
+              ).deleteAsync(),
+            ).rejects.toBe(artifactTriggerError);
+            expect(await innerTxLoader.loadByIDNullableAsync('artifact')).toBeNull();
+            expect(await innerTxLoader.loadByIDNullableAsync('build')).toBeNull();
+          });
+          // Parent context in the transaction tree was also cleared at project's physical delete
+          expect(await outerTxLoader.loadByIDNullableAsync('artifact')).toBeNull();
+        },
+      );
+    } finally {
+      artifactGate.resolve();
+    }
+    expect(await outerTransitiveLoader.loadByIDNullableAsync('artifact')).toBeNull();
+    expect(await outerTransitiveLoader.loadByIDNullableAsync('build')).toBeNull();
+
+    // 2. project's deleteAsync writes (DB cascades build) then throws
+    const projectDeleteError = new Error('project delete threw after DB cascade');
+    const cycleDeleteThrow = await makeNodes([
+      { id: 'org' },
+      { id: 'project', cascade_id: 'org', other_cascade_id: 'build' },
+      { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'project' },
+    ]);
+    const origDeleteImpl = cycleDeleteThrow.deleteSpy.getMockImplementation()!;
+    cycleDeleteThrow.deleteSpy.mockImplementation(async (qc, f, id) => {
+      await origDeleteImpl(qc, f, id);
+      if (id === 'project') {
+        throw projectDeleteError;
+      }
+    });
+    expect(
+      await cycleDeleteThrow.NodeEntity.loader(
+        cycleDeleteThrow.viewerContext,
+      ).loadByIDNullableAsync('build'),
+    ).not.toBeNull();
+    await cycleDeleteThrow.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const loader = cycleDeleteThrow.NodeEntity.loader(
+          cycleDeleteThrow.viewerContext,
+          queryContext,
+        );
+        expect(await loader.loadByIDNullableAsync('build')).not.toBeNull();
+        await expect(
+          cycleDeleteThrow.NodeEntity.deleter(cycleDeleteThrow.org, queryContext).deleteAsync(),
+        ).rejects.toBe(projectDeleteError);
+        expect(await loader.loadByIDNullableAsync('build')).toBeNull();
+      },
+    );
+    expect(
+      await cycleDeleteThrow.NodeEntity.loader(
+        cycleDeleteThrow.viewerContext,
+      ).loadByIDNullableAsync('build'),
+    ).toBeNull();
+
+    // 3. Child explicitly deleted before parent and recreated by parent's beforeDelete with a
+    // cache-only cascade edge is cleared again when parent physically deletes it
+    let buildInOrgAfterDelete: unknown = 'unset';
+    const recreatedCase = await makeNodes(
+      [{ id: 'org' }, { id: 'build', cascade_id: 'org', cache_only_cascade_id: 'org' }],
+      {
+        onBeforeDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'org') {
+            recreatedCase.rows.push({
+              id: 'build',
+              cascade_id: null,
+              cache_only_cascade_id: 'org',
+            });
+            expect(
+              await recreatedCase.NodeEntity.loader(
+                viewerContext,
+                queryContext,
+              ).loadByIDNullableAsync('build'),
+            ).not.toBeNull();
+          }
+        },
+        onAfterDelete: async (viewerContext, queryContext, entity) => {
+          if (entity.getID() === 'org') {
+            buildInOrgAfterDelete = await recreatedCase.NodeEntity.loader(
+              viewerContext,
+              queryContext,
+            ).loadByIDNullableAsync('build');
+          }
+        },
+      },
+    );
+    await recreatedCase.viewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        await recreatedCase.NodeEntity.deleter(recreatedCase.org, queryContext).deleteAsync();
+        expect(
+          await recreatedCase.NodeEntity.loader(
+            recreatedCase.viewerContext,
+            queryContext,
+          ).loadByIDNullableAsync('build'),
+        ).toBeNull();
+      },
+    );
+    expect(buildInOrgAfterDelete).toBeNull();
+
+    // 4. Stale parent loaded with a null alternate lookup field still clears the live transaction
+    // tree on physical delete because the database-managed inbound edge is declared on its schema
+    interface AltParentFields {
+      id: string;
+      slug: string | null;
+    }
+    interface AltChildFields {
+      id: string;
+      parentSlug: string;
+    }
+    let altChildInParentAfterDelete: unknown = 'unset';
+    let altParentConfig!: EntityConfiguration<AltParentFields, 'id'>;
+    let altChildConfig!: EntityConfiguration<AltChildFields, 'id'>;
+    const AltParentEntity = defineTestEntityClass<AltParentFields>(
+      'AltParentEntity',
+      () => altParentConfig,
+      {
+        mutationTriggers: {
+          afterDelete: [
+            createTestMutationTrigger(async (vc, qc) => {
+              altChildInParentAfterDelete = await AltChildEntity.loader(
+                vc,
+                qc,
+              ).loadByIDNullableAsync('alt-child');
+            }),
+          ],
+        },
+      },
+    );
+    const AltChildEntity = defineTestEntityClass<AltChildFields>(
+      'AltChildEntity',
+      () => altChildConfig,
+    );
+    altParentConfig = createTestEntityConfiguration<AltParentFields>(
+      'alt_parents',
+      { slug: new StringField({ columnName: 'slug', cache: true }) },
+      [AltChildEntity],
+    );
+    altChildConfig = createTestEntityConfiguration<AltChildFields>('alt_children', {
+      parentSlug: createTestEdgeField(
+        'parent_slug',
+        AltParentEntity,
+        EntityEdgeDeletionBehavior.CASCADE_DELETE_INVALIDATE_CACHE_ONLY,
+        { association: { associatedEntityLookupByField: 'slug' } },
+      ),
+    });
+    const altCompanionProvider = createUnitTestEntityCompanionProvider();
+    const altViewerContext = new TestViewerContext(altCompanionProvider);
+    const altParentAdapter = altCompanionProvider.getCompanionForEntity(AltParentEntity)
+      .tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<AltParentFields, 'id'>;
+    const altChildAdapter = altCompanionProvider.getCompanionForEntity(AltChildEntity)
+      .tableDataCoordinator.databaseAdapter as StubDatabaseAdapter<AltChildFields, 'id'>;
+    const altParentRows = altParentAdapter.getObjectCollectionForTable('alt_parents');
+    const altChildRows = altChildAdapter.getObjectCollectionForTable('alt_children');
+    altParentRows.push({ id: 'alt-parent', slug: null });
+    const staleNullParent =
+      await AltParentEntity.loader(altViewerContext).loadByIDAsync('alt-parent');
+    // Simulate concurrent slug update + FK-linked child creation after staleNullParent was loaded
+    altParentRows[0]!['slug'] = 'p1';
+    altChildRows.push({ id: 'alt-child', parent_slug: 'p1' });
+    const origAltDelete = altParentAdapter.deleteAsync.bind(altParentAdapter);
+    jest.spyOn(altParentAdapter, 'deleteAsync').mockImplementation(async (qc, f, id) => {
+      const parentRow = altParentRows.find((r) => r['id'] === id);
+      const res = await origAltDelete(qc, f, id);
+      if (parentRow?.['slug']) {
+        for (let i = altChildRows.length - 1; i >= 0; i--) {
+          if (altChildRows[i]!['parent_slug'] === parentRow['slug']) {
+            altChildRows.splice(i, 1);
+          }
+        }
+      }
+      return res;
+    });
+    await altViewerContext.runInTransactionForDatabaseAdapterFlavorAsync(
+      'postgres',
+      async (queryContext) => {
+        const childLoader = AltChildEntity.loader(altViewerContext, queryContext);
+        expect(await childLoader.loadByIDNullableAsync('alt-child')).not.toBeNull();
+        await AltParentEntity.deleter(staleNullParent, queryContext).deleteAsync();
+        expect(await childLoader.loadByIDNullableAsync('alt-child')).toBeNull();
+      },
+    );
+    expect(altChildInParentAfterDelete).toBeNull();
+  });
 
   it('settles started SET_NULL adapter writes and preserves the first chronological error over a later index-0 error', async () => {
     for (const slowFailsLater of [false, true]) {
