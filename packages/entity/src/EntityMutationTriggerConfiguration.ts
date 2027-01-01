@@ -45,7 +45,10 @@ export interface EntityMutationTriggerConfiguration<
     TSelectedFields
   >[];
   /**
-   * Trigger set that runs within the transaction but after the entity is updated in the database and cache is invalidated.
+   * Trigger set that runs within the transaction after the entity is updated in the database and
+   * local caches are invalidated. For `SET_NULL_INVALIDATE_CACHE_ONLY` edges, the database
+   * nullifies the column when the referenced parent row is physically deleted, so `afterUpdate`
+   * runs before that parent delete and may still see the prior foreign-key value.
    */
   readonly afterUpdate?: readonly EntityMutationTrigger<
     TFields,
@@ -66,7 +69,13 @@ export interface EntityMutationTriggerConfiguration<
     TSelectedFields
   >[];
   /**
-   * Trigger set that runs within the transaction but after the entity is deleted from the database and cache is invalidated.
+   * Trigger set that runs within the transaction after the entity is deleted from the database and
+   * local caches are invalidated. Along an acyclic `CASCADE_DELETE_INVALIDATE_CACHE_ONLY` chain,
+   * logical descendants (including intermediate logical parents) run their `afterDelete` triggers
+   * before the ancestor issuing the physical delete executes the database foreign-key cascade; that
+   * ancestor and any outer `CASCADE_DELETE` ancestors above it observe the cascade's effects in
+   * their `afterDelete` triggers. In a cycle of cascading edges, an ancestor's physical delete can
+   * run before a descendant finishes.
    */
   readonly afterDelete?: readonly EntityMutationTrigger<
     TFields,
@@ -87,8 +96,11 @@ export interface EntityMutationTriggerConfiguration<
     TSelectedFields
   >[];
   /**
-   * Trigger set that runs within the transaction but after the entity is created in, updated in, or deleted from
-   * the database and the cache is invalidated.
+   * Trigger set that runs within the transaction after the entity is created in, updated in, or
+   * deleted from the database and local caches are invalidated. For
+   * `SET_NULL_INVALIDATE_CACHE_ONLY` updates and `CASCADE_DELETE_INVALIDATE_CACHE_ONLY` chains,
+   * `afterAll` follows the same timing with respect to database foreign-key actions as
+   * `afterUpdate` and `afterDelete`.
    */
   readonly afterAll?: readonly EntityMutationTrigger<
     TFields,
