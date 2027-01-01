@@ -81,7 +81,15 @@ export abstract class EntitySecondaryCacheLoader<
   ): Promise<ReadonlyMap<Readonly<TLoadParams>, Result<TEntity> | null>> {
     const loadParamsToFieldObjects = await this.secondaryEntityCache.loadManyThroughAsync(
       loadParamsArray,
-      this.fetchObjectsFromDatabaseAsync.bind(this),
+      async (fetcherLoadParamsArray) => {
+        const fetchedObjects = await this.fetchObjectsFromDatabaseAsync(fetcherLoadParamsArray);
+        return new Map(
+          fetcherLoadParamsArray.map((loadParams) => [
+            loadParams,
+            fetchedObjects.get(loadParams) ?? null,
+          ]),
+        );
+      },
     );
 
     return await mapMapAsync(loadParamsToFieldObjects, async (fieldObject) =>
@@ -103,13 +111,14 @@ export abstract class EntitySecondaryCacheLoader<
   }
 
   /**
-   * Load through method called to fetch objects when load params objects are not in the cache
+   * Load through method called to fetch objects when load params objects are not in the cache.
+   * May return a sparse map; omitted keys and `undefined` values are treated as cache misses (`null`).
    *
    * @param loadParamsArray - array of load params objects to load
    */
   protected abstract fetchObjectsFromDatabaseAsync(
     loadParamsArray: readonly Readonly<TLoadParams>[],
-  ): Promise<ReadonlyMap<Readonly<Readonly<TLoadParams>>, Readonly<TFields> | null>>;
+  ): Promise<ReadonlyMap<Readonly<TLoadParams>, Readonly<TFields> | null | undefined>>;
 
   /**
    * Helper to get construction utils for instantiating a EntitySecondaryCacheLoader.
