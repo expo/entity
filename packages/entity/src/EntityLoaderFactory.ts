@@ -50,9 +50,10 @@ export class EntityLoaderFactory<
     TSelectedFields
   > {
     return new EntityInvalidationUtils(
-      this.entityCompanion.entityCompanionDefinition.entityConfiguration,
+      this.entityCompanion.tableDataCoordinator.entityConfiguration,
       this.dataManager,
       this.metricsAdapter,
+      this.entityCompanion.entityCompanionDefinition.entityConfiguration,
     );
   }
 
