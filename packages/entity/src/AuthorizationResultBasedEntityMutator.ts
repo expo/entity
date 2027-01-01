@@ -124,9 +124,10 @@ import { computeIfAbsent } from './utils/collections/maps.ts';
  *
  * #### Invalidation pitfalls
  *
- * One may have noticed that the above invalidation strategy still isn't perfect. Cache invalidation is hard.
- * There still exists a very short moment in time between when invalidation occurs and when the transaction is committed,
- * so dirty cache writes are still possible, especially in systems reading an object frequently and writing to the same object.
+ * Post-commit invalidation still leaves a race with concurrent reads: reads between commit and
+ * invalidation can briefly see the prior cached value, and a reader that queries the database
+ * before commit can write a stale row or negative entry after invalidation runs, which persists
+ * until the next invalidation or TTL expiry.
  *
  * Invalidation covers the field values that the mutator knows, including cacheable non-ID columns
  * returned under the row lock by adapters that support `RETURNING` prior rows on update and
@@ -148,8 +149,11 @@ import { computeIfAbsent } from './utils/collections/maps.ts';
  * loading an entity or passing them to a mutator, because caches and DataLoaders key on those
  * values.
  *
- * For now, the entity framework does not attempt to provide a further solution to these problems since it is likely
- * solutions will be case-specific. Some fun reads on the topic:
+ * The framework accepts these cache-aside trade-offs for now. Guarding fills with leases or
+ * invalidation markers adds cross-adapter complexity, extra cache traffic and memory, and eviction
+ * or slow-query trade-offs that depend on the workload; callers that need tighter bounds can
+ * shorten cache TTLs or disable caching on the affected keys or entity. Some fun reads on the
+ * topic:
  * - https://engineering.fb.com/2013/06/25/core-infra/tao-the-power-of-the-graph/
  * - https://hazelcast.com/blog/a-hitchhikers-guide-to-caching-patterns/
  */
