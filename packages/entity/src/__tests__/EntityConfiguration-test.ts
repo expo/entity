@@ -218,6 +218,39 @@ describe(EntityConfiguration, () => {
         expect(entityConfiguration.cacheKeyVersion).toEqual(100);
       });
     });
+
+    describe('reloadAfterCreate', () => {
+      it('defaults to false and respects true', () => {
+        const defaultConfig = new EntityConfiguration<Blah2T, 'id'>({
+          idField: 'id',
+          tableName: 'blah',
+          schema: {
+            id: new UUIDField({
+              columnName: 'id',
+              cache: false,
+            }),
+          },
+          databaseAdapterFlavor: 'postgres',
+          cacheAdapterFlavor: 'redis',
+        });
+        expect(defaultConfig.reloadAfterCreate).toBe(false);
+
+        const reloadingConfig = new EntityConfiguration<Blah2T, 'id'>({
+          idField: 'id',
+          tableName: 'blah',
+          schema: {
+            id: new UUIDField({
+              columnName: 'id',
+              cache: false,
+            }),
+          },
+          databaseAdapterFlavor: 'postgres',
+          cacheAdapterFlavor: 'redis',
+          reloadAfterCreate: true,
+        });
+        expect(reloadingConfig.reloadAfterCreate).toBe(true);
+      });
+    });
   });
 
   describe('validation', () => {

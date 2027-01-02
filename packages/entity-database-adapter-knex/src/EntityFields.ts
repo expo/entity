@@ -19,6 +19,10 @@ export class JSONArrayField<TRequireExplicitCache extends boolean> extends Entit
 export class MaybeJSONArrayField<
   TRequireExplicitCache extends boolean,
 > extends EntityFieldDefinition<any | any[], TRequireExplicitCache> {
+  // PostgreSQL stores JSON numbers as arbitrary-precision numeric while pg parses them with
+  // JSON.parse, so distinct database keys can decode to the same safe JS integer
+  override readonly canReuseReturnedID = false;
+
   protected validateInputValueInternal(_value: any): boolean {
     return true;
   }

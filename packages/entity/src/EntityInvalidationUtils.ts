@@ -170,10 +170,60 @@ export class EntityInvalidationUtils<
    *
    * @internal
    */
-  public clearNonIDTransactionalDataLoaders(queryContext: EntityTransactionalQueryContext): void {
+  public clearNonIDTransactionalDataLoaders(
+    queryContext: EntityTransactionalQueryContext,
+    preserveClassIDField = false,
+  ): void {
     this.dataManager.clearNonIDTransactionalDataLoaders(
       queryContext,
-      this.entityConfiguration.idField,
+      preserveClassIDField
+        ? this.classEntityConfiguration.idField
+        : this.entityConfiguration.idField,
+    );
+  }
+
+  /**
+   * Whether creates for this entity class should reload the inserted row from the database instead
+   * of using the row returned by the insert statement. Checks `reloadAfterCreate` on the class
+   * configuration and requires `canReuseReturnedID` from both the class schema and the table
+   * coordinator schema for the class's ID field (failing closed if the coordinator omits it).
+   *
+   * @internal
+   */
+  public shouldReloadAfterCreate(): boolean {
+    if (this.classEntityConfiguration.reloadAfterCreate) {
+      return true;
+    }
+    const idField = this.classEntityConfiguration.idField;
+    const classFieldDefinition = this.classEntityConfiguration.schema.get(idField)!;
+    const coordinatorFieldDefinition = this.entityConfiguration.schema.get(idField);
+    return (
+      !classFieldDefinition.canReuseReturnedID || !coordinatorFieldDefinition?.canReuseReturnedID
+    );
+  }
+
+  /**
+   * Run `fn` while a single-ID transactional load in the same async call chain for `id` in
+   * `queryContext` either serves the inserted `row` (when provided and still fresh) without
+   * querying the database or populating external caches, or clears any warmed ID entry before
+   * reloading fresh from the database.
+   *
+   * @internal
+   */
+  public async runWithInsertedRowAsync<T>(
+    queryContext: EntityTransactionalQueryContext,
+    id: TFields[TIDField],
+    row: Readonly<TFields> | undefined,
+    expectedGeneration: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return await this.dataManager.runWithInsertedRowAsync(
+      queryContext,
+      this.classEntityConfiguration.idField,
+      id,
+      row,
+      expectedGeneration,
+      fn,
     );
   }
 
@@ -188,7 +238,9 @@ export class EntityInvalidationUtils<
 
   /**
    * Invalidate all local dataloaders specific to a transaction for an entity. One potential use case would be to keep the entity
-   * framework in sync with changes made to data outside of the framework.
+   * framework in sync with changes made to data outside of the framework. When performing raw SQL
+   * writes outside Entity mutators and database adapters in the same transaction tree as
+   * `createAsync`, serialize the raw write and this invalidation call with `createAsync`.
    * @param entity - entity to be invalidated
    */
   public invalidateEntityForTransaction(

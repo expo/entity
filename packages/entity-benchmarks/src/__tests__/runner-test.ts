@@ -44,7 +44,7 @@ describe(measureScenarioAsync, () => {
         'MGET 100, SET 50',
         'SELECT 50 (50)',
       ],
-      'create (2 cached fields)': ['DEL 2', 'BEGIN, INSERT 1, SELECT 1 (1), COMMIT'],
+      'create (2 cached fields)': ['DEL 2', 'BEGIN, INSERT 1, COMMIT'],
       'update (2 cached fields)': ['DEL 2', 'BEGIN, UPDATE 1, SELECT 1 (1), COMMIT'],
       'update (cached email, populated cache)': ['DEL 3', 'BEGIN, UPDATE 1, SELECT 1 (1), COMMIT'],
       'delete (cascades to 10 rows)': [

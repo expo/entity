@@ -348,5 +348,56 @@ describe(EntityDatabaseAdapter, () => {
         ]),
       ).resolves.toEqual({});
     });
+
+    it('tracks transactional writes via isInTransaction even when the context comes from another module instance', async () => {
+      const events: string[] = [];
+      const foreignTransactionalContext = {
+        getQueryInterface: () => ({}),
+        isInTransaction: () => true,
+        consumePendingCreateInsert: () => false,
+        beginTreeWrite: () => {
+          events.push('begin');
+          return { generation: 1, hadOverlapAtStart: false };
+        },
+        endTreeWrite: () => {
+          events.push('end');
+        },
+      } as unknown as EntityQueryContext;
+      const nonTransactionalContext = {
+        getQueryInterface: () => ({}),
+        isInTransaction: () => false,
+      } as unknown as EntityQueryContext;
+
+      const adapter = new TestEntityDatabaseAdapter({
+        insertResults: [{ string_field: 'hello' }],
+        updateResults: { updatedRowCount: 1 },
+        deleteResults: { deletedRowCount: 1 },
+      });
+      await adapter.insertAsync(foreignTransactionalContext, {});
+      await adapter.updateAsync(foreignTransactionalContext, 'customIdField', 'wat', {});
+      await adapter.deleteAsync(foreignTransactionalContext, 'customIdField', 'wat');
+      await adapter.insertAsync(nonTransactionalContext, {});
+      await adapter.updateAsync(nonTransactionalContext, 'customIdField', 'wat', {});
+      await adapter.deleteAsync(nonTransactionalContext, 'customIdField', 'wat');
+      expect(events).toEqual(['begin', 'end', 'begin', 'end', 'begin', 'end']);
+
+      // Releases the write count in finally even when the adapter throws
+      const failingAdapter = new TestEntityDatabaseAdapter({
+        insertResults: [],
+        updateResults: { updatedRowCount: 0 },
+        deleteResults: { deletedRowCount: 2 },
+      });
+      events.length = 0;
+      await expect(failingAdapter.insertAsync(foreignTransactionalContext, {})).rejects.toThrow(
+        EntityDatabaseAdapterEmptyInsertResultError,
+      );
+      await expect(
+        failingAdapter.updateAsync(foreignTransactionalContext, 'customIdField', 'wat', {}),
+      ).rejects.toThrow(EntityDatabaseAdapterEmptyUpdateResultError);
+      await expect(
+        failingAdapter.deleteAsync(foreignTransactionalContext, 'customIdField', 'wat'),
+      ).rejects.toThrow(EntityDatabaseAdapterExcessiveDeleteResultError);
+      expect(events).toEqual(['begin', 'end', 'begin', 'end', 'begin', 'end']);
+    });
   });
 });

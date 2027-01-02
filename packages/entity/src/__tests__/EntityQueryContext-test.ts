@@ -772,4 +772,31 @@ describe(EntityQueryContext, () => {
       );
     });
   });
+
+  describe('pending create insert marker', () => {
+    it('matches only the exact adapter and object references once', async () => {
+      const adapterA = {};
+      const adapterB = {};
+      const object1 = {};
+      const object2 = {};
+
+      await new StubQueryContextProvider().runInTransactionAsync(async (queryContext) => {
+        expect(queryContext.consumePendingCreateInsert(adapterA, object1)).toBe(false);
+
+        queryContext.setPendingCreateInsert({ adapter: adapterA, object: object1 });
+        // Different adapter with same object does not consume the marker
+        expect(queryContext.consumePendingCreateInsert(adapterB, object1)).toBe(false);
+        // Same adapter with different object does not consume the marker
+        expect(queryContext.consumePendingCreateInsert(adapterA, object2)).toBe(false);
+        // Exact pair consumes once; subsequent calls return false
+        expect(queryContext.consumePendingCreateInsert(adapterA, object1)).toBe(true);
+        expect(queryContext.consumePendingCreateInsert(adapterA, object1)).toBe(false);
+
+        // Explicit clear drops an unconsumed marker
+        queryContext.setPendingCreateInsert({ adapter: adapterA, object: object1 });
+        queryContext.setPendingCreateInsert(undefined);
+        expect(queryContext.consumePendingCreateInsert(adapterA, object1)).toBe(false);
+      });
+    });
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import DataLoader from 'dataloader';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { setImmediate } from 'node:timers/promises';
 import {
   anyNumber,
@@ -14,9 +15,12 @@ import {
 
 import { EntityConfiguration } from '../../EntityConfiguration.ts';
 import type { EntityDatabaseAdapter } from '../../EntityDatabaseAdapter.ts';
-import { BufferField, DateField, StringField } from '../../EntityFields.ts';
+import { BufferField, DateField, FloatField, StringField } from '../../EntityFields.ts';
 import type { EntityQueryContext } from '../../EntityQueryContext.ts';
-import { TransactionalDataLoaderMode } from '../../EntityQueryContext.ts';
+import {
+  EntityTransactionalQueryContext,
+  TransactionalDataLoaderMode,
+} from '../../EntityQueryContext.ts';
 import type { IEntityMetricsAdapter } from '../../metrics/IEntityMetricsAdapter.ts';
 import {
   EntityMetricsLoadType,
@@ -837,6 +841,581 @@ describe(EntityDataManager, () => {
       });
     });
   });
+
+  it.each([
+    [TransactionalDataLoaderMode.ENABLED, 0, 1],
+    [TransactionalDataLoaderMode.ENABLED_BATCH_ONLY, 1, 0],
+    [TransactionalDataLoaderMode.DISABLED, 1, 0],
+  ])(
+    'serves a scoped inserted row once without touching external caches and caches later ID loads only in ENABLED (%s)',
+    async (
+      transactionalDataLoaderMode,
+      expectedSecondLoadFetchCount,
+      expectedLoaderMapCountAfterConsume,
+    ) => {
+      const objects = getObjects();
+      const row = objects.get(testEntityConfiguration.tableName)![0]!;
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, objects),
+      );
+      const cacheAdapter = new InMemoryFullCacheStubCacheAdapterProvider().getCacheAdapter(
+        testEntityConfiguration,
+      );
+      const entityCache = new ReadThroughEntityCache(testEntityConfiguration, cacheAdapter);
+      const entityDataManager = new EntityDataManager(
+        databaseAdapter,
+        entityCache,
+        new StubQueryContextProvider(),
+        new NoOpEntityMetricsAdapter(),
+        TestEntity.name,
+      );
+      const fetchSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+      const cacheReadSpy = jest.spyOn(entityCache, 'readManyThroughAsync');
+      const cacheWriteSpy = jest.spyOn(cacheAdapter, 'cacheHitsAndMissesAsync');
+      const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+        'customIdField',
+      );
+      const value = new SingleFieldValueHolder<TestFields, 'customIdField'>(row.customIdField);
+
+      await new StubQueryContextProvider().runInTransactionAsync(
+        async (queryContext) => {
+          const firstLoaded = await entityDataManager.runWithInsertedRowAsync(
+            queryContext,
+            'customIdField',
+            row.customIdField,
+            row,
+            queryContext.getTreeInvalidationGeneration(),
+            async () => await entityDataManager.loadManyEqualingAsync(queryContext, key, [value]),
+          );
+          expect(firstLoaded.get(value)).toEqual([row]);
+          expect(fetchSpy).toHaveBeenCalledTimes(0);
+          expect(entityDataManager['transactionalDataLoaders'].size).toBe(
+            expectedLoaderMapCountAfterConsume,
+          );
+
+          const secondLoaded = await entityDataManager.loadManyEqualingAsync(queryContext, key, [
+            value,
+          ]);
+          expect(secondLoaded.get(value)).toEqual([row]);
+        },
+        { transactionalDataLoaderMode },
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(expectedSecondLoadFetchCount);
+      expect(cacheReadSpy).not.toHaveBeenCalled();
+      expect(cacheWriteSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('scopes inserted rows by async call chain, manager, transaction, field, value, generation, savepoint, and lifetime', async () => {
+    const objects = getObjects();
+    const rows = objects.get(testEntityConfiguration.tableName)!;
+    const row1 = rows[0]!;
+    const row2 = rows[1]!;
+    const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+      testEntityConfiguration,
+      StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, objects),
+    );
+    const queryContextProvider = new StubQueryContextProvider();
+    const entityDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(
+        testEntityConfiguration,
+        new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+      ),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const otherDataManager = new EntityDataManager(
+      databaseAdapter,
+      new ReadThroughEntityCache(
+        testEntityConfiguration,
+        new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+      ),
+      queryContextProvider,
+      new NoOpEntityMetricsAdapter(),
+      TestEntity.name,
+    );
+    const fetchSpy = jest.spyOn(databaseAdapter, 'fetchManyWhereAsync');
+    const idKey = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+      'customIdField',
+    );
+    const stringKey = new SingleFieldHolder<TestFields, 'customIdField', 'stringField'>(
+      'stringField',
+    );
+    const compositeKey = new CompositeFieldHolder<TestFields, 'customIdField'>([
+      'customIdField',
+      'stringField',
+    ]);
+    const id1 = new SingleFieldValueHolder<TestFields, 'customIdField'>(row1.customIdField);
+    const id2 = new SingleFieldValueHolder<TestFields, 'customIdField'>(row2.customIdField);
+    const syntheticRow1: TestFields = { ...row1, stringField: 'synthetic-1' };
+    const syntheticRow2: TestFields = { ...row1, stringField: 'synthetic-2' };
+
+    // 1. Mismatched row[idField] and forced reload (row = undefined) reload from DB
+    await queryContextProvider.runInTransactionAsync(async (queryContext) => {
+      const loaded = await entityDataManager.runWithInsertedRowAsync(
+        queryContext,
+        'customIdField',
+        row2.customIdField,
+        syntheticRow1,
+        queryContext.getTreeInvalidationGeneration(),
+        async () => await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id2]),
+      );
+      expect(loaded.get(id2)).toEqual([row2]);
+
+      // Forced reload (row = undefined) clears a warmed ID entry in ENABLED before querying DB
+      databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[1] = {
+        ...databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[1]!,
+        string_field: 'fresh-forced-reload',
+      };
+      const forcedReload = await entityDataManager.runWithInsertedRowAsync(
+        queryContext,
+        'customIdField',
+        row2.customIdField,
+        undefined,
+        queryContext.getTreeInvalidationGeneration(),
+        async () => await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id2]),
+      );
+      expect(forcedReload.get(id2)?.[0]?.stringField).toBe('fresh-forced-reload');
+      databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[1] = {
+        ...databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[1]!,
+        string_field: row2.stringField,
+      };
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // 2. Non-transactional, other-manager, multi-value, composite, non-ID, and mismatched-ID loads
+    //    ignore the scoped row while preserving it for the matching single-ID transactional load
+    fetchSpy.mockClear();
+    await queryContextProvider.runInTransactionAsync(
+      async (queryContext) => {
+        const result = await entityDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'customIdField',
+          row1.customIdField,
+          syntheticRow1,
+          queryContext.getTreeInvalidationGeneration(),
+          async () => {
+            const nonTxLoaded = await entityDataManager.loadManyEqualingAsync(
+              queryContextProvider.getQueryContext(),
+              idKey,
+              [id1],
+            );
+            expect(nonTxLoaded.get(id1)).toEqual([row1]);
+
+            const otherManagerLoaded = await otherDataManager.loadManyEqualingAsync(
+              queryContext,
+              idKey,
+              [id1],
+            );
+            expect(otherManagerLoaded.get(id1)).toEqual([row1]);
+
+            const multiLoaded = await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [
+              id1,
+              id2,
+            ]);
+            expect(multiLoaded.get(id2)).toEqual([row2]);
+
+            const compositeLoaded = await entityDataManager.loadManyEqualingAsync(
+              queryContext,
+              compositeKey,
+              [
+                new CompositeFieldValueHolder({
+                  customIdField: row1.customIdField,
+                  stringField: row1.stringField,
+                }),
+              ],
+            );
+            expect(compositeLoaded.size).toBe(1);
+
+            const nonIdLoaded = await entityDataManager.loadManyEqualingAsync(
+              queryContext,
+              stringKey,
+              [new SingleFieldValueHolder(row1.stringField)],
+            );
+            expect(nonIdLoaded.size).toBe(1);
+
+            const wrongIdLoaded = await entityDataManager.loadManyEqualingAsync(
+              queryContext,
+              idKey,
+              [id2],
+            );
+            expect(wrongIdLoaded.get(id2)).toEqual([row2]);
+
+            // Matching single-ID load still consumes the scoped inserted row
+            const matched = await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [
+              id1,
+            ]);
+            expect(matched.get(id1)).toEqual([syntheticRow1]);
+            return matched;
+          },
+        );
+        expect(result.get(id1)).toEqual([syntheticRow1]);
+      },
+      { transactionalDataLoaderMode: TransactionalDataLoaderMode.ENABLED_BATCH_ONLY },
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+
+    // 3. Parallel reader on the EXACT SAME transaction outside the scoped async chain hits DB
+    //    instead of consuming the create's row (in both ENABLED_BATCH_ONLY and DISABLED), and
+    //    concurrent separate transactions sharing one EntityDataManager also stay isolated
+    for (const transactionalDataLoaderMode of [
+      TransactionalDataLoaderMode.ENABLED_BATCH_ONLY,
+      TransactionalDataLoaderMode.DISABLED,
+    ]) {
+      fetchSpy.mockClear();
+      await queryContextProvider.runInTransactionAsync(
+        async (queryContext) => {
+          let releaseScoped!: () => void;
+          const scopedPaused = new Promise<void>((resolve) => {
+            releaseScoped = resolve;
+          });
+          let markScopedEntered!: () => void;
+          const scopedEntered = new Promise<void>((resolve) => {
+            markScopedEntered = resolve;
+          });
+          const scopedPromise = entityDataManager.runWithInsertedRowAsync(
+            queryContext,
+            'customIdField',
+            row1.customIdField,
+            syntheticRow1,
+            queryContext.getTreeInvalidationGeneration(),
+            async () => {
+              markScopedEntered();
+              await scopedPaused;
+              return (
+                await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1])
+              ).get(id1);
+            },
+          );
+          try {
+            await Promise.race([scopedEntered, scopedPromise]);
+            // Parallel read outside the scoped async call chain reads from DB, not syntheticRow1
+            const parallelRead = (
+              await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1])
+            ).get(id1);
+            expect(parallelRead).toEqual([row1]);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+            releaseScoped();
+            const scopedResult = await scopedPromise;
+            expect(scopedResult).toEqual([syntheticRow1]);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+          } finally {
+            releaseScoped();
+            await Promise.allSettled([scopedPromise]);
+          }
+        },
+        { transactionalDataLoaderMode },
+      );
+    }
+
+    fetchSpy.mockClear();
+    let releaseTx1!: () => void;
+    const tx1Ready = new Promise<void>((resolve) => {
+      releaseTx1 = resolve;
+    });
+    let tx1Inside!: () => void;
+    const tx1Entered = new Promise<void>((resolve) => {
+      tx1Inside = resolve;
+    });
+    const tx1Promise = queryContextProvider.runInTransactionAsync(async (tx1) => {
+      return await entityDataManager.runWithInsertedRowAsync(
+        tx1,
+        'customIdField',
+        row1.customIdField,
+        syntheticRow1,
+        tx1.getTreeInvalidationGeneration(),
+        async () => {
+          tx1Inside();
+          await tx1Ready;
+          return (await entityDataManager.loadManyEqualingAsync(tx1, idKey, [id1])).get(id1);
+        },
+      );
+    });
+    const tx2Promise = (async () => {
+      await Promise.race([tx1Entered, tx1Promise]);
+      return await queryContextProvider.runInTransactionAsync(async (tx2) => {
+        return await entityDataManager.runWithInsertedRowAsync(
+          tx2,
+          'customIdField',
+          row1.customIdField,
+          syntheticRow2,
+          tx2.getTreeInvalidationGeneration(),
+          async () => {
+            const res = (await entityDataManager.loadManyEqualingAsync(tx2, idKey, [id1])).get(id1);
+            releaseTx1();
+            return res;
+          },
+        );
+      });
+    })();
+    try {
+      const [tx1Result, tx2Result] = await Promise.all([tx1Promise, tx2Promise]);
+      expect(tx1Result).toEqual([syntheticRow1]);
+      expect(tx2Result).toEqual([syntheticRow2]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseTx1();
+      await Promise.allSettled([tx1Promise, tx2Promise]);
+    }
+
+    // 4. Generation change or active other savepoint rejects the scoped row, clears any warmed
+    //    ID entry in ENABLED so the fallback queries DB fresh, detaches the ALS holder payload
+    //    on consume/reject/throw so retained snapshots hold no row/manager/tx references, and
+    //    handles live non-ID loaders without an ID loader
+    fetchSpy.mockClear();
+    const capturedHolders: { payload: unknown }[] = [];
+    const originalRun = AsyncLocalStorage.prototype.run;
+    const captureSpy = jest.spyOn(AsyncLocalStorage.prototype, 'run').mockImplementation(function (
+      this: AsyncLocalStorage<any>,
+      store: any,
+      callback: any,
+      ...args: any[]
+    ) {
+      if (store && typeof store === 'object' && store.payload?.dataManager === entityDataManager) {
+        capturedHolders.push(store);
+      }
+      return originalRun.call(this, store, callback, ...args);
+    });
+    try {
+      await queryContextProvider.runInTransactionAsync(async (queryContext) => {
+        // Warm only a non-ID loader first so transactionalDataLoaders.get(txId) exists without idKey
+        await entityDataManager.loadManyEqualingAsync(queryContext, stringKey, [
+          new SingleFieldValueHolder(row1.stringField),
+        ]);
+        const afterInvalidation = await entityDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'customIdField',
+          row1.customIdField,
+          syntheticRow1,
+          queryContext.getTreeInvalidationGeneration(),
+          async () => {
+            queryContext.bumpTreeInvalidationGeneration();
+            return (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1])).get(
+              id1,
+            );
+          },
+        );
+        expect(afterInvalidation).toEqual([row1]);
+
+        // Now id1 IS cached in the ENABLED ID DataLoader; a generation bump before reload clears
+        // that warmed entry so the reload fetches fresh DB state instead of returning stale cache
+        const warmedReload = await entityDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'customIdField',
+          row1.customIdField,
+          syntheticRow1,
+          queryContext.getTreeInvalidationGeneration(),
+          async () => {
+            databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[0] = {
+              ...databaseAdapter.getObjectCollectionForTable(testEntityConfiguration.tableName)[0]!,
+              string_field: 'fresh-after-clear',
+            };
+            queryContext.bumpTreeInvalidationGeneration();
+            return (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1])).get(
+              id1,
+            );
+          },
+        );
+        expect(warmedReload?.[0]?.stringField).toBe('fresh-after-clear');
+
+        await queryContext.runInNestedTransactionAsync(async () => {
+          const duringOtherSavepoint = await entityDataManager.runWithInsertedRowAsync(
+            queryContext,
+            'customIdField',
+            row2.customIdField,
+            { ...row2, stringField: 'stale-savepoint' },
+            queryContext.getTreeInvalidationGeneration(),
+            async () =>
+              (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id2])).get(id2),
+          );
+          expect(duringOtherSavepoint).toEqual([row2]);
+        });
+
+        // Retained AsyncLocalStorage snapshot sees detached payload immediately upon consumption
+        // (before awaiting or leaving the callback) and cannot match even with another scope active
+        let runInSnapshot!: <R>(fn: () => R) => R;
+        await entityDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'customIdField',
+          row1.customIdField,
+          syntheticRow1,
+          queryContext.getTreeInvalidationGeneration(),
+          async () => {
+            const currentHolder = capturedHolders[capturedHolders.length - 1]!;
+            expect(currentHolder.payload).toBeDefined();
+            runInSnapshot = AsyncLocalStorage.snapshot();
+            const loadPromise = entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1]);
+            // Immediate detach on consumption occurs synchronously before the callback awaits/exits
+            expect(currentHolder.payload).toBeUndefined();
+            await loadPromise;
+          },
+        );
+        await entityDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'customIdField',
+          row2.customIdField,
+          { ...row2, stringField: 'other-active-scope' },
+          queryContext.getTreeInvalidationGeneration(),
+          async () => {
+            const fromSnapshot = await runInSnapshot(async () =>
+              (await entityDataManager.loadManyEqualingAsync(queryContext, idKey, [id1])).get(id1),
+            );
+            expect(fromSnapshot?.[0]?.stringField).toBe('fresh-after-clear');
+          },
+        );
+
+        // Forced reload with a NaN ID uses SameValueZero key matching to clear a warmed deleted
+        // NaN entry in ENABLED, and never reuses a NaN row even if one is passed directly
+        type FloatIDFields = { id: number; label: string };
+        const floatConfig = new EntityConfiguration<FloatIDFields, 'id'>({
+          idField: 'id',
+          tableName: 'float_nan_id_test',
+          schema: {
+            id: new FloatField({ columnName: 'id', cache: false }),
+            label: new StringField({ columnName: 'label' }),
+          },
+          databaseAdapterFlavor: 'postgres',
+          cacheAdapterFlavor: 'redis',
+        });
+        const floatStore = StubDatabaseAdapter.convertFieldObjectsToDataStore(
+          floatConfig,
+          new Map<string, FloatIDFields[]>([[floatConfig.tableName, [{ id: NaN, label: 'old' }]]]),
+        );
+        const floatAdapter = new StubDatabaseAdapter<FloatIDFields, 'id'>(floatConfig, floatStore);
+        const floatDataManager = new EntityDataManager(
+          floatAdapter,
+          new ReadThroughEntityCache(
+            floatConfig,
+            new NoCacheStubCacheAdapterProvider().getCacheAdapter(floatConfig),
+          ),
+          queryContextProvider,
+          new NoOpEntityMetricsAdapter(),
+          'FloatNaNEntity',
+        );
+        const floatFetchSpy = jest.spyOn(floatAdapter, 'fetchManyWhereAsync');
+        const floatIdKey = new SingleFieldHolder<FloatIDFields, 'id', 'id'>('id');
+        const nanVal = new SingleFieldValueHolder<FloatIDFields, 'id'>(NaN);
+
+        // Warm NaN in ENABLED, delete row from backing store without invalidating, then force reload
+        const warmedNaN = await floatDataManager.loadManyEqualingAsync(queryContext, floatIdKey, [
+          nanVal,
+        ]);
+        expect(warmedNaN.get(nanVal)).toEqual([{ id: NaN, label: 'old' }]);
+        floatAdapter.getObjectCollectionForTable(floatConfig.tableName).length = 0;
+
+        const reloadedUndefinedRow = await floatDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'id',
+          NaN,
+          undefined,
+          queryContext.getTreeInvalidationGeneration(),
+          async () =>
+            (await floatDataManager.loadManyEqualingAsync(queryContext, floatIdKey, [nanVal])).get(
+              nanVal,
+            ),
+        );
+        expect(reloadedUndefinedRow).toEqual([]);
+        expect(floatFetchSpy).toHaveBeenCalledTimes(2);
+
+        // Even if a non-undefined row with id = NaN is supplied, NaN is never reused and reloads DB
+        floatAdapter
+          .getObjectCollectionForTable(floatConfig.tableName)
+          .push({ id: NaN, label: 'from-db' });
+        const reloadedDirectNaNRow = await floatDataManager.runWithInsertedRowAsync(
+          queryContext,
+          'id',
+          NaN,
+          { id: NaN, label: 'should-not-reuse' },
+          queryContext.getTreeInvalidationGeneration(),
+          async () =>
+            (await floatDataManager.loadManyEqualingAsync(queryContext, floatIdKey, [nanVal])).get(
+              nanVal,
+            ),
+        );
+        expect(reloadedDirectNaNRow).toEqual([{ id: NaN, label: 'from-db' }]);
+        expect(floatFetchSpy).toHaveBeenCalledTimes(3);
+
+        await expect(
+          entityDataManager.runWithInsertedRowAsync(
+            queryContext,
+            'customIdField',
+            row1.customIdField,
+            syntheticRow1,
+            queryContext.getTreeInvalidationGeneration(),
+            async () => {
+              throw new Error('aborted load');
+            },
+          ),
+        ).rejects.toThrow('aborted load');
+      });
+      expect(capturedHolders.length).toBeGreaterThanOrEqual(5);
+      for (const holder of capturedHolders) {
+        expect(holder.payload).toBeUndefined();
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      captureSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    TransactionalDataLoaderMode.ENABLED,
+    TransactionalDataLoaderMode.ENABLED_BATCH_ONLY,
+    TransactionalDataLoaderMode.DISABLED,
+  ])(
+    'advances the transaction-tree invalidation generation even with no live loaders (%s)',
+    async (transactionalDataLoaderMode) => {
+      const objects = getObjects();
+      const row = objects.get(testEntityConfiguration.tableName)![0]!;
+      const databaseAdapter = new StubDatabaseAdapter<TestFields, 'customIdField'>(
+        testEntityConfiguration,
+        StubDatabaseAdapter.convertFieldObjectsToDataStore(testEntityConfiguration, objects),
+      );
+      const entityDataManager = new EntityDataManager(
+        databaseAdapter,
+        new ReadThroughEntityCache(
+          testEntityConfiguration,
+          new NoCacheStubCacheAdapterProvider().getCacheAdapter(testEntityConfiguration),
+        ),
+        new StubQueryContextProvider(),
+        new NoOpEntityMetricsAdapter(),
+        TestEntity.name,
+      );
+      const key = new SingleFieldHolder<TestFields, 'customIdField', 'customIdField'>(
+        'customIdField',
+      );
+      const value = new SingleFieldValueHolder<TestFields, 'customIdField'>(row.customIdField);
+
+      await new StubQueryContextProvider().runInTransactionAsync(
+        async (queryContext) => {
+          expect(entityDataManager['transactionalDataLoaders'].size).toBe(0);
+          expect(queryContext.getTreeInvalidationGeneration()).toBe(0);
+
+          entityDataManager.invalidateKeyValuePairsForTransaction(queryContext, [[key, value]]);
+          expect(queryContext.getTreeInvalidationGeneration()).toBe(1);
+
+          entityDataManager.clearNonIDTransactionalDataLoaders(queryContext, 'customIdField');
+          expect(queryContext.getTreeInvalidationGeneration()).toBe(2);
+
+          await queryContext.runInNestedTransactionAsync(async (innerQueryContext) => {
+            expect(innerQueryContext.getTreeInvalidationGeneration()).toBe(3);
+            entityDataManager.invalidateKeyValuePairsForTransaction(innerQueryContext, [
+              [key, value],
+            ]);
+            expect(queryContext.getTreeInvalidationGeneration()).toBe(4);
+          });
+
+          EntityTransactionalQueryContext.clearTransactionalDataLoadersInTree(queryContext);
+          expect(queryContext.getTreeInvalidationGeneration()).toBe(5);
+        },
+        { transactionalDataLoaderMode },
+      );
+    },
+  );
 
   it('does not use transactional dataloader when disabled', async () => {
     const objects = getObjects();

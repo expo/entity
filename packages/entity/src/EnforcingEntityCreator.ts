@@ -46,7 +46,10 @@ export class EnforcingEntityCreator<
 
   /**
    * Commit the new entity after authorizing against creation privacy rules. Invalidates all caches for
-   * queries that would return new entity.
+   * queries that would return new entity. Normally constructs the returned entity from the inserted
+   * row without reloading it by ID or filling external caches, unless
+   * `EntityConfiguration.reloadAfterCreate` is `true` or an automatic reload fallback applies; see
+   * {@link AuthorizationResultBasedCreateMutator.createAsync} for details.
    * @returns authorized, cached, newly-created entity, throwing if unsuccessful
    */
   async createAsync(): Promise<TEntity> {

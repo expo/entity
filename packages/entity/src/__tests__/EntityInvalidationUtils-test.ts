@@ -203,4 +203,153 @@ describe(EntityInvalidationUtils, () => {
       ),
     ).toBe(true);
   });
+
+  it('reads reloadAfterCreate, canReuseReturnedID, and delegates runWithInsertedRowAsync using classEntityConfiguration', async () => {
+    class NonReusableIDField extends StringField<true> {
+      override readonly canReuseReturnedID = false;
+    }
+    const classConfig = new EntityConfiguration<TestFields, 'name'>({
+      idField: 'name',
+      tableName: 'test_table',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        name: new StringField({ columnName: 'name', cache: true }),
+        team: new StringField({ columnName: 'team' }),
+        score: new FloatField({ columnName: 'score' }),
+        updatedAt: new DateField({ columnName: 'updated_at' }),
+        nickname: new StringField({ columnName: 'nickname' }),
+        bio: new StringField({ columnName: 'bio' }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+      reloadAfterCreate: true,
+    });
+    const nonReusableIDConfig = new EntityConfiguration<TestFields, 'name'>({
+      idField: 'name',
+      tableName: 'test_table',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+        name: new NonReusableIDField({ columnName: 'name', cache: true }),
+        team: new StringField({ columnName: 'team' }),
+        score: new FloatField({ columnName: 'score' }),
+        updatedAt: new DateField({ columnName: 'updated_at' }),
+        nickname: new StringField({ columnName: 'nickname' }),
+        bio: new StringField({ columnName: 'bio' }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const dataManagerMock = mock<EntityDataManager<TestFields, any>>();
+    const invalidationUtils = new EntityInvalidationUtils<
+      TestFields,
+      'name',
+      ViewerContext,
+      ReadonlyEntity<TestFields, 'name', ViewerContext, keyof TestFields>,
+      keyof TestFields
+    >(
+      entityConfiguration as unknown as EntityConfiguration<TestFields, 'name'>,
+      instance(dataManagerMock),
+      new NoOpEntityMetricsAdapter(),
+      classConfig,
+    );
+    const nonReusableIDUtils = new EntityInvalidationUtils<
+      TestFields,
+      'name',
+      ViewerContext,
+      ReadonlyEntity<TestFields, 'name', ViewerContext, keyof TestFields>,
+      keyof TestFields
+    >(
+      entityConfiguration as unknown as EntityConfiguration<TestFields, 'name'>,
+      instance(dataManagerMock),
+      new NoOpEntityMetricsAdapter(),
+      nonReusableIDConfig,
+    );
+    const defaultUtils = createUtils().invalidationUtils;
+    expect(defaultUtils.shouldReloadAfterCreate()).toBe(false);
+    expect(invalidationUtils.shouldReloadAfterCreate()).toBe(true);
+    expect(nonReusableIDUtils.shouldReloadAfterCreate()).toBe(true);
+
+    // Coordinator field declining ID reuse or omitting the class's ID field fails closed
+    const nonReusableCoordinatorUtils = new EntityInvalidationUtils<
+      TestFields,
+      'name',
+      ViewerContext,
+      ReadonlyEntity<TestFields, 'name', ViewerContext, keyof TestFields>,
+      keyof TestFields
+    >(
+      nonReusableIDConfig,
+      instance(dataManagerMock),
+      new NoOpEntityMetricsAdapter(),
+      new EntityConfiguration<TestFields, 'name'>({
+        idField: 'name',
+        tableName: 'test_table',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          name: new StringField({ columnName: 'name', cache: true }),
+          team: new StringField({ columnName: 'team' }),
+          score: new FloatField({ columnName: 'score' }),
+          updatedAt: new DateField({ columnName: 'updated_at' }),
+          nickname: new StringField({ columnName: 'nickname' }),
+          bio: new StringField({ columnName: 'bio' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      }),
+    );
+    expect(nonReusableCoordinatorUtils.shouldReloadAfterCreate()).toBe(true);
+
+    const omittingCoordinatorConfig = new EntityConfiguration<{ id: string }, 'id'>({
+      idField: 'id',
+      tableName: 'test_table',
+      schema: {
+        id: new UUIDField({ columnName: 'id', cache: true }),
+      },
+      databaseAdapterFlavor: 'postgres',
+      cacheAdapterFlavor: 'redis',
+    });
+    const missingCoordinatorFieldUtils = new EntityInvalidationUtils<
+      TestFields,
+      'name',
+      ViewerContext,
+      ReadonlyEntity<TestFields, 'name', ViewerContext, keyof TestFields>,
+      keyof TestFields
+    >(
+      omittingCoordinatorConfig as unknown as EntityConfiguration<TestFields, 'name'>,
+      instance(dataManagerMock),
+      new NoOpEntityMetricsAdapter(),
+      new EntityConfiguration<TestFields, 'name'>({
+        idField: 'name',
+        tableName: 'test_table',
+        schema: {
+          id: new UUIDField({ columnName: 'id', cache: true }),
+          name: new StringField({ columnName: 'name', cache: true }),
+          team: new StringField({ columnName: 'team' }),
+          score: new FloatField({ columnName: 'score' }),
+          updatedAt: new DateField({ columnName: 'updated_at' }),
+          nickname: new StringField({ columnName: 'nickname' }),
+          bio: new StringField({ columnName: 'bio' }),
+        },
+        databaseAdapterFlavor: 'postgres',
+        cacheAdapterFlavor: 'redis',
+      }),
+    );
+    expect(missingCoordinatorFieldUtils.shouldReloadAfterCreate()).toBe(true);
+
+    const queryContext = instance(mock<EntityTransactionalQueryContext>());
+    const row: TestFields = {
+      id: '1',
+      name: 'alice',
+      team: 'x',
+      score: 1,
+      updatedAt: new Date(1000),
+      nickname: null,
+    };
+    const fn = async (): Promise<string> => 'done';
+    await invalidationUtils.runWithInsertedRowAsync(queryContext, 'alice', row, 7, fn);
+    verify(
+      dataManagerMock.runWithInsertedRowAsync(queryContext, 'name', 'alice', row, 7, fn),
+    ).once();
+    invalidationUtils.clearNonIDTransactionalDataLoaders(queryContext, true);
+    verify(dataManagerMock.clearNonIDTransactionalDataLoaders(queryContext, 'name')).once();
+  });
 });

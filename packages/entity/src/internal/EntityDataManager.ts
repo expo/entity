@@ -1,4 +1,5 @@
 import DataLoader from 'dataloader';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 import type { EntityDatabaseAdapter } from '../EntityDatabaseAdapter.ts';
 import type { EntityQueryContext, EntityTransactionalQueryContext } from '../EntityQueryContext.ts';
@@ -19,8 +20,10 @@ import type {
   IEntityLoadKey,
   IEntityLoadValue,
 } from './EntityLoadInterfaces.ts';
+import { EntityLoadMethodType } from './EntityLoadInterfaces.ts';
 import type { ReadThroughEntityCache } from './ReadThroughEntityCache.ts';
-import { SingleFieldHolder } from './SingleFieldHolder.ts';
+import type { SerializedSingleFieldValueHolder } from './SingleFieldHolder.ts';
+import { SingleFieldHolder, SingleFieldValueHolder } from './SingleFieldHolder.ts';
 
 /**
  * @internal
@@ -29,6 +32,27 @@ export type DataLoaderMap<TFields extends Record<string, any>> = Map<
   string,
   DataLoader<unknown, readonly Readonly<TFields>[]>
 >;
+
+type ScopedInsertedRowPayload = {
+  readonly dataManager: EntityDataManager<any, any>;
+  readonly queryContext: EntityTransactionalQueryContext;
+  readonly idFieldKey: string;
+  readonly serializedID: SerializedSingleFieldValueHolder;
+  readonly row: Readonly<Record<string, any>> | undefined;
+  readonly expectedGeneration: number;
+};
+
+// Small mutable holder stored in AsyncLocalStorage so detaching `payload = undefined` releases
+// references to the row, manager, and transaction immediately even if an async descendant retains
+// the AsyncLocalStorage snapshot
+type ScopedInsertedRowHolder = {
+  payload: ScopedInsertedRowPayload | undefined;
+};
+
+// Isolate one-shot post-insert loads to the creating async call chain so unrelated parallel loads
+// in the same or another transaction never observe or consume them
+const scopedInsertedRowStorage = new AsyncLocalStorage<ScopedInsertedRowHolder>();
+let activeScopedInsertedRowCount = 0;
 
 /**
  * A data manager is responsible for orchestrating multiple sources of entity
@@ -87,6 +111,50 @@ export class EntityDataManager<
       if (bypassState.activeScopeCount === 0) {
         this.cacheBypassState = undefined;
       }
+    }
+  }
+
+  /**
+   * Run `fn` while a single-ID transactional load in the same async call chain for `idField = id`
+   * in `queryContext` is handled as a create's post-insert lookup. When `row` is provided,
+   * `row[idField]` equals `id`, `expectedGeneration` still matches, and no other savepoint is
+   * active, the load serves `row` without querying the database or touching external caches (and
+   * primes the transaction's ID DataLoader only in `TransactionalDataLoaderMode.ENABLED`).
+   * Otherwise, any entry memoized for `id` in the creating context's transactional DataLoader is
+   * cleared right before the fallback lookup so the reload reads fresh database state.
+   *
+   * @internal
+   */
+  public async runWithInsertedRowAsync<T>(
+    queryContext: EntityTransactionalQueryContext,
+    idField: TIDField,
+    id: TFields[TIDField],
+    row: Readonly<TFields> | undefined,
+    expectedGeneration: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const reusableRow =
+      row !== undefined &&
+      !Number.isNaN(id) &&
+      SingleFieldValueHolder.areValuesEqual(row[idField], id)
+        ? row
+        : undefined;
+    const holder: ScopedInsertedRowHolder = {
+      payload: {
+        dataManager: this,
+        queryContext,
+        idFieldKey: String(idField),
+        serializedID: SingleFieldValueHolder.serializeValue(id),
+        row: reusableRow,
+        expectedGeneration,
+      },
+    };
+    activeScopedInsertedRowCount++;
+    try {
+      return await scopedInsertedRowStorage.run(holder, fn);
+    } finally {
+      holder.payload = undefined;
+      activeScopedInsertedRowCount--;
     }
   }
 
@@ -283,6 +351,29 @@ export class EntityDataManager<
   ): Promise<ReadonlyMap<TLoadValue, readonly Readonly<TFields>[]>> {
     key.validateRuntimeLoadValuesForDataManagerDataLoader(values, this.entityClassName);
 
+    if (activeScopedInsertedRowCount > 0 && queryContext.isInTransaction()) {
+      const scopedOutcome = this.consumeScopedInsertedRow(queryContext, key, values);
+      if (scopedOutcome?.status === 'use') {
+        if (queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.ENABLED) {
+          this.getTransactionalDataLoaderForLoadKey(queryContext, key).prime(
+            scopedOutcome.serializedValue,
+            [scopedOutcome.row],
+          );
+        }
+        const mapToReturn = key.vendNewLoadValueMap<readonly Readonly<TFields>[]>();
+        mapToReturn.set(values[0]!, [scopedOutcome.row]);
+        return mapToReturn;
+      }
+      if (scopedOutcome?.status === 'reload') {
+        // Clear any entry memoized for this ID after the create's initial eviction so the
+        // fallback reload reads fresh database state
+        this.transactionalDataLoaders
+          .get(queryContext.transactionId)
+          ?.get(EntityDataManager.getDataLoaderKey(key))
+          ?.clear(scopedOutcome.serializedValue);
+      }
+    }
+
     if (
       queryContext.isInTransaction() &&
       queryContext.transactionalDataLoaderMode === TransactionalDataLoaderMode.DISABLED
@@ -432,10 +523,61 @@ export class EntityDataManager<
     queryContext: EntityTransactionalQueryContext,
     pairs: readonly EntityLoadKeyValuePair<TFields, TIDField>[],
   ): void {
+    queryContext.bumpTreeInvalidationGeneration();
     const dataLoaderMaps = this.getTransactionalDataLoaderMapsInTree(queryContext);
     if (dataLoaderMaps.length > 0) {
       this.clearDataLoaders(dataLoaderMaps, pairs);
     }
+  }
+
+  private consumeScopedInsertedRow<
+    TLoadKey extends IEntityLoadKey<TFields, TIDField, TSerializedLoadValue, TLoadValue>,
+    TSerializedLoadValue,
+    TLoadValue extends IEntityLoadValue<TSerializedLoadValue>,
+  >(
+    queryContext: EntityTransactionalQueryContext,
+    key: TLoadKey,
+    values: readonly TLoadValue[],
+  ):
+    | {
+        readonly status: 'use';
+        readonly row: Readonly<TFields>;
+        readonly serializedValue: TSerializedLoadValue;
+      }
+    | {
+        readonly status: 'reload';
+        readonly serializedValue: TSerializedLoadValue;
+      }
+    | undefined {
+    const holder = scopedInsertedRowStorage.getStore();
+    const payload = holder?.payload;
+    if (
+      !payload ||
+      payload.dataManager !== this ||
+      payload.queryContext !== queryContext ||
+      values.length !== 1 ||
+      key.getLoadMethodType() !== EntityLoadMethodType.SINGLE ||
+      payload.idFieldKey !== key.getDataManagerDataLoaderKey()
+    ) {
+      return undefined;
+    }
+    const serializedValue = key.serializeLoadValue(values[0]!);
+    if (
+      (payload.serializedID as unknown) !== serializedValue &&
+      !(Number.isNaN(payload.serializedID) && Number.isNaN(serializedValue))
+    ) {
+      return undefined;
+    }
+    // Detach payload immediately so it cannot be reused or retained by async descendants
+    holder.payload = undefined;
+    if (
+      payload.row !== undefined &&
+      queryContext.getTreeInvalidationGeneration() === payload.expectedGeneration &&
+      !queryContext.hasActiveOtherSavepoint()
+    ) {
+      return { status: 'use', row: payload.row as Readonly<TFields>, serializedValue };
+    }
+    return { status: 'reload', serializedValue };
   }
 
   /**
@@ -450,6 +592,7 @@ export class EntityDataManager<
     queryContext: EntityTransactionalQueryContext,
     idField: TIDField,
   ): void {
+    queryContext.bumpTreeInvalidationGeneration();
     const dataLoaderMaps = this.getTransactionalDataLoaderMapsInTree(queryContext);
     if (dataLoaderMaps.length === 0) {
       return;
